@@ -53,6 +53,16 @@ namespace UnityEngine
     }
 }
 
+namespace UnityEngine.SceneManagement
+{
+    public struct Scene { }
+    public static class SceneManager
+    {
+        public static int sceneCount => 1;
+        public static Scene GetActiveScene() => default;
+    }
+}
+
 class PlayerStats : UnityEngine.MonoBehaviour
 {
     public int hp = 42;

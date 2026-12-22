@@ -116,7 +116,15 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   runs both builds. A Rust-only checkout builds with Unity launch disabled.
   Rebuild the C# project after changing its source.
 - `src/bridges/unity.rs` uses the game's BepInEx or provisions one. With an
-  existing loader only `UniversalCheatsUnityBridge.dll` comes and goes.
+  existing loader only our plugin and, for IL2CPP, our patcher come and go.
+- `bridges_src/unity/patcher` works around BepInEx/Il2CppInterop issue 284.
+  Il2CppInterop looks for `Class::GetDefaultFieldValue` with short byte
+  patterns. In After Inc: Revival the first match is `SortedList.Insert`, and
+  the two-argument hook corrupts the list, so the game crashes in its own code
+  later. This happens without our plugin. The patcher skips the hook unless
+  its target is reachable by direct calls from `il2cpp_field_static_get_value`.
+  Only injected enums need that hook. Remove the patcher once the pinned
+  BepInEx has a fix.
 - The child inherits `UNIVERSALCHEATS_SESSION`, the random path used by
   the shared loopback WebSocket. The plugin retries the connection every
   second. Use direct launch or Steam `--wrap`;
@@ -125,10 +133,12 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `run_bepinex.sh`.
 - `Update` applies typed edits and samples values on the Unity thread using
   unscaled time. A separate task handles WebSocket I/O. Snapshots update
-  about every 350 ms; objects are rediscovered every three seconds.
-  Mono inspects mutable instance fields. IL2CPP resolves generated wrappers
-  via Il2CppInterop and reads properties backed by native field metadata.
-  Stripped types, unavailable wrappers and unsupported fields are skipped.
+  about every 350 ms. Objects are listed on request and once after a scene
+  change, never on a timer. Listing and searching wait 2.5 s after a change.
+  Both backends read mutable instance fields of scalar types only. IL2CPP uses
+  the native field offset, so no wrapper property or game getter runs. Check
+  `Slot.Alive` before every access. Classes from `UnityEngine`, `Unity`,
+  `TMPro`, `System` and `Il2CppSystem` are listed only by a class filter.
 - PlayerPrefs discovery uses the game's Windows registry names or Linux
   `prefs` XML, plus exact-key lookup. Unity getters verify types. A committed
   edit calls `PlayerPrefs.Save()` and persists after disconnect. Field edits

@@ -2,10 +2,15 @@
   <PropertyGroup>
     <TargetFrameworks>net472;net6.0</TargetFrameworks>
     <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RestoreSources>https://api.nuget.org/v3/index.json;https://nuget.bepinex.dev/v3/index.json</RestoreSources>
     <Backend Condition="'$(TargetFramework)' == 'net472'">mono</Backend>
     <Backend Condition="'$(TargetFramework)' == 'net6.0'">il2cpp</Backend>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="patcher/**" />
+    <ProjectReference Include="patcher/UniversalCheatsUnityPatcher.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" UndefineProperties="TargetFramework" Condition="'$(TargetFramework)' == 'net6.0'" />
+  </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net472'">
     <PackageReference Include="BepInEx.BaseLib" Version="5.4.20" />
     <PackageReference Include="UnityEngine.Modules" Version="2021.3.0" />

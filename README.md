@@ -63,11 +63,11 @@ Select an offline game. An existing **BepInEx 5 (Mono)** or **BepInEx 6 (IL2CPP)
 
 - **Speed & TimeScale:** Set scaled time from 0× to 10×. Games can override the setting or use unscaled time.
 - **PlayerPrefs:** Scan saved keys or look up an exact key. **Set saves edits to disk immediately.** Back up preferences first.
-- **Class & Object Inspector:** Search active components by class, object, field or value. Large games show the first 4,096 fields; use **Find in game** with part of a class or object name to list others. The inspector supports mutable integer, float, boolean and string fields. IL2CPP requires generated wrappers and available field metadata.
+- **Class & Object Inspector:** Search active components by class, object, field or value. Large games show the first 4,096 fields; use **Find in game** with part of a class or object name to list others. Engine and interface classes appear only this way. The list is updated when you press **Rescan** and a few seconds after a scene change. The inspector supports mutable integer, float, boolean and string fields.
 - **Search by Value:** Find a number in any active component. See [Search by Value](#search-by-value).
 - **Watchlist:** Follow selected fields and preferences until disconnect. Object watches use instance IDs and may disappear when a scene unloads.
 
-The temporary plugin is `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. It keeps trying to connect while the game loads. It has been tested with a mock Mono runtime and one Unity 6 IL2CPP game under Proton. Other games may differ.
+The temporary plugin is `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. IL2CPP games also get `BepInEx/patchers/UniversalCheatsUnityPatcher.dll`, which turns off a faulty BepInEx hook that crashes some Unity 6 games. The plugin keeps trying to connect while the game loads. It has been tested with a mock Mono runtime and one Unity 6 IL2CPP game under Proton. Other games may differ.
 
 ## Search by Value
 
