@@ -63,6 +63,41 @@ fn manifest(path: &Path) -> Option<App> {
     })
 }
 
+/// The Steam app a game folder belongs to, and its `steamapps` directory.
+pub(crate) fn installed(root: &Path) -> Option<(u32, PathBuf)> {
+    let install = root.ancestors().find(|p| {
+        p.parent()
+            .is_some_and(|parent| parent.ends_with("steamapps/common"))
+    })?;
+    let apps = install.parent()?.parent()?;
+    fs::read_dir(apps).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "acf") {
+            return None;
+        }
+        let text = fs::read_to_string(&path).ok()?;
+        let vdf = keyvalues_parser::parse(text.trim_start_matches('\u{feff}')).ok()?;
+        let obj = vdf.value.get_obj()?;
+        let id = field(obj, "appid")?.parse::<u32>().ok()?;
+        let dir = field(obj, "installdir")?;
+        (id != 0
+            && install
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(dir)))
+        .then(|| (id, apps.to_owned()))
+    })
+}
+
+/// Whether the Steam client runs. Steam games may abort without it.
+pub(crate) fn client_running() -> bool {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let name = if cfg!(windows) { "steam.exe" } else { "steam" };
+    sys.processes()
+        .values()
+        .any(|p| p.name().eq_ignore_ascii_case(name))
+}
+
 fn scan_roots(roots: Vec<PathBuf>) -> Vec<App> {
     let mut libraries = BTreeSet::new();
     for root in roots {
@@ -270,8 +305,11 @@ pub(crate) fn running(sys: &mut System, exe: &Path) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(arg) = p.cmd().first() {
             let path = arg.to_string_lossy().replace('\\', "/");
-            let path = Path::new(path.strip_prefix("Z:").unwrap_or(&path));
-            if path == exe {
+            // Steam maps the library to another drive, such as S:.
+            let windows = path.as_bytes().get(1) == Some(&b':');
+            let path = Path::new(if windows { &path[2..] } else { &path });
+            let tail = path.strip_prefix("/").unwrap_or(path);
+            if path == exe || windows && tail.components().count() > 2 && exe.ends_with(tail) {
                 return true;
             }
             if let Some(dir) = game_dir
@@ -330,7 +368,7 @@ pub async fn monitor(
             let grace = if had_connection {
                 Duration::from_secs(5)
             } else {
-                Duration::from_secs(20)
+                Duration::from_secs(45)
             };
             if last_seen.elapsed() >= grace {
                 return Ok("Game exited.".into());
@@ -379,6 +417,10 @@ mod tests {
         assert_eq!(games.len(), 1);
         assert_eq!(games[0].root, root.canonicalize().unwrap());
         assert_eq!(games[0].title, "Summer");
+        let found = Some((42, lib.canonicalize().unwrap()));
+        assert_eq!(installed(&games[0].root), found);
+        assert_eq!(installed(&games[0].root.join("www")), found);
+        assert_eq!(installed(dir.path()), None);
         assert_eq!(
             games[0].engine,
             detector::EngineKind::RpgMaker(detector::Engine::MV)

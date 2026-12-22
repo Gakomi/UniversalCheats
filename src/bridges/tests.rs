@@ -75,6 +75,59 @@ fn preview_engines_have_no_bridge() {
 }
 
 #[cfg(target_os = "linux")]
+/// Find a value by number, narrow it down, edit and watch it. Returns the edit
+/// that sets it to `locked`.
+fn search_and_watch(
+    session: &Session,
+    state: &SharedState,
+    name: &str,
+    value: &str,
+    locked: &str,
+) -> Edit {
+    use crate::state::UnityState;
+    use std::time::{Duration, Instant};
+    let send = |action: &str, id: &str, kind: &str, value: &str| {
+        session.send(unity_edit(action, id, kind, value)).unwrap()
+    };
+    let wait = |what: &str, done: &dyn Fn(&UnityState) -> bool| {
+        let start = Instant::now();
+        while !done(&state.lock().unwrap().unity) {
+            assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let hits = |data: &UnityState, value: &str| {
+        !data.searching
+            && data.matches == 1
+            && data
+                .rows
+                .iter()
+                .any(|r| r.group == "match" && r.name == name && r.value == value)
+    };
+    send("view", "match", "", "");
+    send("find", "", "", value);
+    wait("first scan", &|d| hits(d, value));
+    send("filter", "", "", "41");
+    wait("filter without a match", &|d| {
+        !d.searching && d.matches == 0
+    });
+    send("find", "", "", value);
+    wait("second scan", &|d| hits(d, value));
+    let row = state.lock().unwrap().unity.rows[0].clone();
+    send("match", &row.id, &row.kind, "50");
+    wait("edited match", &|d| hits(d, "50"));
+    send("filter", "", "", "50");
+    wait("matching filter", &|d| hits(d, "50"));
+    send("pin", &format!("match {}", row.id), &row.kind, "true");
+    send("clear", "", "", "");
+    send("view", "watch", "", "");
+    wait("watched row", &|d| {
+        d.matches == 0 && d.rows.len() == 1 && d.rows[0].id == row.id
+    });
+    unity_edit("match", &row.id, &row.kind, locked)
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires lua5.4"]
 fn unreal_mock_round_trip() {
@@ -150,12 +203,7 @@ fn unreal_mock_round_trip() {
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-    let target = {
-        let state = state.lock().unwrap();
-        let row = state.unity.rows.iter().find(|r| r.name == "金");
-        let row = row.unwrap();
-        unity_edit(&row.group, &row.id, &row.kind, "99")
-    };
+    let target = search_and_watch(&session, &state, "金", "42", "99");
     lock_until(
         &session,
         &state,
@@ -260,12 +308,7 @@ fn unity_mock_round_trip() {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let target = {
-        let state = state.lock().unwrap();
-        let row = state.unity.rows.iter().find(|r| r.name == "hp");
-        let row = row.unwrap();
-        unity_edit(&row.group, &row.id, &row.kind, "77")
-    };
+    let target = search_and_watch(&session, &state, "hp", "57", "77");
     lock_until(
         &session,
         &state,
@@ -619,6 +662,123 @@ fn real_proton_smoke() {
                 .success()
         );
     }
+}
+
+/// Installs the loader into a real Unity or Unreal game, reads its values and
+/// checks the cleanup. Use a copy of the game: it is closed by force.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires UNIVERSALCHEATS_GAME pointing to the executable of a copied game"]
+fn real_game_smoke() {
+    use std::time::{Duration, Instant};
+    let _lock = PORT_LOCK.lock().unwrap();
+    let exe = PathBuf::from(std::env::var_os("UNIVERSALCHEATS_GAME").unwrap());
+    let game = detect(&exe).unwrap();
+    let files = |root: &std::path::Path| {
+        let mut list: Vec<_> = walkdir(root);
+        list.sort();
+        list
+    };
+    let before = files(&game.root);
+    let options = LaunchOptions {
+        text: std::env::var("UNIVERSALCHEATS_OPTIONS").unwrap_or_default(),
+        ..Default::default()
+    };
+    let state = SharedState::default();
+    let mut session = launch_and_connect(&game, state.clone(), &options).unwrap();
+    let start = Instant::now();
+    let wait = |what: &str, seconds: u64, done: &dyn Fn(&crate::state::UnityState) -> bool| {
+        let begin = Instant::now();
+        while !(session.live() && done(&state.lock().unwrap().unity)) {
+            assert!(
+                begin.elapsed() < Duration::from_secs(seconds) && !session.finished(),
+                "{what}: {}",
+                session.status()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("{:6.1}s {what}", start.elapsed().as_secs_f32());
+    };
+    let send = |action: &str, id: &str, kind: &str, value: &str| {
+        session.send(unity_edit(action, id, kind, value)).unwrap()
+    };
+    let show = |data: &crate::state::UnityState| {
+        eprintln!(
+            "{} rows, {} matches {:?}",
+            data.rows.len(),
+            data.matches,
+            data.message
+        );
+        for row in data.rows.iter().take(25) {
+            eprintln!(
+                "  {} {}.{} {} = {}",
+                row.group, row.class_name, row.name, row.kind, row.value
+            );
+        }
+    };
+    wait("connected", 420, &|_| true);
+    // Let the game reach its menu.
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_secs(30) {
+        assert!(!session.finished(), "{}", session.status());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for view in ["global", "pref", "field"] {
+        send("view", view, "", "");
+        std::thread::sleep(Duration::from_secs(6));
+        eprintln!("view {view}");
+        show(&state.lock().unwrap().unity);
+    }
+    send("view", "match", "", "");
+    send("find", "", "", "100");
+    wait("scan finished", 120, &|d| !d.searching && d.matches > 0);
+    show(&state.lock().unwrap().unity);
+    send("filter", "", "", "100");
+    std::thread::sleep(Duration::from_secs(3));
+    wait("filter finished", 60, &|d| !d.searching && d.matches > 0);
+    let row = state.lock().unwrap().unity.rows[0].clone();
+    let lock = unity_edit("match", &row.id, &row.kind, "101");
+    lock_until(&session, &state, [lock], |s| {
+        s.unity
+            .rows
+            .iter()
+            .any(|r| r.id == row.id && r.value.starts_with("101"))
+    });
+    eprintln!("locked {}.{}", row.class_name, row.name);
+    send("match", &row.id, &row.kind, &row.value);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(session.live(), "{}", session.status());
+    // Closing the game must remove the loader, and only then.
+    assert_ne!(files(&game.root), before);
+    let name = game.executable.as_ref().unwrap().file_name().unwrap();
+    std::process::Command::new("pkill")
+        .args(["-9", "-f"])
+        .arg(name)
+        .status()
+        .unwrap();
+    while !session.finished() {
+        assert!(start.elapsed() < Duration::from_secs(900));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!(
+        "{:6.1}s {}",
+        start.elapsed().as_secs_f32(),
+        session.status()
+    );
+    session.disconnect().unwrap();
+    assert_eq!(files(&game.root), before);
+}
+
+#[cfg(target_os = "linux")]
+fn walkdir(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut list = Vec::new();
+    for entry in fs::read_dir(root).unwrap().flatten() {
+        if entry.file_type().unwrap().is_dir() {
+            list.extend(walkdir(&entry.path()));
+        }
+        list.push(entry.path());
+    }
+    list
 }
 
 #[cfg(target_os = "linux")]

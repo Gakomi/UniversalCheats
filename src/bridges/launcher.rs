@@ -41,6 +41,7 @@ pub(super) fn details(cmd: &Command) -> String {
     for (key, value) in cmd.get_envs() {
         if (key == "STEAM_COMPAT_CLIENT_INSTALL_PATH"
             || key == "STEAM_COMPAT_DATA_PATH"
+            || key == "SteamAppId"
             || key == "WINEDLLOVERRIDES")
             && let Some(value) = value
         {
@@ -90,6 +91,29 @@ pub(super) fn command(game: &Game, _options: &LaunchOptions) -> io::Result<Comma
             linux::apply_options(&mut cmd, &_options.text)?;
         }
     }
+    // Without its app ID a Steam game exits and asks Steam to start it again,
+    // which loses the session. Launch options still have the last word.
+    if let Some((id, _)) = crate::steam::installed(&game.root) {
+        for key in ["SteamAppId", "SteamGameId"] {
+            if !cmd.get_envs().any(|(k, _)| k == key) {
+                cmd.env(key, id.to_string());
+            }
+        }
+    }
     cmd.current_dir(&game.root);
     Ok(cmd)
+}
+
+/// Injected Steam games fail without the client, and restart if it is missing.
+#[cfg(not(target_os = "android"))]
+pub(super) fn require_steam(game: &Game, options: &LaunchOptions) -> io::Result<()> {
+    if options.wrapped.is_empty()
+        && crate::steam::installed(&game.root).is_some()
+        && !crate::steam::client_running()
+    {
+        return Err(io::Error::other(
+            "Start Steam first. This is a Steam game; offline mode is fine.",
+        ));
+    }
+    Ok(())
 }

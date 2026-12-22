@@ -160,6 +160,16 @@ fn binary(path: &Path) -> io::Result<Binary> {
     })
 }
 
+fn runtimes() -> io::Result<PathBuf> {
+    #[cfg(not(target_os = "android"))]
+    let base = dirs::config_dir();
+    #[cfg(target_os = "android")]
+    let base: Option<PathBuf> = None;
+    Ok(base
+        .ok_or_else(|| io::Error::other("No config directory"))?
+        .join("UniversalCheats/runtimes"))
+}
+
 impl Runtime {
     pub(super) fn for_game(game: &Game) -> io::Result<&'static Self> {
         if game.engine == EngineKind::Unreal {
@@ -194,19 +204,16 @@ impl Runtime {
         format!("Will auto-provision temporary {} · {source}", self.label)
     }
 
+    pub(super) fn generates_wrappers(&self) -> bool {
+        self.slow_start()
+    }
+
     pub fn slow_start(&self) -> bool {
         self.label.contains("IL2CPP")
     }
 
     fn path(&self) -> io::Result<PathBuf> {
-        #[cfg(not(target_os = "android"))]
-        let base = dirs::config_dir();
-        #[cfg(target_os = "android")]
-        let base: Option<PathBuf> = None;
-        Ok(base
-            .ok_or_else(|| io::Error::other("No config directory"))?
-            .join("UniversalCheats/runtimes")
-            .join(self.file))
+        Ok(runtimes()?.join(self.file))
     }
 
     pub fn cached(&self) -> Option<PathBuf> {
@@ -388,6 +395,62 @@ pub(super) fn recover(game: &Game) -> io::Result<()> {
     clean(game, None)
 }
 
+/// What BepInEx generates for an IL2CPP game. It writes the hash file last
+/// and compares it on start, so an updated game is generated again.
+const GENERATED: [&str; 2] = ["unity-libs", "interop"];
+const GENERATED_HASH: &str = "interop/assembly-hash.txt";
+
+fn interop_cache(game: &Game) -> io::Result<PathBuf> {
+    let id = hash(game.root.to_string_lossy().as_bytes());
+    Ok(runtimes()?.join("interop-cache").join(&id[..32]))
+}
+
+/// Copy a folder, the hash file last so that a partial copy is not trusted.
+fn copy_generated(from: &Path, to: &Path) -> io::Result<()> {
+    for name in GENERATED {
+        let source = from.join(name);
+        if source.is_symlink() || !source.is_dir() {
+            continue;
+        }
+        fs::create_dir(to.join(name))?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            let relative = Path::new(name).join(entry.file_name());
+            if entry.file_type()?.is_file() && relative != Path::new(GENERATED_HASH) {
+                fs::copy(entry.path(), to.join(relative))?;
+            }
+        }
+    }
+    fs::copy(from.join(GENERATED_HASH), to.join(GENERATED_HASH))?;
+    Ok(())
+}
+
+fn save_generated(folder: &Path, cache: &Path) -> io::Result<()> {
+    let Ok(current) = fs::read(folder.join(GENERATED_HASH)) else {
+        return Ok(());
+    };
+    if fs::read(cache.join(GENERATED_HASH)).is_ok_and(|saved| saved == current) {
+        return Ok(());
+    }
+    let parent = cache.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let staged = tempfile::tempdir_in(parent)?;
+    copy_generated(folder, staged.path())?;
+    if cache.exists() {
+        fs::remove_dir_all(cache)?;
+    }
+    fs::rename(staged.path(), cache)
+}
+
+/// Put back the wrappers an earlier session generated for this game.
+pub(super) fn restore_interop(game: &Game) -> io::Result<()> {
+    let cache = interop_cache(game)?;
+    if !cache.join(GENERATED_HASH).is_file() {
+        return Ok(());
+    }
+    copy_generated(&cache, &game.root.join("BepInEx"))
+}
+
 fn clean(game: &Game, session: Option<&str>) -> io::Result<()> {
     let _guard = CLEANUP.lock().unwrap();
     let path = manifest_path(game);
@@ -415,6 +478,12 @@ fn clean(game: &Game, session: Option<&str>) -> io::Result<()> {
         } else if let Err(e) = fs::remove_file(&file) {
             locked = Some(e);
         }
+    }
+    if manifest.dirs.iter().any(|dir| dir == "BepInEx")
+        && let Err(e) =
+            interop_cache(game).and_then(|cache| save_generated(&inside(root, "BepInEx")?, &cache))
+    {
+        eprintln!("IL2CPP wrappers were not cached: {e}");
     }
     for dir in &manifest.dirs {
         let output = match Path::new(dir).file_name().and_then(|n| n.to_str()) {
@@ -719,6 +788,31 @@ mod tests {
         assert!(files.restore().unwrap_err().to_string().contains("winhttp"));
         assert_eq!(fs::read(&proxy).unwrap(), b"replaced");
         assert!(!game.root.join("BepInEx").exists() && !pending(&game));
+    }
+
+    #[test]
+    fn generated_wrappers_are_reused_until_the_game_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("BepInEx");
+        let cache = temp.path().join("cache/game");
+        fs::create_dir_all(folder.join("interop")).unwrap();
+        fs::create_dir_all(folder.join("unity-libs")).unwrap();
+        fs::write(folder.join("interop/Game.dll"), "one").unwrap();
+        // Generation was interrupted: there is no hash yet.
+        save_generated(&folder, &cache).unwrap();
+        assert!(!cache.exists());
+        for version in ["one", "two"] {
+            fs::write(folder.join("interop/Game.dll"), version).unwrap();
+            fs::write(folder.join(GENERATED_HASH), version).unwrap();
+            save_generated(&folder, &cache).unwrap();
+            let next = tempfile::tempdir().unwrap();
+            copy_generated(&cache, next.path()).unwrap();
+            let read = |file| fs::read_to_string(next.path().join(file)).unwrap();
+            assert_eq!(read("interop/Game.dll"), version);
+            assert_eq!(read(GENERATED_HASH), version);
+            assert!(next.path().join("unity-libs").is_dir());
+        }
+        assert_eq!(fs::read_dir(temp.path().join("cache")).unwrap().count(), 1);
     }
 
     #[test]

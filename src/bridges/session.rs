@@ -261,7 +261,7 @@ pub(super) fn launch_and_connect(
         Mode::Unity => {
             #[cfg(not(target_os = "android"))]
             command.env("UNIVERSALCHEATS_SESSION", &path);
-            Installation::Unity(unity::install(game)?)
+            Installation::Unity(unity::install(game, &path)?)
         }
         Mode::RenPy => Installation::RenPy(renpy::Installation::install(game, &path)?),
         Mode::Rgss => Installation::Ruby(rgss::Installation::install(game, &path)?),
@@ -292,10 +292,13 @@ pub(super) fn launch_and_connect(
     };
     #[cfg(not(target_os = "android"))]
     let (monitor_exe, exited) = {
-        let has_steam_appid = game.root.join("steam_appid.txt").is_file();
-        let monitor_exe = (options.steam_id.is_some() || has_steam_appid)
-            .then(|| game.executable.clone())
-            .flatten();
+        // Follow the game's own processes, not the launcher we started: Steam
+        // games may restart themselves and leave the first process behind.
+        let relaunches = options.steam_id.is_some()
+            || matches!(mode, Mode::Unity | Mode::Unreal)
+            || game.root.join("steam_appid.txt").is_file()
+            || crate::steam::installed(&game.root).is_some();
+        let monitor_exe = relaunches.then(|| game.executable.clone()).flatten();
         let mut child = command.spawn().map_err(|e| {
             io::Error::other(format!(
                 "Could not start {}: {e}",
@@ -414,9 +417,6 @@ async fn serve(
             // Only the JavaScript bridge listens for the overlay key in game.
             let keys = (mode == Mode::Plugins).then_some(&settings);
             exchange(socket, &state, &status, keys).await;
-            if mode == Mode::Unity {
-                return Ok("Unity disconnected.".into());
-            }
         }
     }
 }

@@ -5,7 +5,11 @@ use crate::{
     translator::Translator,
 };
 use eframe::egui::{self, Ui};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+const TABS: usize = 5;
+const SEARCH: usize = 3;
+const WATCH: usize = 4;
 
 #[derive(Default)]
 pub(super) struct Inspector {
@@ -13,9 +17,14 @@ pub(super) struct Inspector {
     /// Loader to install temporarily. None when the game has its own.
     pub plan: Option<&'static crate::bridges::Runtime>,
     tab: usize,
-    query: [String; 4],
+    query: [String; TABS],
     lookup: String,
-    watched: BTreeSet<(String, String)>,
+    class: String,
+    target: String,
+    /// Row group and ID with its kind.
+    watched: BTreeMap<(String, String), String>,
+    /// The rows this connection was asked to send.
+    view: Option<&'static str>,
     drafts: BTreeMap<(String, String), String>,
 }
 
@@ -31,6 +40,13 @@ fn command(action: &str, id: &str, kind: &str, value: String) -> Edit {
 fn valid(kind: &str, value: &str) -> bool {
     match kind {
         "Int" => value.parse::<i32>().is_ok(),
+        "Long" => value.parse::<i64>().is_ok(),
+        "Short" => value.parse::<i16>().is_ok(),
+        "SByte" => value.parse::<i8>().is_ok(),
+        "UInt" => value.parse::<u32>().is_ok(),
+        "UShort" => value.parse::<u16>().is_ok(),
+        "Byte" => value.parse::<u8>().is_ok(),
+        "Double" => value.parse::<f64>().is_ok_and(f64::is_finite),
         "Float" => value.parse::<f32>().is_ok_and(f32::is_finite),
         "String" => true,
         _ => false,
@@ -40,6 +56,7 @@ fn valid(kind: &str, value: &str) -> bool {
 impl Inspector {
     pub(super) fn clear_session(&mut self) {
         self.watched.clear();
+        self.view = None;
         self.drafts.clear();
     }
 
@@ -61,6 +78,7 @@ impl Inspector {
                 } else {
                     "Class & Object Inspector"
                 },
+                "Search by Value",
                 "Watchlist",
             ]
             .into_iter()
@@ -71,6 +89,7 @@ impl Inspector {
         });
         ui.separator();
         let Some(session) = session.filter(|s| s.live()) else {
+            self.view = None;
             ui.weak(if unreal {
                 "Connect to an Unreal game to inspect live values."
             } else {
@@ -83,6 +102,24 @@ impl Inspector {
             unity: data, locks, ..
         } = &mut *state;
         let mut send = |locks: &mut Locks, edit| *message = submit(session, locks, edit);
+        let view = match self.tab {
+            0 => "none",
+            1 if unreal => "global",
+            1 => "pref",
+            2 => "field",
+            SEARCH => "match",
+            _ => "watch",
+        };
+        if self.view != Some(view) {
+            if self.view.is_none() {
+                for ((group, id), kind) in &self.watched {
+                    let id = format!("{group} {id}");
+                    send(locks, command("pin", &id, kind, "true".into()));
+                }
+            }
+            send(locks, command("view", view, "", String::new()));
+            self.view = Some(view);
+        }
         if !data.message.is_empty() {
             super::status_banner(ui, &data.message);
         }
@@ -121,22 +158,41 @@ impl Inspector {
             return;
         }
         if unreal && self.tab == 1 {
-            ui.weak("GameInstance · Live integer, float and boolean properties");
+            ui.weak("Game instance, game state and mode, player state, controller and pawn");
         } else if unreal && self.tab == 2 {
-            ui.weak("PlayerController, Character and one additional class");
+            ui.weak("Player controllers, player states, pawns and one additional class");
             ui.horizontal_wrapped(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.lookup)
+                    egui::TextEdit::singleline(&mut self.class)
                         .hint_text("Short class name")
                         .char_limit(128),
                 );
-                if ui.button("Find class").clicked() && !self.lookup.trim().is_empty() {
+                if ui.button("Find class").clicked() && !self.class.trim().is_empty() {
                     send(
                         locks,
-                        command("lookup", self.lookup.trim(), "", String::new()),
+                        command("lookup", self.class.trim(), "", String::new()),
                     );
                 }
             });
+        } else if self.tab == 2 {
+            ui.weak(
+                "Large games show the first 4,096 fields. Narrow them by class or object name.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.class)
+                        .hint_text("Part of a class or object name")
+                        .char_limit(128),
+                );
+                if ui.button("Find in game").clicked() {
+                    send(
+                        locks,
+                        command("class", self.class.trim(), "", String::new()),
+                    );
+                }
+            });
+        } else if self.tab == SEARCH {
+            self.search(ui, data.matches, data.searching, |edit| send(locks, edit));
         } else if self.tab == 1 {
             ui.weak("PlayerPrefs edits are saved to disk. Back up your game preferences first.");
             ui.horizontal_wrapped(|ui| {
@@ -157,7 +213,7 @@ impl Inspector {
                         .desired_width(330.),
                 )
                 .changed();
-            if ui.button("Rescan").clicked() {
+            if self.tab < SEARCH && ui.button("Rescan").clicked() {
                 send(locks, command("scan", "", "", String::new()));
             }
         });
@@ -168,7 +224,10 @@ impl Inspector {
             .filter(|row| match self.tab {
                 1 => row.group == if unreal { "global" } else { "pref" },
                 2 => row.group == "field",
-                _ => self.watched.contains(&(row.group.clone(), row.id.clone())),
+                SEARCH => row.group == "match",
+                _ => self
+                    .watched
+                    .contains_key(&(row.group.clone(), row.id.clone())),
             })
             .filter_map(|row| {
                 let name = translator.display_with_original(&row.name);
@@ -190,12 +249,12 @@ impl Inspector {
             })
             .collect();
         ui.weak(format!(
-            "{} matching values · {} watched",
+            "{} values shown · {} watched",
             rows.len(),
             self.watched.len()
         ));
-        if self.tab == 3 && self.watched.is_empty() {
-            ui.weak("Choose Watch next to a field or preference.");
+        if self.tab == WATCH && self.watched.is_empty() {
+            ui.weak("Choose Watch next to a value in another tab.");
         }
         let mut scroll = egui::ScrollArea::vertical().id_salt(("unity", self.tab));
         if changed {
@@ -218,6 +277,10 @@ impl Inspector {
                         if row.kind == "Bool" || valid(&row.kind, &row.value) {
                             lock_button(ui, locks, restore);
                         }
+                        if let Some(watch) = self.watch(ui, row) {
+                            let id = format!("{} {}", row.group, row.id);
+                            send(locks, command("pin", &id, &row.kind, watch.to_string()));
+                        }
                         if let Some(value) = self.edit(ui, row) {
                             send(locks, command(&row.group, &row.id, &row.kind, value));
                         }
@@ -228,16 +291,65 @@ impl Inspector {
         });
     }
 
+    fn search(&mut self, ui: &mut Ui, matches: usize, searching: bool, mut send: impl FnMut(Edit)) {
+        ui.weak("Scan for a number shown in the game. Change it in the game, enter the new number and filter until few results remain. Then edit or lock one.");
+        ui.horizontal_wrapped(|ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.target)
+                    .hint_text("100, 500 or 25.5")
+                    .char_limit(32)
+                    .desired_width(120.),
+            );
+            let value = self.target.trim().to_owned();
+            let ready = !searching && value.parse::<f64>().is_ok_and(f64::is_finite);
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let first = ui.add_enabled(ready, egui::Button::new("First Scan"));
+            let next = ui.add_enabled(
+                ready && matches > 0,
+                egui::Button::new("Next Scan (Filter)"),
+            );
+            if next.clicked() || enter && ready && matches > 0 {
+                send(command("filter", "", "", value));
+            } else if first.clicked() || enter && ready {
+                send(command("find", "", "", value));
+            }
+            if ui
+                .add_enabled(searching || matches > 0, egui::Button::new("Clear"))
+                .clicked()
+            {
+                send(command("clear", "", "", String::new()));
+            }
+            if searching {
+                ui.spinner();
+                ui.label("Scanning…");
+            } else {
+                ui.label(match matches {
+                    0 => "No matches".into(),
+                    1 => "1 match".into(),
+                    501.. => format!("{matches} matches · first 500 shown"),
+                    _ => format!("{matches} matches"),
+                });
+            }
+        });
+    }
+
+    /// The new state if Watch was toggled.
+    fn watch(&mut self, ui: &mut Ui, row: &UnityRow) -> Option<bool> {
+        let key = (row.group.clone(), row.id.clone());
+        let mut watch = self.watched.contains_key(&key);
+        if !ui.toggle_value(&mut watch, "Watch").changed() {
+            return None;
+        }
+        if watch {
+            self.watched.insert(key, row.kind.clone());
+        } else {
+            self.watched.remove(&key);
+        }
+        Some(watch)
+    }
+
     fn edit(&mut self, ui: &mut Ui, row: &UnityRow) -> Option<String> {
         let key = (row.group.clone(), row.id.clone());
-        let mut watch = self.watched.contains(&key);
-        if ui.toggle_value(&mut watch, "Watch").changed() {
-            if watch {
-                self.watched.insert(key.clone());
-            } else {
-                self.watched.remove(&key);
-            }
-        }
         ui.weak(&row.kind);
         if row.kind == "Bool" {
             let mut flag = row.value.eq_ignore_ascii_case("true");
@@ -273,4 +385,6 @@ fn preference_validation() {
     assert!(valid("Float", "0.125"));
     assert!(!valid("Float", "NaN"));
     assert!(!valid("Float", "1e60"));
+    assert!(valid("Double", "1e60") && valid("Long", "5000000000"));
+    assert!(!valid("Byte", "256") && !valid("UInt", "-1"));
 }

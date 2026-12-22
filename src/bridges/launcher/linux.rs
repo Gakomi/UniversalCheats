@@ -108,6 +108,16 @@ fn prefer_wayland(engine: Engine, text: &str, get: impl Fn(&str) -> Option<Strin
             })
 }
 
+/// The Proton version Steam last used for a prefix, as recorded by Proton.
+fn last_proton(prefix: &Path) -> Option<PathBuf> {
+    fs::read_to_string(prefix.join("config_info"))
+        .ok()?
+        .lines()
+        .filter_map(|line| line.split_once("/files/").or(line.split_once("/dist/")))
+        .map(|(dir, _)| Path::new(dir).join("proton"))
+        .find(|script| executable(script))
+}
+
 fn supports_wayland(script: &Path) -> bool {
     fs::read_to_string(script).is_ok_and(|s| s.contains("PROTON_ENABLE_WAYLAND"))
 }
@@ -146,6 +156,14 @@ pub(super) fn configure_proton(cmd: &mut Command, root: &Path) -> io::Result<()>
                     .map(PathBuf::from)
             })
     };
+    // The trainer may itself run as a Steam shortcut. Its inherited ID and
+    // prefix belong to the trainer, so prefer those of the game.
+    let app = crate::steam::installed(root);
+    let explicit = |key: &str| cmd.get_envs().any(|(k, _)| k == key);
+    let own = app
+        .as_ref()
+        .filter(|_| !explicit(DATA))
+        .map(|(id, apps)| apps.join("compatdata").join(id.to_string()));
     let steam = configured(CLIENT)
         .or_else(|| steam_roots().into_iter().find(|p| p.is_dir()))
         .ok_or_else(|| {
@@ -159,14 +177,15 @@ pub(super) fn configure_proton(cmd: &mut Command, root: &Path) -> io::Result<()>
             steam.display()
         )));
     }
-    let prefix = configured(DATA)
+    let prefix = own
+        .or_else(|| configured(DATA))
         .or_else(|| dirs::home_dir().map(|p| p.join(".local/share/UniversalCheats/compatdata")))
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| io::Error::other(format!("Set {DATA} to a writable directory.")))?;
     let prefix = std::path::absolute(&prefix)?;
     // GE's protonfixes otherwise guesses an AppID from digits in the prefix
     // path, crashing on paths like ~/.local/share/UniversalCheats/compatdata.
-    if configured("SteamAppId").is_none() && configured("SteamGameId").is_none() {
+    if app.is_none() && configured("SteamAppId").is_none() && configured("SteamGameId").is_none() {
         let id = fs::read_to_string(root.join("steam_appid.txt"))
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -203,6 +222,12 @@ pub(super) fn windows_command(
     if matches!(options.runner, Runner::Auto) {
         if let Some(script) = env::var_os("UNIVERSALCHEATS_PROTON") {
             return proton(Path::new(&script), wayland);
+        }
+        // Another Proton version can break graphics and convert the prefix.
+        if let Some(script) = crate::steam::installed(&game.root)
+            .and_then(|(id, apps)| last_proton(&apps.join("compatdata").join(id.to_string())))
+        {
+            return proton(&script, wayland);
         }
         if steam_library || wine.is_none() {
             let scripts = proton_scripts(game);
@@ -316,6 +341,41 @@ pub(crate) fn through_script(cmd: Command, script: &Path, exe: &Path) -> io::Res
         next.current_dir(dir);
     }
     Ok(next)
+}
+
+#[test]
+fn steam_games_use_their_own_prefix_and_proton() {
+    let temp = tempfile::tempdir().unwrap();
+    let apps = temp.path().join("steamapps");
+    let root = apps.join("common/Game");
+    let prefix = apps.join("compatdata/42");
+    let tool = temp.path().join("GE Proton");
+    for dir in [&root, &prefix, &tool] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let acf = r#""AppState" { "appid" "42" "name" "Game" "installdir" "Game" }"#;
+    fs::write(apps.join("appmanifest_42.acf"), acf).unwrap();
+    let script = tool.join("proton");
+    fs::write(&script, "").unwrap();
+    let info = format!("11.0-100\n{0}/files/share/fonts/\n", tool.display());
+    fs::write(prefix.join("config_info"), info).unwrap();
+    assert_eq!(last_proton(&prefix), None);
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(last_proton(&prefix), Some(script));
+
+    let data = |options: &str| {
+        let mut cmd = Command::new("proton");
+        cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", temp.path());
+        apply_options(&mut cmd, options).unwrap();
+        configure_proton(&mut cmd, &root).unwrap();
+        cmd.get_envs()
+            .find(|(k, _)| *k == "STEAM_COMPAT_DATA_PATH")
+            .and_then(|(_, v)| v.map(PathBuf::from))
+    };
+    assert_eq!(data(""), Some(prefix));
+    let other = temp.path().join("other");
+    let text = format!("STEAM_COMPAT_DATA_PATH='{}'", other.display());
+    assert_eq!(data(&text), Some(other));
 }
 
 #[test]

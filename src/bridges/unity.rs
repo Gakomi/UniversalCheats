@@ -10,6 +10,8 @@ use crate::{
 use std::io;
 
 const PLUGIN: &str = "BepInEx/plugins/UniversalCheatsUnityBridge.dll";
+/// Read by the plugin if the game restarts without our environment.
+const SESSION: &str = "BepInEx/plugins/UniversalCheatsUnityBridge.session";
 const MONO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mono.dll"));
 const IL2CPP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/il2cpp.dll"));
 
@@ -29,6 +31,8 @@ impl Bridge for Unity {
             ));
         }
         plan(game)?;
+        #[cfg(not(target_os = "android"))]
+        super::launcher::require_steam(game, options)?;
         session::launch_and_connect(game, state, options, session::Mode::Unity)
     }
 }
@@ -86,14 +90,25 @@ fn loader(game: &Game) -> io::Result<Option<&'static Runtime>> {
     Ok(None)
 }
 
-pub(super) fn install(game: &Game) -> io::Result<Installation> {
+pub(super) fn install(game: &Game, token: &str) -> io::Result<Installation> {
     provision::recover(game)?;
     let runtime = plan(game)?;
     let archive = runtime.map(Runtime::archive).transpose()?;
-    deploy(game, archive.as_deref(), plugin(game)?)
+    let files = deploy(game, archive.as_deref(), plugin(game)?, token)?;
+    if runtime.is_some_and(Runtime::generates_wrappers)
+        && let Err(e) = provision::restore_interop(game)
+    {
+        eprintln!("Cached IL2CPP wrappers were not used: {e}");
+    }
+    Ok(files)
 }
 
-fn deploy(game: &Game, archive: Option<&[u8]>, plugin: &[u8]) -> io::Result<Installation> {
+fn deploy(
+    game: &Game,
+    archive: Option<&[u8]>,
+    plugin: &[u8],
+    token: &str,
+) -> io::Result<Installation> {
     let mut assets = match archive {
         Some(bytes) => provision::unpack(bytes, "", |name| name != "changelog.txt")?,
         None => Vec::new(),
@@ -101,6 +116,10 @@ fn deploy(game: &Game, archive: Option<&[u8]>, plugin: &[u8]) -> io::Result<Inst
     assets.push(Asset {
         path: PLUGIN.into(),
         bytes: plugin.to_vec(),
+    });
+    assets.push(Asset {
+        path: SESSION.into(),
+        bytes: token.into(),
     });
     Installation::install(
         game,
@@ -172,7 +191,7 @@ mod tests {
             assert!(loader(&game).unwrap().is_some());
             let core_path = format!("BepInEx/core/{core}");
             let zip = archive(&["winhttp.dll", "changelog.txt", &core_path]);
-            let files = deploy(&game, Some(&zip), b"plugin").unwrap();
+            let files = deploy(&game, Some(&zip), b"plugin", "/a").unwrap();
             assert!(root.join("winhttp.dll").is_file() && !root.join("changelog.txt").exists());
             // Our own leftovers must not look like the user's installation.
             assert!(loader(&game).unwrap().is_some());
@@ -186,9 +205,10 @@ mod tests {
             // Existing: only the plugin comes and goes.
             fs::write(root.join(&core_path), "loader").unwrap();
             assert!(loader(&game).unwrap().is_none());
-            let files = deploy(&game, None, b"plugin").unwrap();
-            assert!(deploy(&game, None, b"collision").is_err());
+            let files = deploy(&game, None, b"plugin", "/a").unwrap();
+            assert!(deploy(&game, None, b"collision", "/a").is_err());
             assert_eq!(fs::read(root.join(PLUGIN)).unwrap(), b"plugin");
+            assert_eq!(fs::read(root.join(SESSION)).unwrap(), b"/a");
             drop(files);
             assert!(!root.join(PLUGIN).exists());
             assert_eq!(fs::read(root.join(&core_path)).unwrap(), b"loader");

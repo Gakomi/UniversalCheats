@@ -32,23 +32,30 @@ Unity and Unreal games need a mod loader: BepInEx or UE4SS. If the game already 
 
 2. Writes `.universalcheats-unity-manifest.json` or `.universalcheats-unreal-manifest.json` in the game root, listing every file it will add, then extracts the loader. It never overwrites a file. If a file such as `winhttp.dll` or `dwmapi.dll` already exists, the launch stops with a message.
 3. On Linux, adds `winhttp=n,b` (Unity) or `dwmapi=n,b` (Unreal; `xinput1_3=n,b` for older UE4SS installations) to `WINEDLLOVERRIDES` for Wine and Proton. Your other overrides are kept. Native Linux Unity games start through BepInEx's `run_bepinex.sh`.
-4. Removes the loader when the game exits. After **Disconnect** the loader stays until the game closes, because the running game still uses it. Loader logs, caches and settings created in a temporary installation are removed too. Files you add, and installed files that changed, are kept.
+4. Removes the loader when the game exits, meaning all of its processes, not just the launcher that started it. After **Disconnect** the loader stays until the game closes, because the running game still uses it. Loader logs, caches and settings created in a temporary installation are removed too. Files you add, and installed files that changed, are kept.
 
 If the trainer or computer stops first, close the game and launch it again, or choose **Restore Clean Backup**. Both use the manifest to clean up.
 
 To start the game from its own Steam entry, choose **Copy Steam launch option** and paste it into the game's **Properties → Launch Options**. It reads `"/absolute/path/to/universal_cheats" --wrap %command%`. The loader and DLL override are then set up as above. **Launch via Steam for Achievements** is not available for Unity and Unreal because the Steam client cannot pass on the private session token.
 
-The first IL2CPP launch can take several minutes and needs internet access while BepInEx generates its wrappers. A temporary installation repeats this on each launch. Install BepInEx yourself to keep the result. UE4SS needs the Microsoft Visual C++ runtime, which most Unreal games already install.
+The first IL2CPP launch can take several minutes and needs internet access while BepInEx generates its wrappers. They are kept in `~/.config/UniversalCheats/runtimes/interop-cache/` (often over 100 MB per game) and reused until the game is updated. You can delete that folder at any time. UE4SS needs the Microsoft Visual C++ runtime, which most Unreal games already install.
+
+### Steam games started directly
+
+Start Steam first; offline mode is fine. **Launch & Connect** then uses the game's own AppID and, on Linux, its own prefix (`steamapps/compatdata/<appid>`), so your saves and settings are the same as when Steam starts the game. With the **Auto** runner it also uses the Proton version Steam last used for that game. A runner you select, or `STEAM_COMPAT_DATA_PATH` in the launch options, takes priority. Back up your saves before editing values.
+
+Earlier versions started these games in a separate prefix. Progress from such a session is in `~/.local/share/UniversalCheats/compatdata`.
 
 ## Unreal Engine 4/5 (desktop)
 
 Select the game root or `Project/Binaries/Win64/Project-Win64-Shipping.exe`. Select the specific shipping executable if several exist. An existing UE4SS is used if `UE4SS.dll` and `Mods/` are beside that executable or under `ue4ss/`. LuaSocket is not needed: the mod and trainer exchange small files in the mod's `ipc` folder. If the trainer stays at **Waiting for game**, check `UE4SS.log`; UE4SS may not support that game.
 
 - **Speed & TimeScale** edits `WorldSettings.TimeDilation` from 0.05× to 10×. On disconnect the mod restores the original value if the game still uses the trainer setting.
-- **Globals** lists `GameInstance` properties. **Object & Property Inspector** scans `PlayerController` and `Character`. Enter a short class name and choose **Find class** to add another class. Search and edit integer, float and boolean properties. Scans are limited to 128 objects and snapshots to 4,096 properties.
+- **Globals** lists the game instance, game mode, game state, player state, player controller and controlled pawn. It is read again every few seconds and after a level change. **Object & Property Inspector** scans all player controllers, player states and pawns. Enter a short class name and choose **Find class** to add another class. Integer, float and boolean properties can be edited, including those in simple structs. Network and input settings that every actor has are left out. Scans are limited to 128 objects and snapshots to 4,096 properties.
+- **Search by Value** finds a number anywhere in the game. See [Search by Value](#search-by-value).
 - **Watchlist** follows selected properties during the session. Scene changes can invalidate objects. Disconnecting leaves property edits in place; games may save those changes.
 
-The temporary mod is `Mods/UniversalCheatsUEBridge/`. A temporary UE4SS is installed without its bundled mods. Loading and removal of the official UE4SS release have been tested under Wine, and the Lua mod with simulated UE4SS objects. Compatibility with real games is unverified.
+The temporary mod is `Mods/UniversalCheatsUEBridge/`. A temporary UE4SS is installed without its bundled mods, with its console, hot reload and unneeded hooks off. It has been tested with one Unreal Engine 5.8 game under Proton, up to its opening screens. Other games may differ.
 
 ## Unity (desktop)
 
@@ -56,10 +63,22 @@ Select an offline game. An existing **BepInEx 5 (Mono)** or **BepInEx 6 (IL2CPP)
 
 - **Speed & TimeScale:** Set scaled time from 0× to 10×. Games can override the setting or use unscaled time.
 - **PlayerPrefs:** Scan saved keys or look up an exact key. **Set saves edits to disk immediately.** Back up preferences first.
-- **Class & Object Inspector:** Search active components by class, object, field or value. The inspector supports mutable integer, float, boolean and string fields. IL2CPP requires generated wrappers and available field metadata.
+- **Class & Object Inspector:** Search active components by class, object, field or value. Large games show the first 4,096 fields; use **Find in game** with part of a class or object name to list others. The inspector supports mutable integer, float, boolean and string fields. IL2CPP requires generated wrappers and available field metadata.
+- **Search by Value:** Find a number in any active component. See [Search by Value](#search-by-value).
 - **Watchlist:** Follow selected fields and preferences until disconnect. Object watches use instance IDs and may disappear when a scene unloads.
 
-The temporary plugin is `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. It has been tested with a mock Unity runtime; compatibility with individual games is unverified.
+The temporary plugin is `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. It keeps trying to connect while the game loads. It has been tested with a mock Mono runtime and one Unity 6 IL2CPP game under Proton. Other games may differ.
+
+## Search by Value
+
+For Unity and Unreal, when you know a number but not its name:
+
+1. Open **Search by Value**, enter the number shown in the game, such as `100` or `25.5`, and choose **First Scan**.
+2. Change the number in the game, for example by spending money.
+3. Enter the new number and choose **Next Scan (Filter)**. Repeat until few results remain.
+4. Edit a result, hold it with **🔒**, or add it to the **Watchlist**.
+
+Decimal values match what a game would display: `100` also finds 99.6, and `25.5` finds 25.52. Up to 50,000 matches are kept and the first 500 are shown. Values inside lists, or in objects that are not active components, are not found. Some games show a copy of the real value, so an edit may have no effect.
 
 ## Ren'Py
 
@@ -109,8 +128,8 @@ Choose **🔒** beside a value to hold it at its current amount. Locked rows are
 | --- | --- |
 | RPG Maker | Gold, actor level/HP/MP/EXP and stats, items, switches, and number, text or true/false variables |
 | Ren'Py | Store variables and flags, including watched ones |
-| Unity | Time scale, PlayerPrefs, inspected fields and watched values |
-| Unreal | Time dilation, globals, inspected properties and watched values |
+| Unity | Time scale, PlayerPrefs, inspected fields, search results and watched values |
+| Unreal | Time dilation, globals, inspected properties, search results and watched values |
 
 The bridge restores locked values inside the game's own loop. The trainer also checks each snapshot and sends the lock again if a value has changed. The game can still use a different value briefly between checks.
 

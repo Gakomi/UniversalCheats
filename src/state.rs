@@ -63,6 +63,11 @@ pub struct UnityState {
     pub scale: f32,
     pub rows: Vec<UnityRow>,
     pub message: String,
+    /// Results of the value search, of which only the first are in `rows`.
+    #[serde(default)]
+    pub matches: usize,
+    #[serde(default)]
+    pub searching: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -146,6 +151,7 @@ impl GameState {
                     .find(|r| r.id == *id && r.group == *action)?;
                 match kind.as_str() {
                     "Float" => value.parse::<f32>().ok()? == row.value.parse::<f32>().ok()?,
+                    "Double" => value.parse::<f64>().ok()? == row.value.parse::<f64>().ok()?,
                     "Bool" => value.eq_ignore_ascii_case(&row.value),
                     _ => *value == row.value,
                 }

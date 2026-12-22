@@ -32,8 +32,51 @@ impl Bridge for Unreal {
             ));
         }
         plan(game)?;
+        #[cfg(not(target_os = "android"))]
+        super::launcher::require_steam(game, options)?;
         session::launch_and_connect(game, state, options, session::Mode::Unreal)
     }
+}
+
+/// Keep only what our mod needs. Every other hook runs game code through
+/// UE4SS, which costs time and is one more thing that can break a game.
+const SETTINGS: &[(&str, &str)] = &[
+    ("EnableHotReloadSystem", "0"),
+    ("EnableAutoReloadingLuaMods", "0"),
+    ("bUseUObjectArrayCache", "false"),
+    ("LoadAllAssetsBeforeDumpingObjects", "0"),
+    ("LoadAllAssetsBeforeGeneratingCXXHeaders", "0"),
+    ("ConsoleEnabled", "0"),
+    ("GuiConsoleEnabled", "0"),
+    ("GuiConsoleVisible", "0"),
+    ("HookProcessInternal", "0"),
+    ("HookProcessLocalScriptFunction", "0"),
+    ("HookInitGameState", "0"),
+    ("HookLoadMap", "1"),
+    ("HookCallFunctionByNameWithArguments", "0"),
+    ("HookBeginPlay", "0"),
+    ("HookEndPlay", "0"),
+    ("HookLocalPlayerExec", "0"),
+    ("HookAActorTick", "0"),
+    ("HookEngineTick", "1"),
+    ("HookGameViewportClientTick", "0"),
+    ("HookUObjectProcessEvent", "0"),
+    ("HookProcessConsoleExec", "0"),
+    ("HookUStructLink", "0"),
+];
+
+fn configure(ini: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(ini);
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let key = line.split('=').next().unwrap_or_default().trim();
+        match SETTINGS.iter().find(|(name, _)| *name == key) {
+            Some((name, value)) => out.push_str(&format!("{name} = {value}")),
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out.into_bytes()
 }
 
 /// Folder of the shipping executable, where UE4SS is loaded from.
@@ -142,6 +185,8 @@ fn deploy(game: &Game, archive: Option<&[u8]>, token: &str) -> io::Result<Instal
     for asset in &mut assets {
         if asset.path.ends_with("/Mods/mods.txt") {
             asset.bytes = b"; Temporary UE4SS installed by UniversalCheats\n".to_vec();
+        } else if asset.path.ends_with("/UE4SS-settings.ini") {
+            asset.bytes = configure(&asset.bytes);
         }
     }
     let folder = base.join("Mods").join(NAME);
@@ -182,6 +227,15 @@ pub(super) fn prepare(
 mod tests {
     use super::*;
     use std::{fs, io::Write};
+
+    #[test]
+    fn settings_are_conservative() {
+        let ini = b"; HookBeginPlay = 1\r\n[Hooks]\r\nHookBeginPlay  = 1\r\nHookEngineTick = 1\r\nOther = 5\r\n";
+        assert_eq!(
+            String::from_utf8(configure(ini)).unwrap(),
+            "; HookBeginPlay = 1\n[Hooks]\nHookBeginPlay = 0\nHookEngineTick = 1\nOther = 5\n"
+        );
+    }
 
     #[test]
     fn existing_and_temporary_ue4ss() {

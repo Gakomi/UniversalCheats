@@ -15,8 +15,9 @@ use tokio::io::DuplexStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
 const POLL: Duration = Duration::from_millis(20);
-/// The mod sends a heartbeat every second, even while the game is loading.
-const SILENCE: Duration = Duration::from_secs(10);
+/// The mod sends a heartbeat every second, but not while a level is loading.
+/// It connects again after a longer pause.
+const SILENCE: Duration = Duration::from_secs(20);
 const MAX: u64 = 32 * 1024 * 1024;
 const NAMES: [&str; 5] = [
     "session",

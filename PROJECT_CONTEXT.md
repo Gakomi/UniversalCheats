@@ -70,6 +70,17 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   before download, recovery and installation.
 - `launcher/linux.rs` merges `WINEDLLOVERRIDES` with user and inherited
   rules, and puts `run_bepinex.sh` before native games, also for `--wrap`.
+- `steam::installed` maps a folder to its AppID through `appmanifest_*.acf`.
+  Direct launches set `SteamAppId` and `SteamGameId`, use the game's own
+  `compatdata` prefix and, for the Auto runner, the Proton recorded in the
+  prefix's `config_info`. A wrong AppID makes `SteamAPI_Init` fail and the
+  game exit; a blank prefix hides saves. User options take priority.
+- `steam::monitor` follows game processes, not the child we spawned. Cleanup
+  needs both no matching process and no connection. A Steam relaunch drops
+  our environment, so the token is also in a session file.
+- `BepInEx/interop` and `unity-libs` are copied to `interop-cache/<hash>` on
+  cleanup and restored on install. `assembly-hash.txt` is copied last;
+  BepInEx compares it and regenerates wrappers for an updated game.
 
 ## Unreal Engine 4/5
 
@@ -83,16 +94,18 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   files in the mod's `ipc/` folder. Each message starts with the session
   token and is renamed into place; the reader deletes it. The mod sends a
   heartbeat every second. Removing `ipc/session` ends it.
-- `bridges_src/unreal/Scripts/main.lua` authenticates with the inherited
-  session path. Direct launch or `--wrap` is required.
-  The async loop schedules UE4SS reflection on the game thread. The UI
-  reuses Unity's scalar row and edit schema with Unreal snapshot aliases.
-  Globals are `GameInstance` properties. Object scans include controllers,
-  characters and one optional user class. Time dilation is conditionally
-  restored on disconnect. Property edits can persist in saves.
+- `bridges_src/unreal/Scripts/main.lua` runs on the game thread through
+  `LoopInGameThreadWithDelay`; older UE4SS falls back to `LoopAsync`. Object
+  references are dropped before a level loads. The UI reuses Unity's scalar
+  row and edit schema with Unreal snapshot aliases. Time dilation is
+  conditionally restored on disconnect. Property edits can persist in saves.
+- Property classes are compared by name because `PropertyTypes` lacks
+  `DoubleProperty`, the type of every UE5 Blueprint float.
+- `SETTINGS` in `unreal.rs` rewrites a temporary `UE4SS-settings.ini`. Only
+  the engine tick and load map hooks stay on.
 - The mailbox round trip uses stock Lua with mock UE4SS objects. A Wine test
   loads the official UE4SS in a stand-in executable, but UE4SS starts Lua
-  mods only after finding a real engine. Real games remain untested.
+  mods only after finding a real engine. Use `real_game_smoke` for that.
 
 ## Unity
 
@@ -105,7 +118,8 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - `src/bridges/unity.rs` uses the game's BepInEx or provisions one. With an
   existing loader only `UniversalCheatsUnityBridge.dll` comes and goes.
 - The child inherits `UNIVERSALCHEATS_SESSION`, the random path used by
-  the shared loopback WebSocket. Use direct launch or Steam `--wrap`;
+  the shared loopback WebSocket. The plugin retries the connection every
+  second. Use direct launch or Steam `--wrap`;
   a running Steam client or external Android container cannot reliably
   inherit this variable. Native Linux folder selection prefers an executable
   `run_bepinex.sh`.
@@ -120,9 +134,19 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   edit calls `PlayerPrefs.Save()` and persists after disconnect. Field edits
   remain subject to game logic. The plugin restores the initial time scale
   if the game still uses the last trainer setting.
-- `src/ui/unity.rs` contains time controls, PlayerPrefs, class/object search
-  and session-local watches. Only names enter translation. Real Mono and
-  IL2CPP game execution, Windows DLL locking and Proton remain unverified.
+- `src/ui/unity.rs` contains time controls, PlayerPrefs, class/object search,
+  value search and session-local watches. Only names enter translation. Real
+  Mono games and Windows DLL locking remain unverified.
+- IL2CPP strips engine methods a game never calls, such as
+  `PlayerPrefs.HasKey`, and the restored version can fail. Guard such calls.
+
+## Value search and views (Unity and Unreal)
+
+- The UI sends `view` with the open tab. Bridges only sample rows for that
+  tab, plus `pin` (watched) and locked rows.
+- `find` scans active objects, `filter` narrows the kept slots and `clear`
+  drops them. Work is sliced to 3 to 4 ms per step. Snapshots report
+  `matches` and `searching` and carry the first 500 results as group `match`.
 
 ## Ren'Py
 
@@ -186,6 +210,8 @@ RENPY_SDK=/path/to/renpy-sdk cargo test --locked renpy_sdk_round_trip -- --ignor
 # Optional Unity protocol and lifecycle test (Linux, .NET SDK 8, mock engine):
 dotnet build tests/unity
 cargo test --locked unity_mock_round_trip -- --ignored
+# Optional real Unity or Unreal game (use a copy; it is closed by force):
+UNIVERSALCHEATS_GAME=/path/to/game.exe cargo test --locked real_game_smoke -- --ignored --nocapture
 # Optional RGSS bridge test (any Ruby from 1.8, once per version 1, 2 and 3):
 ruby tests/mock-rgss.rb 3
 ```
