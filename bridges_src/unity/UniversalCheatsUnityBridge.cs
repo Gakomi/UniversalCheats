@@ -41,6 +41,7 @@ namespace UniversalCheats
         private Bridge bridge;
         public void Awake() => Guard(() => { if (Bridge.Enabled) bridge = new Bridge(); });
         public void Update() => Guard(() => bridge?.Tick());
+        public void OnApplicationQuit() => Guard(() => bridge?.Stop());
         public void OnDestroy() => Guard(() => bridge?.Stop());
 
         private static string failure;
@@ -105,11 +106,11 @@ namespace UniversalCheats
         private List<Slot> found = new List<Slot>();
         private IEnumerator<bool> scan, search;
         private Frame latest;
-        private float quietUntil, nextSnapshot, nextPrefs;
+        private float quietUntil, nextSnapshot, nextPrefs, nextWindow;
         private int scene;
         private float? originalScale, appliedScale;
         private string message = "", view = "", filter = "";
-        private bool scanned, stopped, stale = true, scenes = true;
+        private bool scanned, stopped, borderless, stale = true, scenes = true;
         private volatile bool connected;
 
         public Bridge() { Task.Run(Exchange); }
@@ -196,6 +197,7 @@ namespace UniversalCheats
             if (stopped) return;
             stopped = true;
             stop.Cancel();
+            try { if (borderless) RememberExclusive(); } catch (Exception) { }
             Release();
         }
 
@@ -247,8 +249,37 @@ namespace UniversalCheats
             return now < quietUntil;
         }
 
+        // Kept apart, as Unity versions before 2018.1 lack these.
+        private static bool IsExclusive() => Screen.fullScreenMode == FullScreenMode.ExclusiveFullScreen;
+        private static void SetBorderless() => Screen.fullScreenMode = FullScreenMode.FullScreenWindow;
+
+        // Where Unity saves the mode for the next start. The game is closing,
+        // so changing the mode itself has no effect any more.
+        private static void RememberExclusive()
+        {
+            PlayerPrefs.SetInt("Screenmanager Fullscreen mode", (int)FullScreenMode.ExclusiveFullScreen);
+            PlayerPrefs.Save();
+        }
+
+        // In exclusive full screen the game minimizes itself when the overlay
+        // takes the focus. Games choose the mode in their own settings, so the
+        // command line alone cannot prevent that.
+        private void KeepVisible(float now)
+        {
+            if (now < nextWindow) return;
+            nextWindow = now + 1;
+            try
+            {
+                if (!IsExclusive()) return;
+                SetBorderless();
+                borderless = true;
+            }
+            catch (Exception) { nextWindow = float.PositiveInfinity; }
+        }
+
         public void Tick()
         {
+            KeepVisible(Time.realtimeSinceStartup);
             if (!connected) { if (scanned) Release(); return; }
             var now = Time.realtimeSinceStartup;
             if (!scanned) { scanned = true; DiscoverKeys(); }

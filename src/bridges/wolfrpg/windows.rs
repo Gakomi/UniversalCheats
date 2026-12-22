@@ -56,19 +56,27 @@ impl Process {
         })
     }
 
-    /// Private writable memory: heaps, stacks and the game's own data section.
-    /// Empty once the process has ended.
-    pub(crate) fn regions(&self) -> io::Result<Vec<Range<u64>>> {
+    pub(crate) fn alive(&self) -> bool {
         const RUNNING: u32 = 259;
         let mut code = 0;
         // SAFETY: valid handle and output pointer.
-        if unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &mut code) } == 0 {
-            return Err(io::Error::last_os_error());
+        unsafe {
+            GetExitCodeProcess(self.handle.as_raw_handle(), &mut code) != 0 && code == RUNNING
         }
+    }
+
+    /// Unknown. Games that close their window but never end are a Wine problem.
+    pub(crate) fn has_window(&self) -> Option<bool> {
+        None
+    }
+
+    pub(crate) fn kill(&self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Private writable memory: heaps, stacks and the game's own data section.
+    pub(crate) fn regions(&self) -> io::Result<Vec<Range<u64>>> {
         let mut regions = Vec::new();
-        if code != RUNNING {
-            return Ok(regions);
-        }
         let mut address = 0u64;
         while address < self.limit {
             // SAFETY: the structure is plain data and valid when zeroed.

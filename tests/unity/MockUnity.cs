@@ -32,6 +32,11 @@ namespace UnityEngine
         public static string companyName => "UniversalCheats";
         public static string productName => "Test";
     }
+    public enum FullScreenMode { ExclusiveFullScreen, FullScreenWindow, MaximizedWindow, Windowed }
+    public static class Screen
+    {
+        public static FullScreenMode fullScreenMode { get; set; }
+    }
     public static class Time
     {
         public static float timeScale = 1;

@@ -107,6 +107,40 @@ fn chord(combo: PadCombo, button: Button, pressed: impl Fn(Button) -> bool) -> b
         .any(|set| set.contains(&button) && set.iter().all(|b| pressed(*b)))
 }
 
+/// Asks the X server whether the shortcut key is really held down.
+#[cfg(target_os = "linux")]
+struct KeyState {
+    connection: x11rb::rust_connection::RustConnection,
+    code: u8,
+}
+
+#[cfg(target_os = "linux")]
+impl KeyState {
+    fn new(key: ToggleKey) -> Option<Self> {
+        use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
+        let (connection, _) = x11rb::connect(None).ok()?;
+        let first = connection.setup().min_keycode;
+        let count = connection.setup().max_keycode - first + 1;
+        let map = connection.get_keyboard_mapping(first, count).ok()?;
+        let map = map.reply().ok()?;
+        let index = map
+            .keysyms
+            .chunks(usize::from(map.keysyms_per_keycode).max(1))
+            .position(|names| names.contains(&key.keysym()))?;
+        Some(Self {
+            connection,
+            code: first + index as u8,
+        })
+    }
+
+    fn released(&self) -> bool {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let keys = self.connection.query_keymap().ok();
+        keys.and_then(|k| k.reply().ok())
+            .is_some_and(|k| k.keys[usize::from(self.code / 8)] >> (self.code % 8) & 1 == 0)
+    }
+}
+
 pub struct Overlay {
     pad: Option<Gilrs>,
     #[cfg(target_os = "linux")]
@@ -115,6 +149,11 @@ pub struct Overlay {
     saved: AppSettings,
     save_error: Option<String>,
     hotkey: Option<(GlobalHotKeyManager, HotKey)>,
+    /// When the shortcut was pressed, until its release is reported.
+    #[cfg(target_os = "linux")]
+    held: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    key_state: Option<KeyState>,
     /// Key last passed to the system, even if registration failed.
     requested: Option<ToggleKey>,
     capturing: bool,
@@ -152,6 +191,10 @@ impl Overlay {
             saved,
             save_error: None,
             hotkey: None,
+            #[cfg(target_os = "linux")]
+            held: None,
+            #[cfg(target_os = "linux")]
+            key_state: None,
             requested: None,
             capturing: false,
             keyboard: None,
@@ -185,6 +228,33 @@ impl Overlay {
             let _ = manager.unregister(key);
         }
         self.hotkey = wanted.and_then(Self::register_hotkey);
+        #[cfg(target_os = "linux")]
+        {
+            self.held = None;
+            self.key_state = self.hotkey.as_ref().and(wanted).and_then(KeyState::new);
+        }
+    }
+
+    /// The release is lost when a window takes the focus while the key is
+    /// down, which our own window does. The shortcut would then ignore the
+    /// next press, so start over.
+    #[cfg(target_os = "linux")]
+    fn recover_hotkey(&mut self) {
+        if self
+            .held
+            .is_some_and(|at| at.elapsed() > Duration::from_millis(250))
+            && self.key_state.as_ref().is_some_and(KeyState::released)
+        {
+            self.held = None;
+            // A new connection could not reserve the key before this one ends.
+            if let Some((manager, key)) = &self.hotkey {
+                let _ = manager.unregister(*key);
+                if let Err(e) = manager.register(*key) {
+                    eprintln!("Global shortcut unavailable: {e}");
+                    self.hotkey = None;
+                }
+            }
+        }
     }
 
     /// Consume keyboard input until a supported key or Escape is pressed.
@@ -258,11 +328,20 @@ impl Overlay {
         let combo = self.settings().toggle_pad;
         let id = self.hotkey.as_ref().map(|(_, key)| key.id());
         // Drain every event; one may belong to a shortcut that was just replaced.
-        let pressed = GlobalHotKeyEvent::receiver()
-            .try_iter()
-            .filter(|e| e.state == HotKeyState::Pressed && Some(e.id) == id)
-            .count()
-            > 0;
+        let mut pressed = false;
+        for event in GlobalHotKeyEvent::receiver().try_iter() {
+            if Some(event.id) != id {
+                continue;
+            }
+            let down = event.state == HotKeyState::Pressed;
+            pressed |= down;
+            #[cfg(target_os = "linux")]
+            {
+                self.held = down.then(Instant::now);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        self.recover_hotkey();
         if pressed && self.capturing {
             // The system swallowed the key that is already bound. Keep it.
             self.capturing = false;

@@ -98,7 +98,16 @@ pub(crate) fn client_running() -> bool {
         .any(|p| p.name().eq_ignore_ascii_case(name))
 }
 
-fn scan_roots(roots: Vec<PathBuf>) -> Vec<App> {
+/// One value from the main section of a VDF file.
+#[cfg(target_os = "linux")]
+pub(crate) fn value(path: &Path, name: &str) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let vdf = keyvalues_parser::parse(text.trim_start_matches('\u{feff}')).ok()?;
+    Some(field(vdf.value.get_obj()?, name)?.to_owned())
+}
+
+/// The `steamapps` directories of all libraries.
+pub(crate) fn libraries(roots: Vec<PathBuf>) -> BTreeSet<PathBuf> {
     let mut libraries = BTreeSet::new();
     for root in roots {
         let Ok(apps) = root.join("steamapps").canonicalize() else {
@@ -131,8 +140,12 @@ fn scan_roots(roots: Vec<PathBuf>) -> Vec<App> {
             }
         }
     }
+    libraries
+}
+
+fn scan_roots(roots: Vec<PathBuf>) -> Vec<App> {
     let mut games = Vec::new();
-    for dir in libraries {
+    for dir in libraries(roots) {
         for file in fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = file.path();
             if path.extension().is_some_and(|s| s == "acf")

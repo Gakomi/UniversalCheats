@@ -154,6 +154,9 @@ pub struct Trainer {
     unity: unity::Inspector,
     wolf: wolfrpg::Inspector,
     message: String,
+    /// A copy of the game is running that we have no access to.
+    #[cfg(target_os = "linux")]
+    stray: bool,
     session: Option<Session>,
     draft: Option<(u32, String)>,
 }
@@ -213,6 +216,8 @@ impl Trainer {
             unity: Default::default(),
             wolf: Default::default(),
             message: String::new(),
+            #[cfg(target_os = "linux")]
+            stray: false,
             session: None,
             draft: None,
         };
@@ -247,12 +252,16 @@ impl Trainer {
             settings: self.options.settings.clone(),
             ..Default::default()
         };
+        self.wolf = wolfrpg::Inspector::new(&game);
+        #[cfg(target_os = "linux")]
+        {
+            self.stray = needs_wrapper(&game.scripts) && !bridges::strays(&game).is_empty();
+        }
+        let game = self.game.insert(game);
         self.session = Some(
-            bridges::launch_and_connect(&game, self.state.clone(), &options)
+            bridges::launch_and_connect(game, self.state.clone(), &options)
                 .map_err(|e| e.to_string())?,
         );
-        self.wolf = wolfrpg::Inspector::new(&game);
-        self.game = Some(game);
         self.wrapped_game = true;
         Ok(())
     }
@@ -493,6 +502,10 @@ impl Trainer {
     /// Launch the selected game, downloading a missing loader first.
     fn launch(&mut self) {
         let Some(game) = &self.game else { return };
+        #[cfg(target_os = "linux")]
+        {
+            self.stray = needs_wrapper(&game.scripts) && !bridges::strays(game).is_empty();
+        }
         #[cfg(not(target_os = "android"))]
         match bridges::runtime_plan(game) {
             Ok(Some(runtime)) if runtime.cached().is_none() => {
@@ -682,6 +695,22 @@ impl Trainer {
                 }
         } else if !self.message.is_empty() {
             status_banner(ui, &self.message);
+            #[cfg(target_os = "linux")]
+            if self.stray
+                && let Some(game) = &self.game
+                && ui
+                    .button("End Old Game Process")
+                    .on_hover_text(
+                        "Closes the running copy at once. Progress it has not saved is lost.",
+                    )
+                    .clicked()
+            {
+                self.stray = false;
+                self.message = match bridges::end_strays(game) {
+                    Ok(()) => "The old game process has ended. Ready to launch.".into(),
+                    Err(e) => format!("Could not end the old game process: {e}"),
+                };
+            }
         }
     }
 

@@ -269,14 +269,20 @@ pub(super) fn launch_and_connect(
         }
         Mode::Unity => {
             #[cfg(not(target_os = "android"))]
-            command.env("UNIVERSALCHEATS_SESSION", &path);
+            {
+                command.env("UNIVERSALCHEATS_SESSION", &path);
+                unity::borderless(game, &mut command);
+            }
             Installation::Files(unity::install(game, &path)?)
         }
         Mode::Godot => Installation::Files(godot::install(game, &path)?),
         #[cfg(not(target_os = "android"))]
         Mode::WolfRpg => {
             #[cfg(target_os = "linux")]
-            super::wolfrpg::adopt_descendants()?;
+            {
+                super::wolfrpg::adopt_descendants()?;
+                launcher::release_pipes(&mut command);
+            }
             Installation::None
         }
         Mode::RenPy => Installation::RenPy(renpy::Installation::install(game, &path)?),
@@ -410,17 +416,27 @@ async fn serve_memory(
     status: &watch::Sender<Status>,
 ) -> io::Result<String> {
     use super::wolfrpg;
+    use std::time::Instant;
     use tokio_util::codec::{Framed, LinesCodec};
     let mut processes = sysinfo::System::new();
+    let mut ended: Option<Instant> = None;
     loop {
         match wolfrpg::find(&mut processes, exe) {
             Ok(Some(process)) => {
+                let start = Instant::now();
                 let (session, side) = tokio::io::duplex(1024 * 1024);
                 // The engine closes its side when the game exits.
                 tokio::join!(
                     wolfrpg::run(process, side),
                     exchange(Framed::new(session, LinesCodec::new()), state, status, None),
                 );
+                // One that ends right away was a launcher or is starting again.
+                // Then the monitor decides, which waits longer.
+                ended = (start.elapsed() >= Duration::from_secs(5)).then(Instant::now);
+            }
+            // Only the game counts. Wine's own programs may stay a while.
+            Ok(None) if ended.is_some_and(|at| at.elapsed() >= Duration::from_secs(1)) => {
+                return Ok("Game exited.".into());
             }
             Ok(None) => (),
             Err(e) => {

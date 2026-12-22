@@ -91,6 +91,22 @@ impl ToggleKey {
         }
     }
 
+    /// The X11 name of the key.
+    #[cfg(target_os = "linux")]
+    pub fn keysym(self) -> u32 {
+        match self {
+            Self::PageUp => 0xff55,
+            Self::PageDown => 0xff56,
+            Self::Home => 0xff50,
+            Self::End => 0xff57,
+            Self::Insert => 0xff63,
+            Self::Pause => 0xff13,
+            Self::Grave => 0x60,
+            // F1 is 112 there and 0xffbe here. The rest follow in order.
+            _ => 0xffbe + self.dom_code() - 112,
+        }
+    }
+
     /// egui has no Pause key, so Pause can only be picked from the list.
     pub fn egui(self) -> Option<eframe::egui::Key> {
         use eframe::egui::Key;
@@ -223,4 +239,6 @@ fn toggle_keys_map_to_every_input_api() {
     }
     assert_eq!(ToggleKey::F1.dom_code(), 112);
     assert_eq!(ToggleKey::F12.dom_code(), 123);
+    #[cfg(target_os = "linux")]
+    assert_eq!(ToggleKey::F12.keysym(), 0xffc9);
 }

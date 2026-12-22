@@ -9,7 +9,7 @@ trap 'rm -rf "$work"' EXIT
 export HOME="$work/home" XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache"
 mkdir -p "$HOME" "$work/game" "$(dirname "$4")"
 [ "$1" = 3 ] && other=4 || other=3
-for file in Global Player; do
+for file in Global Player Item; do
 	sed "/ #$other\$/d; s/ #$1\$//" "$here/$file.gd" > "$work/game/$file.gd"
 done
 cd "$work/game"

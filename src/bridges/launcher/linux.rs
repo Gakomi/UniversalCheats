@@ -202,6 +202,77 @@ pub(super) fn configure_proton(cmd: &mut Command, root: &Path) -> io::Result<()>
     Ok(())
 }
 
+/// The command of the Steam Linux Runtime that a Proton version asks for.
+fn steam_runtime(proton: &Path) -> Option<Vec<PathBuf>> {
+    let folder = proton.parent()?;
+    let id = crate::steam::value(&folder.join("toolmanifest.vdf"), "require_tool_appid")?;
+    let mut libraries = crate::steam::libraries(steam_roots());
+    libraries.extend(
+        proton
+            .ancestors()
+            .find(|p| p.ends_with("steamapps"))
+            .map(Path::to_owned),
+    );
+    libraries.iter().find_map(|apps| {
+        let name = crate::steam::value(&apps.join(format!("appmanifest_{id}.acf")), "installdir")?;
+        let runtime = apps.join("common").join(name);
+        let line = crate::steam::value(&runtime.join("toolmanifest.vdf"), "commandline")?;
+        let line = line.replace("%verb%", "waitforexitandrun");
+        let mut words = shlex::split(&line)?.into_iter();
+        let program = runtime.join(words.next()?.trim_start_matches('/'));
+        executable(&program).then(|| {
+            std::iter::once(program)
+                .chain(words.map(PathBuf::from))
+                .collect()
+        })
+    })
+}
+
+/// Start Proton as Steam does, with the libraries it was built for. Without
+/// them a 32-bit game may lose Proton's normal sound output and stutter.
+pub(super) fn in_steam_runtime(cmd: Command, root: &Path) -> Command {
+    let proton = Path::new(cmd.get_program()).to_owned();
+    let Some(runtime) = steam_runtime(&proton) else {
+        eprintln!("Steam Linux Runtime not found. Starting Proton without it.");
+        return cmd;
+    };
+    let mut next = Command::new(&runtime[0]);
+    next.args(&runtime[1..]).arg(&proton).args(cmd.get_args());
+    // The runtime shows a game only these folders and the home folder.
+    next.env("STEAM_COMPAT_INSTALL_PATH", root);
+    next.env("STEAM_COMPAT_TOOL_PATHS", proton.parent().unwrap_or(root));
+    copy_settings(&cmd, &mut next);
+    next
+}
+
+fn copy_settings(from: &Command, to: &mut Command) {
+    for (key, value) in from.get_envs() {
+        match value {
+            Some(value) => to.env(key, value),
+            None => to.env_remove(key),
+        };
+    }
+    if let Some(dir) = from.get_current_dir() {
+        to.current_dir(dir);
+    }
+}
+
+/// Wine programs that outlive the game would keep Steam's log pipes open.
+/// Output to a terminal or file stays useful, so leave that alone.
+pub(crate) fn release_pipes(cmd: &mut Command) {
+    use std::{os::unix::fs::FileTypeExt, process::Stdio};
+    let pipe = |fd: u32| {
+        fs::metadata(format!("/proc/self/fd/{fd}"))
+            .is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_socket())
+    };
+    if pipe(1) {
+        cmd.stdout(Stdio::null());
+    }
+    if pipe(2) {
+        cmd.stderr(Stdio::null());
+    }
+}
+
 pub(super) fn windows_command(
     game: &Game,
     options: &super::LaunchOptions,
@@ -331,15 +402,7 @@ pub(crate) fn through_script(cmd: Command, script: &Path, exe: &Path) -> io::Res
     words.insert(at, script.into());
     let mut next = Command::new(&words[0]);
     next.args(&words[1..]);
-    for (key, value) in cmd.get_envs() {
-        match value {
-            Some(value) => next.env(key, value),
-            None => next.env_remove(key),
-        };
-    }
-    if let Some(dir) = cmd.get_current_dir() {
-        next.current_dir(dir);
-    }
+    copy_settings(&cmd, &mut next);
     Ok(next)
 }
 
@@ -376,6 +439,60 @@ fn steam_games_use_their_own_prefix_and_proton() {
     let other = temp.path().join("other");
     let text = format!("STEAM_COMPAT_DATA_PATH='{}'", other.display());
     assert_eq!(data(&text), Some(other));
+}
+
+#[test]
+fn proton_starts_in_the_runtime_it_requires() {
+    let temp = tempfile::tempdir().unwrap();
+    let common = temp.path().join("steamapps/common");
+    let (tool, runtime) = (common.join("Proton 11"), common.join("Runtime"));
+    fs::create_dir_all(&tool).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+    let proton = tool.join("proton");
+    let game = Path::new("/games/夏 1");
+    let start = || {
+        let mut cmd = Command::new(&proton);
+        cmd.args(["waitforexitandrun", "/games/夏 1/Game.exe"])
+            .env("SteamAppId", "42");
+        in_steam_runtime(cmd, game)
+    };
+    // Unknown or missing runtimes leave the command alone.
+    assert_eq!(start().get_program(), proton);
+    fs::write(
+        tool.join("toolmanifest.vdf"),
+        r#""manifest" { "commandline" "/proton %verb%" "require_tool_appid" "99999999" }"#,
+    )
+    .unwrap();
+    assert_eq!(start().get_program(), proton);
+    fs::write(
+        temp.path().join("steamapps/appmanifest_99999999.acf"),
+        r#""AppState" { "appid" "99999999" "installdir" "Runtime" }"#,
+    )
+    .unwrap();
+    fs::write(
+        runtime.join("toolmanifest.vdf"),
+        "// Generated file, do not edit\n\"manifest\"\n{\n\t\"commandline\" \"/entry --verb=%verb% --\"\n}\n",
+    )
+    .unwrap();
+    let entry = runtime.join("entry");
+    fs::write(&entry, "").unwrap();
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
+    let cmd = start();
+    assert_eq!(cmd.get_program(), entry);
+    assert_eq!(
+        cmd.get_args().collect::<Vec<_>>(),
+        [
+            "--verb=waitforexitandrun".as_ref(),
+            "--".as_ref(),
+            proton.as_os_str(),
+            "waitforexitandrun".as_ref(),
+            "/games/夏 1/Game.exe".as_ref(),
+        ]
+    );
+    let env: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+    assert_eq!(env[std::ffi::OsStr::new("SteamAppId")].unwrap(), "42");
+    let install = env[std::ffi::OsStr::new("STEAM_COMPAT_INSTALL_PATH")];
+    assert_eq!(install.unwrap(), game);
 }
 
 #[test]

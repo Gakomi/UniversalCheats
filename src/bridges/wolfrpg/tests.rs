@@ -232,3 +232,18 @@ fn real_wolf_game() {
     wait("the end of the session", 30, &|| session.finished());
     assert_eq!(session.disconnect().unwrap(), "Game exited.");
 }
+
+#[test]
+fn a_game_without_its_window_is_over() {
+    let mut closing = Closing::default();
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    // Loading, or a window that cannot be seen.
+    assert!(!closing.hung(Some(false), at(0)) && !closing.hung(None, at(60)));
+    assert!(!closing.hung(Some(false), at(120)));
+    assert!(!closing.hung(Some(true), at(121)));
+    // Switching to full screen may replace the window.
+    assert!(!closing.hung(Some(false), at(122)) && !closing.hung(Some(true), at(124)));
+    assert!(!closing.hung(Some(false), at(130)) && !closing.hung(Some(false), at(134)));
+    assert!(closing.hung(Some(false), at(135)));
+}

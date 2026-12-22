@@ -69,19 +69,23 @@ Select an offline game. An existing **BepInEx 5 (Mono)** or **BepInEx 6 (IL2CPP)
 - **Search by Value:** Find a number in any active component. See [Search by Value](#search-by-value).
 - **Watchlist:** Follow selected fields and preferences until disconnect. Object watches use instance IDs and may disappear when a scene unloads.
 
-The temporary plugin is `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. IL2CPP games also get `BepInEx/patchers/UniversalCheatsUnityPatcher.dll`, which turns off a faulty BepInEx hook that crashes some Unity 6 games. The plugin keeps trying to connect while the game loads. It has been tested with a mock Mono runtime and one Unity 6 IL2CPP game under Proton. Other games may differ.
+The temporary plugin is `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. IL2CPP games also get `BepInEx/patchers/UniversalCheatsUnityPatcher.dll`, which turns off a faulty BepInEx hook that crashes some Unity 6 games. During a session the BepInEx console window is turned off in `BepInEx/config/BepInEx.cfg`; your own file is put back afterwards. The plugin keeps trying to connect while the game loads. It has been tested with a mock Mono runtime and one Unity 6 IL2CPP game under Proton. Other games may differ.
+
+In exclusive full screen a game minimizes itself when the overlay opens. The trainer therefore starts Unity games with `-popupwindow` (Windows games also with `-window-mode borderless`), and the plugin switches exclusive full screen to a borderless window of the same size. The mode saved by Unity is put back when the game closes normally. To choose yourself, put `-popupwindow` or `-window-mode` with your value in the launch options; the plugin still replaces exclusive full screen.
 
 ## Godot 3 and 4 (desktop)
 
 Select the game's executable (`.exe`, `.x86_64`) or its folder. Games are recognized by a Godot resource pack, either `<Game>.pck` beside the executable or inside it. The badge shows the major version and whether the game uses C#.
 
 - **Speed & TimeScale** edits `Engine.time_scale` from 0.05× to 10×. On disconnect the original value returns if the game still uses the trainer setting.
-- **Autoloads & Globals** lists the variables of the game's autoloads, the singletons where many games keep money and progress.
-- **Node & Property Inspector** lists the script variables of all nodes, the current scene first. Large games show the first 4,096; use **Find in game** with part of a script or node name to list others. **Rescan** updates the list.
+- **Autoloads & Globals** lists the variables of the game's autoloads, the singletons where many games keep money and progress. It updates every few seconds.
+- **Node & Property Inspector** lists the script variables of all nodes, the current scene first. **Rescan** updates the list.
 - **Search by Value** finds a number in any node. See [Search by Value](#search-by-value).
 - **Watchlist** follows selected values until disconnect.
 
-Whole numbers, decimals, flags and text can be edited. Values inside arrays, dictionaries, resources and other objects are not listed. In C# games, public and private fields and properties of nodes work the same way; static fields and classes that are not nodes are out of reach.
+Whole numbers, decimals, flags and text can be edited and locked, also inside dictionaries, arrays, resources and other script objects, up to four levels deep. Names look as in the game's scripts: `PlayerData.stats.vit`, `Global.flags["affection"]` or `Party.members[0].hp`. Both lists show up to 4,096 values and 512 per variable. Enter part of a script, node or value name and choose **Find in game** to see the rest.
+
+Some games draw a number again only when they change it themselves, so the screen may show the old number for a while after an edit. Values in lists are found by position: if the game sorts a list, a lock stays at the position. In C# games, public and private fields and properties of nodes work the same way, but only Godot's own collection types are listed; static fields and classes unknown to Godot are out of reach.
 
 **Launch & Connect** adds `universal_cheats_bridge.gd` and an `override.cfg` that loads it, both beside the executable. An existing `override.cfg` is kept as `override.cfg.universalcheats-backup` and put back. If the game saves its own settings to `override.cfg` meanwhile, those are kept without our entry. Everything is removed on **Disconnect** or when the game exits. After a crash, launch again or choose **Restore Clean Backup**. **Launch via Steam for Achievements** works too.
 
@@ -99,7 +103,13 @@ These games cannot load scripts, so UniversalCheats reads and edits numbers in t
 
 A small number can have thousands of matches. Always narrow them down first: changing the wrong address can crash the game. Save before you edit. A menu that is already open may show the old number until you reopen it.
 
-On Linux, start the game with **Launch & Connect** or, from Steam, with **Copy Steam launch option**. Linux does not allow access to games started by the Steam client itself, so **Launch via Steam for Achievements** is not offered there. No root access or system setting is needed. On Windows, a game that runs as administrator needs UniversalCheats to run as administrator too.
+On Linux, start the game with **Launch & Connect** or, from Steam, with **Copy Steam launch option**. Linux does not allow access to games started by the Steam client itself (`kernel.yama.ptrace_scope`), so **Launch via Steam for Achievements** is not offered there. No root access or system setting is needed. The trainer never attaches as a debugger and never pauses the game.
+
+**Launch & Connect** starts Proton inside the Steam Linux Runtime it requires, as Steam does. Outside it, 32-bit games may lose Proton's normal sound output. If the runtime is not installed, Proton starts without it.
+
+Some of these games close their window but never end, because Wine's sound threads get stuck. When the window has been gone for five seconds, the trainer ends the leftover process and shows its own window again. This needs X11 or XWayland, which Wine uses by default. If an old copy that UniversalCheats did not start is still running, the launch stops with an explanation and offers **End Old Game Process**.
+
+On Windows, a game that runs as administrator needs UniversalCheats to run as administrator too.
 
 Tested with the sample game of WOLF RPG Editor 3.739 under Proton, with the Linux and Windows builds. Version 2 games, Pro edition games and encrypted games have not been tested. Android is not supported.
 
@@ -112,7 +122,7 @@ For Unity, Unreal, Godot and WOLF RPG Editor, when you know a number but not its
 3. Enter the new number and choose **Next Scan (Filter)**. Repeat until few results remain.
 4. Edit a result, hold it with **🔒**, or add it to the **Watchlist**.
 
-Decimal values match what a game would display: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Unreal and Godot, up to 50,000 matches are kept and the first 500 are shown. There, values inside lists, or in objects that are not active components, are not found. Some games show a copy of the real value, so an edit may have no effect.
+Decimal values match what a game would display: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Unreal and Godot, up to 50,000 matches are kept and the first 500 are shown. In Unity and Unreal, values inside lists, or in objects that are not active components, are not found. Some games show a copy of the real value, so an edit may have no effect.
 
 ## Ren'Py
 
@@ -164,10 +174,10 @@ Choose **🔒** beside a value to hold it at its current amount. Locked rows are
 | Ren'Py | Store variables and flags, including watched ones |
 | Unity | Time scale, PlayerPrefs, inspected fields, search results and watched values |
 | Unreal | Time dilation, globals, inspected properties, search results and watched values |
-| Godot | Time scale, autoload values, node properties, search results and watched values |
+| Godot | Time scale, autoload values, node properties, values inside them, search results and watched values |
 | WOLF RPG Editor | Search results and watched values |
 
-The bridge restores locked values inside the game's own loop. For WOLF RPG Editor the trainer does it from outside, every 100 ms. The trainer also checks each snapshot and sends the lock again if a value has changed. The game can still use a different value briefly between checks.
+The bridge restores locked values inside the game's own loop. For WOLF RPG Editor the trainer does it from outside: it checks four times per second and writes only if a value has changed. The trainer also checks each snapshot and sends the lock again if a value has changed. The game can still use a different value briefly between checks.
 
 - Locks clear when you disconnect, the game exits or you select another game. The last value stays in the game and may be saved.
 - An actor's level and EXP depend on each other, so locking one releases the other.

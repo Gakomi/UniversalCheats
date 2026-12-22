@@ -1,48 +1,86 @@
 use std::{
-    fs::{self, File, OpenOptions},
-    io,
+    cell::OnceCell,
+    fs, io,
     ops::Range,
-    os::unix::fs::FileExt,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::Path,
     sync::Once,
     time::Duration,
 };
+use x11rb::{
+    connection::Connection,
+    errors::ReplyError,
+    protocol::xproto::{Atom, AtomEnum, ConnectionExt, Window},
+    rust_connection::RustConnection,
+};
 
-/// One game process. The open file belongs to this process image, so it can
-/// never reach another program that reuses the process ID.
+/// One game process. Its memory is accessed with `process_vm_readv` and
+/// `process_vm_writev`, which never stop the game, unlike a debugger.
 pub(crate) struct Process {
     pid: u32,
-    memory: File,
+    /// Refers to this process only, even if its ID is used again.
+    handle: OwnedFd,
     exe: String,
     limit: u64,
+    windows: OnceCell<Option<Windows>>,
+}
+
+fn part(address: u64, len: usize) -> libc::iovec {
+    libc::iovec {
+        iov_base: address as usize as *mut libc::c_void,
+        iov_len: len,
+    }
 }
 
 impl Process {
     pub(crate) fn open(pid: u32, exe: &Path) -> io::Result<Self> {
-        let memory = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(format!("/proc/{pid}/mem"))
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::PermissionDenied => io::Error::other(
-                    "Linux denied access to the game's memory. Start the game with Launch & Connect or the --wrap launch option.",
-                ),
-                _ => e,
-            })?;
-        Ok(Self {
+        let process = Self {
             pid,
-            memory,
+            handle: handle(pid)?,
             exe: exe
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
             limit: super::address_limit(exe),
-        })
+            windows: OnceCell::new(),
+        };
+        // Nothing is mapped at address zero, so this only checks for access.
+        if process.read(0, &mut [0]) == 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        {
+            return Err(denied(pid));
+        }
+        Ok(process)
+    }
+
+    /// Exact and cheap: becomes readable when this very process ends, even if
+    /// it stays behind as a zombie.
+    pub(crate) fn alive(&self) -> bool {
+        let mut poll = libc::pollfd {
+            fd: self.handle.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid entry, and no waiting.
+        unsafe { libc::poll(&mut poll, 1, 0) == 0 }
+    }
+
+    /// Whether the game has a window. None if that cannot be known, for
+    /// example with Wine's Wayland driver.
+    pub(crate) fn has_window(&self) -> Option<bool> {
+        self.windows
+            .get_or_init(Windows::connect)
+            .as_ref()?
+            .any(self.pid)
+    }
+
+    pub(crate) fn kill(&self) -> io::Result<()> {
+        kill(&self.handle)
     }
 
     /// Private writable memory: heaps, stacks and the game's own data section.
-    /// Empty once the process has ended.
+    /// Guard pages, libraries, devices and shared memory are left out.
     pub(crate) fn regions(&self) -> io::Result<Vec<Range<u64>>> {
         let maps = fs::read(format!("/proc/{}/maps", self.pid))?;
         Ok(parse(
@@ -56,25 +94,171 @@ impl Process {
     pub(crate) fn read(&self, address: u64, buffer: &mut [u8]) -> usize {
         let mut done = 0;
         while done < buffer.len() {
-            match self
-                .memory
-                .read_at(&mut buffer[done..], address + done as u64)
-            {
-                Ok(0) => break,
-                Ok(count) => done += count,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-                Err(_) => break,
+            let rest = &mut buffer[done..];
+            let local = part(rest.as_mut_ptr() as u64, rest.len());
+            let remote = part(address + done as u64, rest.len());
+            // SAFETY: `local` is a valid buffer, and the kernel checks `remote`.
+            let count = unsafe {
+                libc::process_vm_readv(self.pid as libc::pid_t, &local, 1, &remote, 1, 0)
+            };
+            if count <= 0 {
+                break;
             }
+            done += count as usize;
         }
         done
     }
 
     pub(crate) fn write(&self, address: u64, bytes: &[u8]) -> bool {
-        self.memory.write_all_at(bytes, address).is_ok()
+        let local = part(bytes.as_ptr() as u64, bytes.len());
+        let remote = part(address, bytes.len());
+        // The ID still belongs to the game if the game has not ended.
+        self.alive()
+            // SAFETY: `local` is only read, and the kernel checks `remote`.
+            && unsafe {
+                libc::process_vm_writev(self.pid as libc::pid_t, &local, 1, &remote, 1, 0)
+            } == bytes.len() as isize
+    }
+}
+
+fn handle(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: takes no pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn kill(handle: &OwnedFd) -> io::Result<()> {
+    // SAFETY: a null pointer means default signal information.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            handle.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn end(pid: u32) -> io::Result<()> {
+    kill(&handle(pid)?)
+}
+
+/// The process state and parent from `/proc/<pid>/stat`.
+fn stat(pid: u32) -> Option<(char, u32)> {
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let stat = String::from_utf8_lossy(&stat);
+    // The name in parentheses may contain anything.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    Some((fields.next()?.chars().next()?, fields.next()?.parse().ok()?))
+}
+
+fn started_by_us(mut pid: u32) -> bool {
+    let own = std::process::id();
+    while pid > 1 {
+        if pid == own {
+            return true;
+        }
+        let Some((_, parent)) = stat(pid) else { break };
+        pid = parent;
+    }
+    false
+}
+
+fn denied(pid: u32) -> io::Error {
+    let scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        explain(pid, scope, started_by_us(pid)),
+    )
+}
+
+fn explain(pid: u32, scope: u32, ours: bool) -> String {
+    match scope {
+        2.. => format!(
+            "This system blocks access to the memory of other programs, even games started here (kernel.yama.ptrace_scope = {scope}). WOLF RPG Editor games need the usual setting, 1."
+        ),
+        1 if !ours => format!(
+            "The game is already running (process {pid}), but UniversalCheats did not start it, so Linux denies access to its memory (kernel.yama.ptrace_scope = 1). Close it, then use Launch & Connect, or start it from Steam with the launch option --wrap %command%."
+        ),
+        _ => format!("Linux denied access to the memory of the game (process {pid})."),
+    }
+}
+
+/// Looks for the windows of a process on the X server which Wine uses too.
+struct Windows {
+    connection: RustConnection,
+    root: Window,
+    pid: Atom,
+}
+
+impl Windows {
+    fn connect() -> Option<Self> {
+        let (connection, screen) = x11rb::connect(None).ok()?;
+        let root = connection.setup().roots.get(screen)?.root;
+        let pid = connection.intern_atom(false, b"_NET_WM_PID").ok()?;
+        let pid = pid.reply().ok()?.atom;
+        Some(Self {
+            connection,
+            root,
+            pid,
+        })
+    }
+
+    fn any(&self, pid: u32) -> Option<bool> {
+        // A window may close at any time, which is no failure.
+        fn ok<T>(reply: Result<T, ReplyError>) -> Option<Option<T>> {
+            match reply {
+                Ok(reply) => Some(Some(reply)),
+                Err(ReplyError::X11Error(_)) => Some(None),
+                Err(ReplyError::ConnectionError(_)) => None,
+            }
+        }
+        let mut level = vec![self.root];
+        // Window managers may put a window into one or two frames.
+        for _ in 0..3 {
+            let trees: Result<Vec<_>, _> = level
+                .iter()
+                .map(|w| self.connection.query_tree(*w))
+                .collect();
+            let mut children = Vec::new();
+            for tree in trees.ok()? {
+                children.extend(ok(tree.reply())?.into_iter().flat_map(|t| t.children));
+            }
+            let owners: Result<Vec<_>, _> = children
+                .iter()
+                .map(|w| {
+                    self.connection
+                        .get_property(false, *w, self.pid, AtomEnum::CARDINAL, 0, 1)
+                })
+                .collect();
+            let mut found = false;
+            for owner in owners.ok()? {
+                let owner = ok(owner.reply())?;
+                found |= owner.and_then(|o| o.value32()?.next()) == Some(pid);
+            }
+            if found {
+                return Some(true);
+            }
+            level = children;
+        }
+        Some(false)
     }
 }
 
 fn parse(maps: &str, exe: &str, limit: u64) -> Vec<Range<u64>> {
+    let mut last = 0;
     maps.lines()
         .filter_map(|line| {
             let mut fields = line.splitn(6, ' ');
@@ -93,7 +277,27 @@ fn parse(maps: &str, exe: &str, limit: u64) -> Vec<Range<u64>> {
             (own && access.starts_with("rw") && access.ends_with('p') && range.end <= limit)
                 .then_some(range)
         })
+        // The kernel lists a region again if it grows downwards meanwhile.
+        .filter_map(|range| {
+            let start = range.start.max(last);
+            last = last.max(range.end);
+            (start < range.end).then_some(start..range.end)
+        })
         .collect()
+}
+
+#[test]
+fn regions_that_changed_meanwhile_do_not_overlap() {
+    let maps = "\
+1000-3000 rw-p 00000000 00:00 0
+2000-4000 rw-p 00000000 00:00 0
+2000-4000 rw-p 00000000 00:00 0
+5000-6000 rw-p 00000000 00:00 0
+";
+    assert_eq!(
+        parse(maps, "Game.exe", u64::MAX),
+        [0x1000..0x3000, 0x3000..0x4000, 0x5000..0x6000]
+    );
 }
 
 /// Wine detaches the game from its launcher. By default Linux only lets a
@@ -115,7 +319,9 @@ pub(crate) fn adopt_descendants() -> io::Result<()> {
                 // still there after five seconds were adopted.
                 for pid in ended.iter().filter(|pid| before.contains(*pid)) {
                     // SAFETY: a null status pointer is allowed.
-                    unsafe { libc::waitpid(*pid, std::ptr::null_mut(), libc::WNOHANG) };
+                    unsafe {
+                        libc::waitpid(*pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG)
+                    };
                 }
                 before = ended;
             }
@@ -124,20 +330,14 @@ pub(crate) fn adopt_descendants() -> io::Result<()> {
     Ok(())
 }
 
-fn ended_children() -> Vec<libc::pid_t> {
-    let own = std::process::id().to_string();
+fn ended_children() -> Vec<u32> {
+    let own = std::process::id();
     fs::read_dir("/proc")
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            let stat = fs::read(entry.path().join("stat")).ok()?;
-            let stat = String::from_utf8_lossy(&stat);
-            // The name in parentheses may contain anything.
-            let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-            (fields.next() == Some("Z") && fields.next() == Some(&own)).then_some(pid)
-        })
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|pid| stat(*pid) == Some(('Z', own)))
         .collect()
 }
 
@@ -164,4 +364,34 @@ fn only_the_games_own_memory_is_listed() {
     assert_eq!(parse(maps, "game.EXE", 1 << 32), expected);
     expected.push(0x7f0000000000..0x7f0000100000);
     assert_eq!(parse(maps, "Game.exe", u64::MAX), expected);
+}
+
+#[test]
+fn denied_access_is_explained() {
+    assert!(started_by_us(std::process::id()));
+    assert!(!started_by_us(1));
+    let foreign = explain(42, 1, false);
+    assert!(foreign.contains("process 42") && foreign.contains("--wrap %command%"));
+    assert!(explain(42, 3, true).contains("ptrace_scope = 3"));
+    assert!(!explain(42, 0, false).contains("ptrace_scope"));
+}
+
+#[test]
+fn a_process_is_followed_until_it_ends() {
+    let _lock = crate::bridges::tests::PORT_LOCK.lock().unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let process = Process::open(child.id(), Path::new("/usr/bin/sleep")).unwrap();
+    assert!(process.alive() && process.has_window() != Some(true));
+    let region = process.regions().unwrap().pop().unwrap();
+    assert_eq!(process.read(region.start, &mut [0; 8]), 8);
+    process.kill().unwrap();
+    // The zombie keeps its ID until it is collected, but it has ended.
+    while process.alive() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!process.write(region.start, &[1]));
+    child.wait().unwrap();
 }

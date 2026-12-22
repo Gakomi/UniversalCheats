@@ -187,15 +187,19 @@ impl Inspector {
                     );
                 }
             });
-        } else if self.tab == 2 {
-            ui.weak(
-                "Large games show the first 4,096 fields. Narrow them by class or object name.",
-            );
+        } else if self.tab == 2 || godot && self.tab == 1 {
+            ui.weak(if !godot {
+                "Large games show the first 4,096 fields. Narrow them by class or object name."
+            } else if self.tab == 1 {
+                "Values of autoloads, the singletons of a Godot game, including their dictionaries, lists and resources. Many games keep money and progress here. Large tables are shortened until you enter a name."
+            } else {
+                "Values of scripts in the current scene, including dictionaries, lists and resources. Large games are shortened until you enter a name."
+            });
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.class)
                         .hint_text(if godot {
-                            "Part of a script or node name"
+                            "Part of a script, node or value name"
                         } else {
                             "Part of a class or object name"
                         })
@@ -210,8 +214,6 @@ impl Inspector {
             });
         } else if self.tab == SEARCH {
             self.search(ui, data.matches, data.searching, |edit| send(locks, edit));
-        } else if godot && self.tab == 1 {
-            ui.weak("Script variables of autoloads, the singletons of a Godot game. Many games keep money and progress here.");
         } else if self.tab == 1 {
             ui.weak("PlayerPrefs edits are saved to disk. Back up your game preferences first.");
             ui.horizontal_wrapped(|ui| {
@@ -249,22 +251,21 @@ impl Inspector {
                     .contains_key(&(row.group.clone(), row.id.clone())),
             })
             .filter_map(|row| {
-                let name = translator.display_with_original(&row.name);
-                let owner = if row.group == "pref" {
-                    String::new()
+                let [name, class, owner] = [&row.name, &row.class_name, &row.owner]
+                    .map(|text| translator.display_with_original(text));
+                let label = if row.group == "pref" {
+                    format!("PlayerPrefs · {name}")
+                } else if godot {
+                    // As the game's own scripts would write it.
+                    format!("{owner}.{name} · {class} #{}", row.instance)
                 } else {
-                    format!(
-                        "{} · {} #{}",
-                        translator.display_with_original(&row.class_name),
-                        translator.display_with_original(&row.owner),
-                        row.instance
-                    )
+                    format!("{class} · {owner} #{} · {name}", row.instance)
                 };
                 (needle.is_empty()
-                    || [&name, &owner, &row.value]
+                    || [&label, &row.value]
                         .iter()
                         .any(|v| v.to_lowercase().contains(&needle)))
-                .then_some((row, name, owner))
+                .then_some((row, label))
             })
             .collect();
         ui.weak(format!(
@@ -281,16 +282,11 @@ impl Inspector {
         }
         scroll.show_rows(ui, 76., rows.len(), |ui, range| {
             for i in range {
-                let (row, name, owner) = &rows[i];
+                let (row, label) = &rows[i];
                 ui.push_id((&row.group, &row.id), |ui| {
                     let restore = command(&row.group, &row.id, &row.kind, row.value.clone());
                     highlight(ui, locks.contains_key(&restore.key()), 70.);
-                    let label = if owner.is_empty() {
-                        format!("PlayerPrefs · {name}")
-                    } else {
-                        format!("{owner} · {name}")
-                    };
-                    ui.add(egui::Label::new(&label).truncate())
+                    ui.add(egui::Label::new(label).truncate())
                         .on_hover_text(label);
                     ui.horizontal_wrapped(|ui| {
                         if row.kind == "Bool" || valid(&row.kind, &row.value) {

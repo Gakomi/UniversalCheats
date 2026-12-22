@@ -7,13 +7,15 @@ use crate::{
     detector::{EngineKind, Game, UnityBackend},
     state::SharedState,
 };
-use std::io;
+use std::{fs, io};
 
 const PLUGIN: &str = "BepInEx/plugins/UniversalCheatsUnityBridge.dll";
 /// Read by the plugin if the game restarts without our environment.
 const SESSION: &str = "BepInEx/plugins/UniversalCheatsUnityBridge.session";
 /// Removes a faulty BepInEx hook. It must run before BepInEx installs its hooks.
 const PATCHER: &str = "BepInEx/patchers/UniversalCheatsUnityPatcher.dll";
+/// Settings of BepInEx itself.
+pub(super) const CONFIG: &str = "BepInEx/config/BepInEx.cfg";
 const MONO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mono.dll"));
 const IL2CPP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/il2cpp.dll"));
 const IL2CPP_PATCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/patcher.dll"));
@@ -123,6 +125,18 @@ fn deploy(
         None => Vec::new(),
     };
     assets.extend(plugins);
+    // Its console is a window of its own, which can come up instead of the
+    // game when the overlay opens or closes.
+    let config = game.root.join(CONFIG);
+    let current = if config.is_file() {
+        String::from_utf8_lossy(&fs::read(&config)?).into_owned()
+    } else {
+        String::new()
+    };
+    assets.push(Asset {
+        path: CONFIG.into(),
+        bytes: without_console(&current).into(),
+    });
     assets.push(Asset {
         path: SESSION.into(),
         bytes: token.into(),
@@ -133,6 +147,58 @@ fn deploy(
         &["BepInEx/patchers".into()],
         archive.is_some(),
     )
+}
+
+/// BepInEx settings with the console window turned off.
+fn without_console(text: &str) -> String {
+    const SECTION: &str = "[Logging.Console]";
+    const OFF: &str = "Enabled = false";
+    let mut out = Vec::new();
+    let mut inside = false;
+    let mut done = false;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let entry = line.trim();
+        if entry.starts_with('[') {
+            inside = entry.eq_ignore_ascii_case(SECTION);
+            out.push(line);
+            if inside && !done {
+                out.push(OFF);
+                done = true;
+            }
+        } else if !inside
+            || !entry
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("Enabled"))
+        {
+            out.push(line);
+        }
+    }
+    if !done {
+        out.extend([SECTION, OFF]);
+    }
+    out.join("\n") + "\n"
+}
+
+/// Exclusive full screen minimizes the game when the overlay gets the focus.
+/// A borderless window of the same size stays visible behind it.
+#[cfg(not(target_os = "android"))]
+pub(super) fn borderless(game: &Game, command: &mut std::process::Command) {
+    let windows = cfg!(windows)
+        || game
+            .runtime()
+            .is_some_and(|r| r != crate::detector::Runtime::Native);
+    let options: &[&str] = if windows {
+        &["-popupwindow", "-window-mode", "borderless"]
+    } else {
+        &["-popupwindow"]
+    };
+    // A choice made in the launch options has the last word.
+    if !command
+        .get_args()
+        .any(|arg| options.iter().any(|o| arg.eq_ignore_ascii_case(o)))
+    {
+        command.args(options);
+    }
 }
 
 /// Make Wine or the native loader script pick up BepInEx.
@@ -161,7 +227,7 @@ pub(super) fn prepare(
 mod tests {
     use super::*;
     use crate::detector::detect;
-    use std::{fs, io::Write};
+    use std::io::Write;
 
     fn archive(files: &[&str]) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
@@ -180,6 +246,53 @@ mod tests {
                 bytes: bytes.to_vec(),
             })
             .into()
+    }
+
+    #[test]
+    fn the_console_window_stays_off() {
+        assert_eq!(without_console(""), "[Logging.Console]\nEnabled = false\n");
+        let text = "[Logging.Console]\r\n\r\n## Shows a console.\r\nEnabled = true\r\n\r\nPreventClose = false\r\n\r\n[Logging.Disk]\r\nEnabled = true\r\n";
+        let new = without_console(text);
+        assert_eq!(
+            new,
+            "[Logging.Console]\nEnabled = false\n\n## Shows a console.\n\nPreventClose = false\n\n[Logging.Disk]\nEnabled = true\n"
+        );
+        assert_eq!(without_console(&new), new);
+        let other = without_console("[Logging.Disk]\nEnabled = true");
+        assert!(other.starts_with("[Logging.Disk]\nEnabled = true\n[Logging.Console]"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn games_open_without_exclusive_full_screen() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("Test_Data/Managed")).unwrap();
+        fs::write(
+            temp.path().join("Test_Data/Managed/Assembly-CSharp.dll"),
+            "",
+        )
+        .unwrap();
+        fs::write(temp.path().join("UnityPlayer.dll"), "").unwrap();
+        let args = |name: &str, given: &[&str]| {
+            fs::write(temp.path().join(name), "MZ").unwrap();
+            let mut game = detect(temp.path()).unwrap();
+            game.executable = Some(temp.path().join(name));
+            let mut command = std::process::Command::new("x");
+            command.args(given);
+            borderless(&game, &mut command);
+            let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+            args.join(" ")
+        };
+        assert_eq!(
+            args("Test.exe", &["-a"]),
+            "-a -popupwindow -window-mode borderless"
+        );
+        assert_eq!(args("Test.x86_64", &[]), "-popupwindow");
+        // A choice made in the launch options wins.
+        assert_eq!(
+            args("Test.exe", &["-window-mode", "exclusive"]),
+            "-window-mode exclusive"
+        );
     }
 
     #[test]
@@ -220,13 +333,23 @@ mod tests {
             // Existing: only the plugin comes and goes.
             fs::write(root.join(&core_path), "loader").unwrap();
             assert!(loader(&game).unwrap().is_none());
+            // The user's settings are changed for the session only.
+            let own = "[Logging.Console]\r\nEnabled = true\r\n";
+            fs::create_dir_all(root.join("BepInEx/config")).unwrap();
+            fs::write(root.join(CONFIG), own).unwrap();
             let files = deploy(&game, None, plugins(b"plugin"), "/a").unwrap();
+            assert!(
+                !fs::read_to_string(root.join(CONFIG))
+                    .unwrap()
+                    .contains("true")
+            );
             assert!(deploy(&game, None, plugins(b"collision"), "/a").is_err());
             assert_eq!(fs::read(root.join(PLUGIN)).unwrap(), b"plugin");
             assert_eq!(fs::read(root.join(PATCHER)).unwrap(), b"plugin");
             assert_eq!(fs::read(root.join(SESSION)).unwrap(), b"/a");
             drop(files);
             assert!(!root.join(PLUGIN).exists() && !root.join(PATCHER).exists());
+            assert_eq!(fs::read_to_string(root.join(CONFIG)).unwrap(), own);
             assert_eq!(fs::read(root.join(&core_path)).unwrap(), b"loader");
         }
     }

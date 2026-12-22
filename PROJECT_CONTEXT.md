@@ -45,6 +45,10 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   shared as `Arc<Mutex<_>>`. The overlay compares it every frame, re-registers
   the global key and saves `settings.json` atomically. Invalid files fall back
   to defaults. The JavaScript bridge gets key changes as `hotkey` messages.
+- On X11 the release of the toggle key is lost when a window takes the focus
+  meanwhile, which showing or hiding the overlay does. `global-hotkey` then
+  ignores the next press. `recover_hotkey` asks the X server for the real key
+  state and registers the key again, on the same connection.
 - `GameState::locks` maps a `LockKey` to the `Edit` that restores the value.
   Apply game snapshots with `GameState::replace`; assigning over the state
   would erase the locks. Disconnect and game selection reset the state.
@@ -118,6 +122,13 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   Rebuild the C# project after changing its source.
 - `src/bridges/unity.rs` uses the game's BepInEx or provisions one. With an
   existing loader only our plugin and, for IL2CPP, our patcher come and go.
+- `BepInEx/config/BepInEx.cfg` turns off the console, a second window which
+  got the focus when the overlay closed. It is in `REPLACED` (an existing file
+  comes back) and `REWRITTEN` (BepInEx writes it too) in `provision.rs`.
+- Games in exclusive full screen minimize themselves when they lose the focus.
+  `-popupwindow` alone does not prevent that, as games apply their own saved
+  mode, so the plugin checks `Screen.fullScreenMode` every second. On quit it
+  writes the original mode to Unity's own preference.
 - `bridges_src/unity/patcher` works around BepInEx/Il2CppInterop issue 284.
   Il2CppInterop looks for `Class::GetDefaultFieldValue` with short byte
   patterns. In After Inc: Revival the first match is `SortedList.Insert`, and
@@ -168,9 +179,17 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   valid GDScript by itself. The token is written into the script; a Steam
   relaunch therefore works. Godot 3 reserves built-in names such as `decimals`.
 - The script uses the newline JSON protocol of RGSS and Ren'Py with the Unity
-  row and edit schema. Slots hold instance IDs, never node references. Walks
-  and snapshots share 2.5 ms per frame. Locks run in `_process` with the last
-  priority. Reading a property can run its getter.
+  row and edit schema. Slots hold a node's instance ID and a path of
+  properties, keys and indexes, followed again on every use. Row IDs carry the
+  path as JSON strings with a type letter, as JSON loses integers and
+  StringName. Packed arrays are copies and go back into their parent.
+- Walks and snapshots share 2.5 ms per frame. Listings go breadth first with
+  limits per variable, searches depth first without. Objects are visited once;
+  collections are compared with their ancestors, but not arrays in Godot 3,
+  where comparing one that contains itself crashes. Locks run in `_process`
+  with the last priority. Reading a property can run its getter.
+- GDScript 4 infers `null` from a function whose last `return` is `null` and
+  then rejects subscripts on the result.
 - `tests/godot/export.sh` exports a test game with an official editor and
   template. Tested with 3.6.3, 4.0.4 and 4.8, Linux and Windows (Wine), and by
   hand with a 4.5.2 C# export.
@@ -184,11 +203,21 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   selected executable with the most writable memory. The engine speaks the
   newline JSON protocol over an in-process stream, so `exchange`, `Freeze`
   and the Unity edit schema are shared. Row IDs are `<hex address> <type>`.
-- Scans run in 15 ms slices on the session thread. Locks run every 100 ms.
-  Every write checks that the address is in a currently writable region.
-- `wolfrpg/linux.rs` uses `/proc/<pid>/mem`. The open file belongs to one
-  process image, so a reused PID is never touched. Only anonymous memory and
-  the game's own image are scanned, below 4 GB for 32-bit games.
+- Scans run in 15 ms slices on the session thread. Locks are read every
+  250 ms and written only if they differ. Every write checks that the address
+  is in a currently writable region; the map is not read otherwise.
+- `wolfrpg/linux.rs` uses `process_vm_readv` and `process_vm_writev`, never
+  `PTRACE_ATTACH`. A pidfd tells whether the process has ended, so a reused
+  PID is never touched. Only anonymous memory and the game's own image are
+  scanned, below 4 GB for 32-bit games.
+- With sound playing, some games destroy their window on exit but hang in
+  Wine's sound threads, also without the trainer. `Windows` looks for windows
+  with the game's `_NET_WM_PID`; after five seconds without one, `run` kills
+  the process. `strays` finds copies out of reach before a launch.
+- `launcher/linux.rs::in_steam_runtime` puts the runtime named by Proton's
+  `toolmanifest.vdf` in front of it. Without it a system that lacks 32-bit
+  PulseAudio libraries falls back to ALSA. Only WOLF uses this so far.
+  `release_pipes` keeps lingering Wine programs from holding Steam's pipes.
 - Yama's default `ptrace_scope=1` allows access to descendants only, and Wine
   detaches the game. `adopt_descendants` sets `PR_SET_CHILD_SUBREAPER` before
   the launch and collects adopted zombies. Games started by the Steam client

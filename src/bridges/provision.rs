@@ -40,7 +40,9 @@ const BEPINEX_OUTPUT: &[&str] = &[
 ];
 const UE4SS_OUTPUT: &[&str] = &["cache", "UE4SS.log", "imgui.ini", "crash_*"];
 /// Shipped settings which the loader may rewrite itself.
-const REWRITTEN: &[&str] = &["UE4SS-settings.ini", "mods.txt", "mods.json"];
+const REWRITTEN: &[&str] = &["UE4SS-settings.ini", "mods.txt", "mods.json", "BepInEx.cfg"];
+/// Files that may exist already. The original comes back after the session.
+const REPLACED: &[&str] = &[OVERRIDE, super::unity::CONFIG];
 
 static CLEANUP: Mutex<()> = Mutex::new(());
 
@@ -643,13 +645,14 @@ impl Installation {
         let mut backups = Vec::new();
         for asset in &assets {
             let target = inside(root, &asset.path)?;
-            if asset.path == OVERRIDE && target.is_file() {
-                if inside(root, &format!("{OVERRIDE}{BACKUP}"))?
+            if REPLACED.contains(&asset.path.as_str()) && target.is_file() {
+                let name = &asset.path;
+                if inside(root, &format!("{name}{BACKUP}"))?
                     .symlink_metadata()
                     .is_ok()
                 {
                     return Err(io::Error::other(format!(
-                        "Found {OVERRIDE}{BACKUP} without its manifest. Compare it with {OVERRIDE}, then remove or rename it."
+                        "Found {name}{BACKUP} without its manifest. Compare it with {name}, then remove or rename it."
                     )));
                 }
                 backups.push(asset.path.clone());

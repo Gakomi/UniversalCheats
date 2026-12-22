@@ -29,6 +29,8 @@ pub use recovery::{has_backup, restore_backup};
 pub use session::{Edit, Session};
 use std::io;
 pub use wolf_labels::{DatabaseLabel, database_labels};
+#[cfg(target_os = "linux")]
+pub use wolfrpg::{end_strays, strays};
 
 /// The loader a Unity or Unreal launch will install, if any is missing.
 pub fn runtime_plan(game: &Game) -> io::Result<Option<&'static Runtime>> {

@@ -37,13 +37,52 @@ impl Bridge for WolfRpg {
         state: SharedState,
         options: &LaunchOptions,
     ) -> io::Result<Session> {
+        #[cfg(target_os = "linux")]
+        {
+            if options.steam_id.is_some() {
+                return Err(io::Error::other(
+                    "WOLF RPG Editor games need Launch & Connect or the launch option --wrap %command%. Linux denies access to games which the Steam client starts.",
+                ));
+            }
+            // These games refuse to start twice, so an old copy has to go first.
+            if let Some((_, reason)) = strays(game).into_iter().next() {
+                return Err(reason);
+            }
+        }
         session::launch_and_connect(game, state, options, session::Mode::WolfRpg)
     }
 }
 
-const FREEZE: Duration = Duration::from_millis(100);
-/// Freeze ticks between two snapshots.
-const SNAPSHOT: u32 = 3;
+/// Running copies of the game which are out of our reach, with the reason.
+#[cfg(target_os = "linux")]
+pub fn strays(game: &Game) -> Vec<(u32, io::Error)> {
+    let Some(exe) = &game.executable else {
+        return Vec::new();
+    };
+    crate::steam::processes(&mut System::new(), exe)
+        .into_iter()
+        .filter_map(|pid| match Process::open(pid, exe) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Some((pid, e)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+pub fn end_strays(game: &Game) -> io::Result<()> {
+    for (pid, _) in strays(game) {
+        memory::end(pid)?;
+    }
+    Ok(())
+}
+
+/// Between two checks of the locked values. Every check sends a snapshot.
+const FREEZE: Duration = Duration::from_millis(250);
+/// Checks between two looks at the game's windows.
+const LOOK: u32 = 4;
+/// Some games close their window but never end, mostly because Wine's sound
+/// threads get stuck. Without a window for this long, the game is over.
+const HUNG: Duration = Duration::from_secs(5);
 /// Longest uninterrupted scan. Locks and disconnecting wait for it.
 const SLICE: Duration = Duration::from_millis(15);
 const CHUNK: usize = 1024 * 1024;
@@ -274,11 +313,12 @@ impl Engine {
     }
 
     /// Writes only inside memory which the game itself can write to now.
-    fn write(&self, regions: &[Range<u64>], slot: Slot, value: [u8; 8]) -> bool {
-        regions
-            .iter()
-            .any(|r| r.start <= slot.address && slot.end() <= r.end)
-            && self.process.write(slot.address, &value[..slot.kind.size()])
+    fn write(&self, slot: Slot, value: [u8; 8]) -> bool {
+        self.process.regions().is_ok_and(|regions| {
+            regions
+                .iter()
+                .any(|r| r.start <= slot.address && slot.end() <= r.end)
+        }) && self.process.write(slot.address, &value[..slot.kind.size()])
     }
 
     fn start(&mut self, kind: Kind, text: &str, first: bool) -> io::Result<()> {
@@ -340,7 +380,7 @@ impl Engine {
                 if command.op.as_deref() == Some("lock") {
                     self.locks.insert(slot, value);
                 }
-                if !self.write(&self.process.regions()?, slot, value) {
+                if !self.write(slot, value) {
                     self.message = "The game has released this memory. Scan again.".into();
                 }
             }
@@ -430,21 +470,17 @@ impl Engine {
         }
     }
 
-    /// Puts locked values back. Fails once the game is gone.
-    fn hold(&self) -> io::Result<()> {
-        let regions = self.process.regions()?;
-        if regions.is_empty() {
-            return Err(io::ErrorKind::NotFound.into());
-        }
+    /// Puts locked values back. While nothing changed, this only reads them.
+    fn hold(&self) {
         for (&slot, &value) in &self.locks {
+            let size = slot.kind.size();
             if self
                 .read(slot)
-                .is_some_and(|now| now[..slot.kind.size()] != value[..slot.kind.size()])
+                .is_some_and(|now| now[..size] != value[..size])
             {
-                self.write(&regions, slot, value);
+                self.write(slot, value);
             }
         }
-        Ok(())
     }
 
     fn snapshot(&self) -> String {
@@ -491,13 +527,38 @@ impl Engine {
     }
 }
 
-/// Serves one game process until it exits or the trainer disconnects.
+/// Notices when a game has closed its last window but keeps running.
+#[derive(Default)]
+struct Closing {
+    seen: bool,
+    since: Option<Instant>,
+}
+
+impl Closing {
+    fn hung(&mut self, window: Option<bool>, now: Instant) -> bool {
+        match window {
+            Some(true) => {
+                self.seen = true;
+                self.since = None;
+            }
+            Some(false) if self.seen => {
+                return now.duration_since(*self.since.get_or_insert(now)) >= HUNG;
+            }
+            // Not opened yet, or unknown.
+            _ => (),
+        }
+        false
+    }
+}
+
+/// Serves one game process until it ends or the trainer disconnects.
 pub(super) async fn run(process: Process, stream: DuplexStream) {
     let mut lines = Framed::new(stream, LinesCodec::new());
     let mut engine = Engine::new(process);
+    let mut closing = Closing::default();
     let mut tick = tokio::time::interval(FREEZE);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut ticks = 0;
+    let mut ticks = 0u32;
     loop {
         let mut show = false;
         tokio::select! {
@@ -508,8 +569,18 @@ pub(super) async fn run(process: Process, stream: DuplexStream) {
                 show = true;
             }
             _ = tick.tick() => {
-                if engine.hold().is_err() { return; }
-                show = ticks % SNAPSHOT == 0;
+                if !engine.process.alive() { return; }
+                if ticks.is_multiple_of(LOOK)
+                    && closing.hung(engine.process.has_window(), Instant::now())
+                {
+                    eprintln!("The game closed its window but did not exit. Ending its process.");
+                    if let Err(e) = engine.process.kill() {
+                        eprintln!("Could not end the game: {e}");
+                    }
+                    return;
+                }
+                engine.hold();
+                show = true;
                 ticks = ticks.wrapping_add(1);
             }
             _ = tokio::task::yield_now(), if engine.scan.is_some() => {

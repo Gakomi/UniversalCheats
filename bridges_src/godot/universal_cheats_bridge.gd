@@ -11,11 +11,20 @@ const SECOND = 1000000
 # Longest time spent on listing, searching or encoding per frame.
 const BUDGET = 2500
 const MAX_FIELDS = 4096
+# Values listed per script variable, so that a large table leaves room for others.
+const MAX_LISTED = 512
+# A variable and up to four levels inside it.
+const MAX_DEPTH = 5
+# Collections which contain themselves many times must not keep a search busy.
+const MAX_VISITED = 20000000
 const MAX_FOUND = 50000
 const SHOWN = 500
 const MAX_TEXT = 256
 # Indexed by typeof(). The first types have the same numbers in both versions.
 const KINDS = ["", "Bool", "Long", "Double", "String"]
+# Packed arrays are copied when read. Raw bytes are left out.
+const PACKED = [TYPE_INT_ARRAY, TYPE_REAL_ARRAY, TYPE_STRING_ARRAY] #3
+const PACKED = [TYPE_PACKED_INT32_ARRAY, TYPE_PACKED_INT64_ARRAY, TYPE_PACKED_FLOAT32_ARRAY, TYPE_PACKED_FLOAT64_ARRAY, TYPE_PACKED_STRING_ARRAY] #4
 
 var peer = null
 var greeted = false
@@ -29,8 +38,10 @@ var line = PackedByteArray() #4
 var outgoing = PackedByteArray() #4
 var sent = 0
 
-# A slot is [instance ID, property name]. Nodes are looked up again on every
-# use, because the game may free them at any time.
+# A slot is [instance ID of a node, path]. The path begins with a script
+# variable, followed by dictionary keys, list indexes and object properties.
+# It is followed again on every use, because the game may free or replace
+# anything on the way. "_describe" adds the row ID and the name to a slot.
 var layouts = {}
 var globals = []
 var fields = []
@@ -42,6 +53,7 @@ var filter = ""
 var message = ""
 var walk = null
 var stale = false
+var next_globals = 0
 var scene = 0
 var quiet_until = 0
 var snapshot = null
@@ -81,9 +93,14 @@ func _process(_delta):
 		quiet_until = now + SECOND
 		stale = true
 	var deadline = _now() + BUDGET
-	if walk == null and stale and now >= quiet_until and view == "field":
+	if walk == null and view == "field" and stale and now >= quiet_until:
 		stale = false
-		_start_walk(null)
+		_start_walk("field", null)
+	elif walk == null and (view == "" or view == "global") and (stale or now >= next_globals):
+		# Many games fill their collections later, such as when loading a save.
+		stale = false
+		next_globals = now + 3 * SECOND
+		_start_walk("global", null)
 	while walk != null and _now() < deadline:
 		_step_walk()
 	if snapshot == null and now >= next_snapshot and sent >= outgoing.size():
@@ -112,8 +129,8 @@ func _link(now):
 		if not greeted:
 			greeted = true
 			_queue(TOKEN)
-			_list_globals()
 			scene = 0
+			next_globals = 0
 			next_snapshot = 0
 		return true
 	if status != StreamPeerTCP.STATUS_CONNECTING:
@@ -211,16 +228,15 @@ func _command(text):
 		return
 	message = ""
 	if action == "scan":
-		_list_globals()
 		stale = true
 	elif action == "class":
 		filter = id.strip_edges()
 		stale = true
 	elif action == "find":
 		found = []
-		_start_walk(_goal(value))
+		_start_walk("match", _goal(value))
 	elif action == "filter":
-		_start_walk(_goal(value))
+		_start_walk("match", _goal(value))
 		walk.kept = found
 	elif action == "clear":
 		found = []
@@ -267,32 +283,94 @@ func _hold():
 		var current = _read(item.slot)
 		if typeof(current) != typeof(item.value) or current == item.value or current == item.stored:
 			continue
-		var node = instance_from_id(item.slot[0])
-		node.set(item.slot[1], item.value)
-		item.stored = node.get(item.slot[1])
+		_assign(item.slot, item.value)
+		item.stored = _read(item.slot)
 
 
 # --- Values -------------------------------------------------------------------
 
+# JSON keeps neither integers nor StringNames, so each key names its type.
 func _slot(id):
 	var split = id.find(":")
-	return [int(id.substr(0, split)), id.substr(split + 1, id.length())]
+	var keys = parse_json(id.substr(split + 1, id.length())) #3
+	var keys = JSON.parse_string(id.substr(split + 1, id.length())) #4
+	var path = []
+	if typeof(keys) == TYPE_ARRAY:
+		for key in keys:
+			var type = str(key).left(1)
+			var rest = str(key).substr(1, str(key).length())
+			if type == "i":
+				path.append(int(rest))
+			elif type == "o":
+				path.append(instance_from_id(int(rest)))
+			elif type == "n": #4
+				path.append(StringName(rest)) #4
+			else:
+				path.append(rest)
+	return [int(id.substr(0, split)), path]
 
 
-# Names of the script variables which can hold a number, flag or text. Untyped
-# variables are included, so check the type of each value.
-func _layout(node):
-	var script = node.get_script()
+# Adds the row ID and the name, such as party[0].stats["vit"].
+func _describe(slot):
+	var keys = []
+	var name = ""
+	var holder = _node(slot[0])
+	for key in slot[1]:
+		name += _suffix(holder, key)
+		holder = _child(holder, key)
+		if typeof(key) == TYPE_INT:
+			keys.append("i%d" % key)
+		elif typeof(key) == TYPE_OBJECT:
+			keys.append("o%d" % key.get_instance_id())
+		elif typeof(key) == TYPE_STRING_NAME: #4
+			keys.append("n" + str(key)) #4
+		else:
+			keys.append("s" + key)
+	var path = JSON.print(keys) #3
+	var path = JSON.stringify(keys) #4
+	slot.append("%d:%s" % [slot[0], path])
+	slot.append(name.substr(1, name.length()))
+
+
+func _suffix(holder, key):
+	if typeof(holder) == TYPE_OBJECT:
+		return "." + str(key)
+	if typeof(key) == TYPE_INT:
+		return "[" + str(key) + "]"
+	if typeof(key) == TYPE_OBJECT:
+		return "[" + _class_of(key) + "]"
+	return "[\"" + str(key) + "\"]"
+
+
+# Dictionary keys that can be sent to the trainer and found again.
+func _usable(key):
+	if typeof(key) == TYPE_OBJECT:
+		return key is Reference #3
+		return key is RefCounted #4
+	if typeof(key) == TYPE_STRING_NAME: #4
+		return _printable(str(key)) #4
+	return typeof(key) == TYPE_INT or typeof(key) == TYPE_STRING and _printable(key)
+
+
+# Names of the script variables which can hold a number, flag, text or further
+# values. Untyped variables are included, so check the type of each value.
+func _layout(object):
+	var script = object.get_script()
 	if script == null:
 		return []
 	var key = script.get_instance_id()
 	if not layouts.has(key):
 		var names = []
-		for property in node.get_property_list():
-			if property.usage & PROPERTY_USAGE_SCRIPT_VARIABLE and property.type <= TYPE_STRING:
+		for property in object.get_property_list():
+			if property.usage & PROPERTY_USAGE_SCRIPT_VARIABLE and (property.type <= TYPE_STRING \
+					or property.type == TYPE_OBJECT or _is_collection(property.type)):
 				names.append(property.name)
 		layouts[key] = names
 	return layouts[key]
+
+
+func _is_collection(type):
+	return type == TYPE_DICTIONARY or type == TYPE_ARRAY or PACKED.has(type)
 
 
 func _node(id):
@@ -302,40 +380,68 @@ func _node(id):
 	return null
 
 
+# Null if there is no such value.
+func _child(holder, key):
+	var type = typeof(holder)
+	if type == TYPE_OBJECT:
+		return holder.get(key) if is_instance_valid(holder) and typeof(key) == TYPE_STRING else null
+	if type == TYPE_DICTIONARY:
+		return holder.get(key)
+	if type == TYPE_ARRAY or PACKED.has(type):
+		return holder[key] if typeof(key) == TYPE_INT and key < holder.size() else null
+	return null
+
+
 # Null unless the value is a scalar.
 func _read(slot):
-	var node = _node(slot[0])
-	if node == null:
+	var value = _node(slot[0])
+	if value == null:
 		return null
-	var value = node.get(slot[1])
+	for key in slot[1]:
+		value = _child(value, key)
 	return value if typeof(value) > 0 and typeof(value) < KINDS.size() else null
 
 
+# Only for slots that "_read" has just found.
+func _assign(slot, value):
+	var path = slot[1]
+	var last = path.size() - 1
+	var holders = [_node(slot[0])]
+	for i in range(last):
+		holders.append(_child(holders[i], path[i]))
+	var holder = holders[last]
+	if not PACKED.has(typeof(holder)):
+		_put(holder, path[last], value)
+		return
+	holder[path[last]] = value
+	_put(holders[last - 1], path[last - 1], holder)
+
+
+func _put(holder, key, value):
+	if typeof(holder) == TYPE_OBJECT:
+		holder.set(key, value)
+	elif not holder.is_read_only(): #4
+	else: #3
+		holder[key] = value
+
+
 func _write(slot, value):
-	var node = _node(slot[0])
-	if node == null or not _layout(node).has(slot[1]) or typeof(node.get(slot[1])) != typeof(value):
+	var before = _read(slot)
+	if before == null or typeof(before) != typeof(value) or not _layout(_node(slot[0])).has(slot[1][0]):
 		message = "This value disappeared or changed type. Scan again."
 		return
-	var before = node.get(slot[1])
-	node.set(slot[1], value)
-	if before != value and node.get(slot[1]) == before:
+	_assign(slot, value)
+	var after = _read(slot)
+	if before != value and typeof(after) == typeof(before) and after == before:
 		message = "The game did not accept this value. It may be read-only."
 
 
-func _class_of(node):
-	var script = node.get_script()
+func _class_of(object):
+	var script = object.get_script()
 	# A script inside a scene file has a path such as res://main.tscn::1.
 	if script != null and script.resource_path != "" and script.resource_path.find("::") < 0:
 		return script.resource_path.get_file().get_basename()
-	return node.get_class()
-
-
-func _list_globals():
-	globals = []
-	for node in get_tree().root.get_children():
-		if node != self and ProjectSettings.has_setting("autoload/" + str(node.name)):
-			for property in _layout(node):
-				globals.append([node.get_instance_id(), property])
+	return object.get_class()
 
 
 # --- Listing and searching ----------------------------------------------------
@@ -359,17 +465,23 @@ func _hits(goal, value):
 	return typeof(value) == 3 and abs(value - goal.number) <= goal.tolerance
 
 
-# Without a goal, list the fields that match the class filter.
-func _start_walk(goal):
-	var nodes = []
+# Without a goal, list the values that match the filter.
+func _start_walk(kind, goal):
+	# "queue" has the collections and objects still to visit, "holder" the
+	# current one. "seen" has the objects, which may refer to each other.
+	walk = {"kind": kind, "goal": goal, "nodes": [], "kept": null, "at": 0, "out": [],
+		"queue": [], "next": 0, "current": null, "keys": null, "count": 0, "visited": 0, "seen": {}}
 	for node in get_tree().root.get_children():
-		if node != self:
-			nodes.append(node.get_instance_id())
+		if node == self:
+			continue
+		if kind != "global":
+			walk.nodes.append(node.get_instance_id())
+		elif ProjectSettings.has_setting("autoload/" + str(node.name)):
+			_enqueue_node(node)
 	# Taken from the end: begin with the current scene.
-	if nodes.has(scene):
-		nodes.erase(scene)
-		nodes.append(scene)
-	walk = {"goal": goal, "nodes": nodes, "kept": null, "at": 0, "out": []}
+	if walk.nodes.has(scene):
+		walk.nodes.erase(scene)
+		walk.nodes.append(scene)
 
 
 func _step_walk():
@@ -380,14 +492,30 @@ func _step_walk():
 			if _hits(walk.goal, _read(slot)):
 				walk.out.append(slot)
 			return
+	elif walk.current != null:
+		_visit()
+		return
+	elif walk.next < walk.queue.size():
+		# Breadth first lists the plain variables before the contents of tables.
+		# Searches begin with the newest entry to keep the queue short.
+		if walk.goal == null:
+			_enter(walk.queue[walk.next])
+			walk.next += 1
+		else:
+			_enter(walk.queue.pop_back())
+		return
 	elif walk.nodes.size() > 0:
+		walk.queue = []
+		walk.next = 0
 		var node = _node(walk.nodes.pop_back())
 		if node != null:
 			for i in range(node.get_child_count() - 1, -1, -1):
 				walk.nodes.append(node.get_child(i).get_instance_id())
-			_visit(node)
+			_enqueue_node(node)
 		return
-	if walk.goal == null:
+	if walk.kind == "global":
+		globals = walk.out
+	elif walk.kind == "field":
 		fields = walk.out
 	else:
 		found = walk.out
@@ -395,24 +523,119 @@ func _step_walk():
 	next_snapshot = 0
 
 
-func _visit(node):
-	var names = _layout(node)
-	if names.size() == 0:
+# An entry is [node ID, path, holder, outer entry, name, matches the filter,
+# values listed from this variable]. The name is only kept for a filter.
+func _enqueue_node(node):
+	if _layout(node).size() == 0:
 		return
-	if walk.goal == null and filter != "" and _class_of(node).findn(filter) < 0 \
-			and str(node.name).findn(filter) < 0 and node.get_class().findn(filter) < 0:
-		return
-	var id = node.get_instance_id()
-	for property in names:
-		if walk.goal != null:
-			if walk.out.size() < MAX_FOUND and _hits(walk.goal, node.get(property)):
-				walk.out.append([id, property])
-		elif walk.out.size() < MAX_FIELDS:
-			walk.out.append([id, property])
-		else:
-			message = "Showing the first %d fields. Find a class or node by name." % MAX_FIELDS
-			walk.nodes = []
+	var matches = filter == "" or _class_of(node).findn(filter) >= 0 \
+			or str(node.name).findn(filter) >= 0 or node.get_class().findn(filter) >= 0
+	walk.queue.append([node.get_instance_id(), [], node, null, str(node.name), matches, null])
+
+
+func _enter(entry):
+	var holder = entry[2]
+	walk.at = 0
+	walk.keys = null
+	if typeof(holder) == TYPE_OBJECT:
+		if not is_instance_valid(holder):
 			return
+		walk.keys = _layout(holder)
+	elif typeof(holder) == TYPE_DICTIONARY:
+		walk.keys = holder.keys()
+	walk.count = holder.size() if walk.keys == null else walk.keys.size()
+	if entry[6] != null and walk.goal == null and filter == "":
+		walk.count = int(min(walk.count, MAX_LISTED))
+	walk.current = entry
+
+
+# Look at some of the values in the current holder.
+func _visit():
+	var entry = walk.current
+	var holder = entry[2]
+	var list = walk.keys == null
+	var goal = walk.goal
+	var at = walk.at
+	var end = int(min(at + 64, walk.count))
+	var done = end == walk.count
+	if typeof(holder) == TYPE_OBJECT and not is_instance_valid(holder):
+		done = true
+		end = at
+	walk.visited += end - at
+	while at < end:
+		if list and at >= holder.size():
+			done = true
+			break
+		var key = at if list else walk.keys[at]
+		var value = holder[at] if list else holder.get(key)
+		at += 1
+		var type = typeof(value)
+		if type == 0:
+			continue
+		if type < 5:
+			if goal == null:
+				if not _list(entry, key):
+					done = true
+					break
+			elif _hits(goal, value) and walk.out.size() < MAX_FOUND and (list or _usable(key)):
+				walk.out.append([entry[0], entry[1] + [key]])
+		elif entry[1].size() + 1 < MAX_DEPTH and (type == TYPE_OBJECT or _is_collection(type)) \
+				and (list or _usable(key)):
+			_enqueue(entry, key, value)
+	walk.at = at
+	if done:
+		walk.current = null
+	if walk.visited > MAX_VISITED:
+		message = "Stopped after %d values." % MAX_VISITED
+		_end_walk()
+
+
+func _end_walk():
+	walk.nodes = []
+	walk.queue = []
+	walk.current = null
+
+
+func _enqueue(entry, key, value):
+	if typeof(value) == TYPE_OBJECT:
+		# Nodes in the tree have their own rows.
+		if not is_instance_valid(value) or value.get_script() == null \
+				or value is Node and value.is_inside_tree():
+			return
+		# A filter may leave out the first node that uses an object.
+		var id = "%d:%d" % [entry[0] if walk.goal == null else 0, value.get_instance_id()]
+		if walk.seen.has(id):
+			return
+		walk.seen[id] = true
+	else:
+		var outer = entry
+		while outer != null:
+			# Comparing arrays that contain themselves would crash Godot 3.
+			if typeof(value) == TYPE_DICTIONARY and typeof(outer[2]) == TYPE_DICTIONARY and value == outer[2]: #3
+			if is_same(value, outer[2]): #4
+				return
+			outer = outer[3]
+	var name = "" if filter == "" else entry[4] + _suffix(entry[2], key)
+	walk.queue.append([entry[0], entry[1] + [key], value, entry, name, entry[5],
+		[0] if entry[6] == null else entry[6]])
+
+
+# False if nothing more can be listed from the current holder.
+func _list(entry, key):
+	if filter != "" and not entry[5] and (entry[4] + _suffix(entry[2], key)).findn(filter) < 0:
+		return true
+	if walk.keys != null and not _usable(key):
+		return true
+	if entry[6] != null:
+		if entry[6][0] >= MAX_LISTED and filter == "":
+			return false
+		entry[6][0] += 1
+	if walk.out.size() >= MAX_FIELDS:
+		message = "Showing the first %d values. Find a name to narrow them." % MAX_FIELDS
+		_end_walk()
+		return false
+	walk.out.append([entry[0], entry[1] + [key]])
+	return true
 
 
 # --- Snapshots ----------------------------------------------------------------
@@ -432,7 +655,7 @@ func _start_snapshot(now):
 		parts.append(["field", fields, fields.size()])
 	if view == "match":
 		parts.append(["match", found, int(min(found.size(), SHOWN))])
-	snapshot = {"parts": parts, "part": 0, "at": 0, "rows": [], "seen": {}}
+	snapshot = {"parts": parts, "part": 0, "at": 0, "rows": [], "seen": {}, "owners": {}}
 
 
 func _step_snapshot():
@@ -454,16 +677,20 @@ func _step_snapshot():
 	var slot = part[1][snapshot.at]
 	snapshot.at += 1
 	var value = _read(slot)
-	var node = _node(slot[0])
 	if value == null or typeof(value) == TYPE_STRING and not _printable(value):
 		return
-	var id = "%d:%s" % slot
-	var key = part[0] + id
+	if slot.size() == 2:
+		_describe(slot)
+	var key = part[0] + slot[2]
 	if snapshot.seen.has(key):
 		return
 	snapshot.seen[key] = true
-	var row = {"id": id, "group": part[0], "owner": str(node.name), "className": _class_of(node),
-		"instance": slot[0], "name": str(slot[1]), "kind": KINDS[typeof(value)], "value": _text(value)}
+	if not snapshot.owners.has(slot[0]):
+		var node = _node(slot[0])
+		snapshot.owners[slot[0]] = [str(node.name), _class_of(node)]
+	var owner_names = snapshot.owners[slot[0]]
+	var row = {"id": slot[2], "group": part[0], "owner": owner_names[0], "className": owner_names[1],
+		"instance": slot[0], "name": slot[3], "kind": KINDS[typeof(value)], "value": _text(value)}
 	snapshot.rows.append(JSON.print(row)) #3
 	snapshot.rows.append(JSON.stringify(row)) #4
 

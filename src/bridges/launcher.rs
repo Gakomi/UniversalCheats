@@ -8,7 +8,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{Runner, proton_scripts};
 #[cfg(target_os = "linux")]
-pub(super) use linux::{override_dll, through_script};
+pub(super) use linux::{override_dll, release_pipes, through_script};
 
 #[derive(Default)]
 pub struct LaunchOptions {
@@ -86,6 +86,9 @@ pub(super) fn command(game: &Game, _options: &LaunchOptions) -> io::Result<Comma
             linux::apply_options(&mut cmd, &_options.text)?;
             if proton {
                 linux::configure_proton(&mut cmd, &game.root)?;
+                if game.engine == crate::detector::EngineKind::WolfRpg {
+                    cmd = linux::in_steam_runtime(cmd, &game.root);
+                }
             }
         } else {
             linux::apply_options(&mut cmd, &_options.text)?;
