@@ -76,7 +76,7 @@ fn preview_engines_have_no_bridge() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires lua5.4 and LuaSocket"]
+#[ignore = "requires lua5.4"]
 fn unreal_mock_round_trip() {
     use std::time::{Duration, Instant};
     let _lock = PORT_LOCK.lock().unwrap();
@@ -753,4 +753,78 @@ fn end_to_end() {
         assert!(!js.join("plugins").exists());
         assert!(!js.join("plugins.js.rpgmcheats.bak").exists());
     }
+}
+
+/// Loads the official UE4SS build into a stand-in game. UE4SS starts Lua mods
+/// only after finding a real engine, so this covers injection and cleanup.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Wine, MinGW and network access or a cached UE4SS archive"]
+fn official_ue4ss_loads_under_wine() {
+    use std::time::{Duration, Instant};
+    let _lock = PORT_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path().join("夏 Test/Binaries/Win64");
+    fs::create_dir_all(temp.path().join("Engine/Binaries")).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let source = temp.path().join("game.c");
+    fs::write(
+        &source,
+        "#include <windows.h>\n__declspec(dllimport) HRESULT WINAPI DwmFlush(void);\nint main(void){ volatile void *p = (void*)DwmFlush; (void)p; for (int i = 0; i < 400; i++) { if (GetFileAttributesA(\"quit\") != INVALID_FILE_ATTRIBUTES) break; Sleep(100); } return 0; }",
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("x86_64-w64-mingw32-gcc")
+            .arg(&source)
+            .arg("-o")
+            .arg(bin.join("Test-Win64-Shipping.exe"))
+            .arg("-ldwmapi")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let game = detect(temp.path()).unwrap();
+    assert!(runtime_plan(&game).unwrap().is_some());
+    let prefix = tempfile::tempdir().unwrap();
+    let options = LaunchOptions {
+        runner: Runner::Wine,
+        text: format!(
+            "WINEPREFIX='{}' WINEDEBUG=-all",
+            prefix.path().join("pfx").display()
+        ),
+        ..Default::default()
+    };
+    let mut session = launch_and_connect(&game, Default::default(), &options).unwrap();
+    assert!(session.launch_details.contains("dwmapi=n,b"));
+    let start = Instant::now();
+    // The log grows without limit while UE4SS looks for an engine.
+    let started = || {
+        use std::io::Read;
+        let mut head = Vec::new();
+        if let Ok(file) = fs::File::open(bin.join("ue4ss/UE4SS.log")) {
+            file.take(4096).read_to_end(&mut head).unwrap();
+        }
+        String::from_utf8_lossy(&head).contains("Loading mods from")
+    };
+    while !started() {
+        assert!(
+            start.elapsed() < Duration::from_secs(90) && !session.finished(),
+            "{}",
+            session.status()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Disconnecting while the game runs defers removal until it closes.
+    session.disconnect().unwrap();
+    assert!(bin.join("ue4ss/UE4SS.dll").is_file());
+    assert!(launch_and_connect(&game, Default::default(), &options).is_err());
+    for dir in [temp.path(), &bin] {
+        fs::write(dir.join("quit"), "").unwrap();
+    }
+    while has_backup(&game) {
+        assert!(start.elapsed() < Duration::from_secs(150));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    fs::remove_file(bin.join("quit")).unwrap();
+    assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
 }

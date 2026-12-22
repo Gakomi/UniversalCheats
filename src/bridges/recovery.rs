@@ -28,7 +28,7 @@ fn entry(game: &Game) -> Option<&Path> {
 }
 
 pub fn has_backup(game: &Game) -> bool {
-    entry(game).is_some_and(|p| backup_path(p).is_file())
+    super::provision::pending(game) || entry(game).is_some_and(|p| backup_path(p).is_file())
 }
 
 pub fn restore_backup(game: &Game) -> io::Result<()> {
@@ -38,6 +38,9 @@ pub fn restore_backup(game: &Game) -> io::Result<()> {
             rgss::PORT
         ))
     })?;
+    if super::provision::pending(game) {
+        return super::provision::recover(game);
+    }
     recover_if_needed(game, true)
 }
 

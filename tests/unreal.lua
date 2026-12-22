@@ -1,5 +1,4 @@
--- UE4SS stand-ins; run the installed mod using real LuaSocket and Rust TCP.
-local socket = require("socket.core")
+-- UE4SS stand-ins; run the installed mod with stock Lua and its file mailbox.
 PropertyTypes = {IntProperty=1, FloatProperty=2, BoolProperty=3}
 local function name(s) return {ToString=function() return s end} end
 local function object(label, number, property, kind, value)
@@ -28,7 +27,7 @@ function FindFirstOf(class) return objects[class] end
 function FindAllOf(class) return {objects[class]} end
 function ExecuteInGameThread(callback) callback() end
 function LoopAsync(delay, callback)
-    local start, held = socket.gettime(), 0
+    local start, held = os.time(), 0
     while not callback() do
         -- Fight the locks on every pass. Resends alone could not keep up.
         local game, world = objects.GameInstance, objects.WorldSettings
@@ -38,8 +37,8 @@ function LoopAsync(delay, callback)
             if held < 8 then world.TimeDilation = 1.5
             else assert(io.open(arg[2] .. ".held", "w")):close() end
         end
-        assert(socket.gettime() - start < 10)
-        socket.sleep(delay / 1000)
+        assert(os.time() - start < 20)
+        os.execute("sleep " .. delay / 1000)
     end
 end
 dofile(arg[1])

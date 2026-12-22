@@ -1,13 +1,20 @@
-use super::{Bridge, LaunchOptions, Session, injector, session};
+use super::{
+    Bridge, LaunchOptions, Session, mailbox,
+    provision::{self, Asset, Runtime},
+    session,
+};
 use crate::{detector::Game, state::SharedState};
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
 const SCRIPT: &[u8] = include_bytes!("../../bridges_src/unreal/Scripts/main.lua");
 const ENABLED: &[u8] = include_bytes!("../../bridges_src/unreal/enabled.txt");
 const NAME: &str = "UniversalCheatsUEBridge";
+/// The proxies UE4SS releases have used, newest first.
+#[cfg(target_os = "linux")]
+const PROXIES: [&str; 2] = ["dwmapi", "xinput1_3"];
 
 pub(super) struct Unreal;
 
@@ -24,12 +31,13 @@ impl Bridge for Unreal {
                 "Use direct launch or Steam --wrap for Unreal.",
             ));
         }
-        availability(game)?;
+        plan(game)?;
         session::launch_and_connect(game, state, options, session::Mode::Unreal)
     }
 }
 
-fn destination(game: &Game) -> io::Result<PathBuf> {
+/// Folder of the shipping executable, where UE4SS is loaded from.
+fn binaries(game: &Game) -> io::Result<&Path> {
     let exe = game
         .executable
         .as_ref()
@@ -45,118 +53,178 @@ fn destination(game: &Game) -> io::Result<PathBuf> {
             "Expected a shipping executable inside the game.",
         ));
     }
-    let bin = exe.parent().unwrap();
-    for base in [bin.join("ue4ss"), bin.join("UE4SS"), bin.to_owned()] {
-        let mods = base.join("Mods");
-        if base.join("UE4SS.dll").is_file()
-            && mods.is_dir()
-            && !base.is_symlink()
-            && !mods.is_symlink()
-            && mods.canonicalize()?.starts_with(&game.root)
-        {
-            return Ok(mods.join(NAME));
-        }
-    }
-    Err(io::Error::other(
-        "Requires existing UE4SS.dll, Mods/ and LuaSocket (socket.core) in the game's UE4SS environment.",
-    ))
+    Ok(exe.parent().unwrap())
 }
 
-pub fn availability(game: &Game) -> io::Result<()> {
+/// A path relative to the game root, as used in the manifest.
+fn relative(game: &Game, path: &Path) -> io::Result<String> {
+    path.strip_prefix(&game.root)
+        .ok()
+        .and_then(Path::to_str)
+        .map(|s| s.replace('\\', "/"))
+        .ok_or_else(|| io::Error::other("Expected a UTF-8 path inside the game."))
+}
+
+/// The game's own UE4SS folder, if it has one.
+fn existing(game: &Game) -> io::Result<Option<PathBuf>> {
+    let bin = binaries(game)?;
+    for base in [bin.join("ue4ss"), bin.join("UE4SS"), bin.to_owned()] {
+        let library = base.join("UE4SS.dll");
+        if !library.is_file() || provision::owns(game, &relative(game, &library)?) {
+            continue;
+        }
+        let mods = base.join("Mods");
+        if base.is_symlink()
+            || mods.is_symlink()
+            || !mods.is_dir()
+            || !mods.canonicalize()?.starts_with(&game.root)
+        {
+            return Err(io::Error::other(
+                "Expected UE4SS and its Mods folder inside the selected game.",
+            ));
+        }
+        return Ok(Some(base));
+    }
+    Ok(None)
+}
+
+/// The runtime to install for this game, or `None` to use its own UE4SS.
+pub fn plan(game: &Game) -> io::Result<Option<&'static Runtime>> {
     if cfg!(target_os = "android") {
         return Err(io::Error::other("Unreal requires desktop UE4SS."));
     }
-    destination(game).map(drop)
-}
-
-// Only recover a complete, byte-identical installation from this build.
-fn remove_owned(dir: &Path) -> io::Result<()> {
-    let scripts = dir.join("Scripts");
-    if dir.is_symlink()
-        || scripts.is_symlink()
-        || dir.canonicalize()? != dir
-        || scripts.canonicalize()? != scripts
-        || fs::read_dir(dir)?.count() != 2
-        || fs::read_dir(&scripts)?.count() != 1
-    {
-        return Err(io::Error::other(format!(
-            "Unexpected mod contents; inspect {}",
-            dir.display()
-        )));
+    match existing(game)? {
+        Some(_) => Ok(None),
+        None => Runtime::for_game(game).map(Some),
     }
-    let script = scripts.join("main.lua");
-    let enabled = dir.join("enabled.txt");
-    injector::unchanged(&script, SCRIPT)?;
-    injector::unchanged(&enabled, ENABLED)?;
-    fs::remove_file(enabled)?;
-    fs::remove_file(script)?;
-    fs::remove_dir(scripts)?;
-    fs::remove_dir(dir)
 }
 
-pub(super) struct Installation(Option<PathBuf>);
+pub(super) struct Installation {
+    files: provision::Installation,
+    pub ipc: PathBuf,
+}
 
 impl Installation {
-    pub(super) fn install(game: &Game) -> io::Result<Self> {
-        let dir = destination(game)?;
-        #[cfg(not(target_os = "android"))]
-        if crate::steam::running(
-            &mut sysinfo::System::new(),
-            game.executable.as_ref().unwrap(),
-        ) {
-            return Err(io::Error::other(
-                "Close the running game before installing or recovering the mod.",
-            ));
-        }
-        if dir.try_exists()? {
-            remove_owned(&dir)?;
-        }
-        let tmp = tempfile::tempdir_in(dir.parent().unwrap())?;
-        fs::create_dir(tmp.path().join("Scripts"))?;
-        fs::write(tmp.path().join("Scripts/main.lua"), SCRIPT)?;
-        fs::write(tmp.path().join("enabled.txt"), ENABLED)?;
-        fs::rename(tmp.path(), &dir)?;
-        Ok(Self(Some(dir)))
-    }
     pub(super) fn restore(&mut self) -> io::Result<()> {
-        if let Some(dir) = self.0.take() {
-            remove_owned(&dir)?;
-        }
-        Ok(())
+        // Ends the mod's session at once, even if the game keeps running.
+        mailbox::clear(&self.ipc);
+        self.files.restore()
     }
 }
 
-impl Drop for Installation {
-    fn drop(&mut self) {
-        if let Err(e) = self.restore() {
-            eprintln!("Unreal cleanup: {e}");
+pub(super) fn install(game: &Game, token: &str) -> io::Result<Installation> {
+    provision::recover(game)?;
+    let archive = plan(game)?.map(Runtime::archive).transpose()?;
+    deploy(game, archive.as_deref(), token)
+}
+
+fn deploy(game: &Game, archive: Option<&[u8]>, token: &str) -> io::Result<Installation> {
+    let bin = binaries(game)?;
+    let mut prefix = relative(game, bin)?;
+    if !prefix.is_empty() {
+        prefix.push('/');
+    }
+    let (base, mut assets) = match archive {
+        // Leave out the bundled mods: they add consoles and hotkeys.
+        Some(bytes) => (
+            bin.join("ue4ss"),
+            provision::unpack(bytes, &prefix, |name| {
+                !name.starts_with("ue4ss/Mods/")
+                    || name.starts_with("ue4ss/Mods/shared/")
+                    || name == "ue4ss/Mods/mods.txt"
+            })?,
+        ),
+        None => (
+            existing(game)?.ok_or_else(|| io::Error::other("UE4SS disappeared."))?,
+            Vec::new(),
+        ),
+    };
+    for asset in &mut assets {
+        if asset.path.ends_with("/Mods/mods.txt") {
+            asset.bytes = b"; Temporary UE4SS installed by UniversalCheats\n".to_vec();
         }
     }
+    let folder = base.join("Mods").join(NAME);
+    let target = relative(game, &folder)?;
+    for (name, bytes) in [("Scripts/main.lua", SCRIPT), ("enabled.txt", ENABLED)] {
+        assets.push(Asset {
+            path: format!("{target}/{name}"),
+            bytes: bytes.to_vec(),
+        });
+    }
+    let files = provision::Installation::install(
+        game,
+        assets,
+        &[format!("{target}/ipc")],
+        archive.is_some(),
+    )?;
+    let ipc = folder.join("ipc");
+    mailbox::open(&ipc, token)?;
+    Ok(Installation { files, ipc })
+}
+
+/// Make Wine load the UE4SS proxy beside the game instead of its own DLL.
+#[cfg(target_os = "linux")]
+pub(super) fn prepare(
+    game: &Game,
+    mut command: std::process::Command,
+) -> io::Result<std::process::Command> {
+    let bin = binaries(game)?;
+    for proxy in PROXIES {
+        if bin.join(format!("{proxy}.dll")).is_file() {
+            super::launcher::override_dll(&mut command, proxy);
+        }
+    }
+    Ok(command)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, io::Write};
+
     #[test]
-    fn recovers_only_unchanged_mod() {
+    fn existing_and_temporary_ue4ss() {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("Example/Binaries/Win64");
         fs::create_dir_all(temp.path().join("Engine/Binaries")).unwrap();
-        fs::create_dir_all(bin.join("ue4ss/Mods")).unwrap();
+        fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join("Example-Win64-Shipping.exe"), "").unwrap();
         let game = crate::detector::detect(temp.path()).unwrap();
-        assert!(Installation::install(&game).is_err());
+        assert!(plan(&game).unwrap().is_some());
+
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for file in [
+            "dwmapi.dll",
+            "ue4ss/UE4SS.dll",
+            "ue4ss/Mods/mods.txt",
+            "ue4ss/Mods/Keybinds/Scripts/main.lua",
+        ] {
+            zip.start_file(file, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"Keybinds : 1").unwrap();
+        }
+        let zip = zip.finish().unwrap().into_inner();
+        let mut files = deploy(&game, Some(&zip), "/token").unwrap();
+        assert!(bin.join("dwmapi.dll").is_file() && !bin.join("ue4ss/Mods/Keybinds").exists());
+        assert_eq!(fs::read(files.ipc.join("session")).unwrap(), b"/token");
+        // A leftover copy is replaced on the next launch, not adopted.
+        assert!(plan(&game).unwrap().is_some());
+        fs::write(bin.join("ue4ss/UE4SS.log"), "").unwrap();
+        fs::write(bin.join("ue4ss/UE4SS-settings.ini"), "").unwrap();
+        fs::write(files.ipc.join("game.msg"), "").unwrap();
+        fs::remove_file(bin.join("ue4ss/UE4SS-settings.ini")).unwrap();
+        files.restore().unwrap();
+        assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
+
+        fs::create_dir_all(bin.join("ue4ss/Mods")).unwrap();
         fs::write(bin.join("ue4ss/UE4SS.dll"), "original").unwrap();
-        let dir = destination(&game).unwrap();
-        let mut stale = Installation::install(&game).unwrap();
-        stale.0.take();
-        drop(Installation::install(&game).unwrap());
-        assert!(!dir.exists());
-        let mut files = Installation::install(&game).unwrap();
-        fs::write(dir.join("Scripts/main.lua"), "changed").unwrap();
+        assert!(plan(&game).unwrap().is_none());
+        let mut files = deploy(&game, None, "/token").unwrap();
+        let script = bin.join("ue4ss/Mods").join(NAME).join("Scripts/main.lua");
+        fs::write(&script, "changed").unwrap();
         assert!(files.restore().is_err());
-        assert!(Installation::install(&game).is_err());
-        assert_eq!(fs::read(dir.join("Scripts/main.lua")).unwrap(), b"changed");
+        assert_eq!(fs::read(&script).unwrap(), b"changed");
         assert_eq!(fs::read(bin.join("ue4ss/UE4SS.dll")).unwrap(), b"original");
     }
 }

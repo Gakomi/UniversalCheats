@@ -1,15 +1,28 @@
--- UE4SS mod. Only the async loop touches the nonblocking LuaSocket stream.
+-- UE4SS mod. UE4SS embeds Lua 5.4 without exporting its C API, so no socket
+-- library can be loaded. Messages are small files in this mod's ipc folder.
 local token = os.getenv("UNIVERSALCHEATS_SESSION")
 if not token or #token ~= 49 or not token:match("^/%x+$") then return end
-local ok, socket = pcall(require, "socket.core")
-if not ok then
-    print("UniversalCheats needs LuaSocket (socket.core) for this UE4SS Lua runtime.")
+
+local function readFile(path)
+    local file = io.open(path, "rb")
+    if not file then return end
+    local text = file:read("a")
+    file:close()
+    return text
+end
+
+-- Lua opens files using the system code page. The relative paths still work
+-- when the game's own path contains characters outside it.
+local mod = "Mods/UniversalCheatsUEBridge/"
+local source = debug.getinfo(1, "S").source:match("^@?(.*[/\\])[Ss]cripts[/\\]main%.lua$")
+local ipc
+for _, base in ipairs({source or mod, mod, "ue4ss/" .. mod, "UE4SS/" .. mod}) do
+    if readFile(base .. "ipc/session") == token then ipc = base .. "ipc/" break end
+end
+if not ipc then
+    print("UniversalCheats could not open its session folder.")
     return
 end
-local client = assert(socket.tcp())
-client:settimeout(1)
-assert(client:connect("127.0.0.1", 18492))
-client:settimeout(0)
 
 local function quote(s)
     return '"' .. tostring(s):gsub('[%z\1-\31\\"]', function(c)
@@ -195,48 +208,82 @@ local function snapshot()
         end
     end
     table.sort(rows)
-    return ('{"type":"unreal","unreal":{"scale":%s,"rows":[%s],"message":%s}}\n')
+    return ('{"type":"unreal","unreal":{"scale":%s,"rows":[%s],"message":%s}}')
         :format(scale, table.concat(rows, ","), quote(message))
 end
 
-local pending, partial, busy, closed = token .. "\n", "", false, false
-local nextScan, nextFrame = 0, 0
+-- Times are counted in 40 ms steps. os.clock is not wall time on every platform.
+local TICKS, SCAN, FRAME, BEAT = 0, 75, 9, 25
+local pending, busy, closed
+local nextScan, nextFrame, lastSent = 0, 0, 0
+local delivered = os.time()
+
+-- One unread message at a time. False while the trainer has not taken it.
+local function publish(text)
+    local unread = io.open(ipc .. "game.msg", "rb")
+    if unread then unread:close(); return false end
+    local file = io.open(ipc .. "game.tmp", "wb")
+    if not file then return false end
+    file:write(token, "\n", text)
+    file:close()
+    if not os.rename(ipc .. "game.tmp", ipc .. "game.msg") then return false end
+    lastSent, delivered = TICKS, os.time()
+    return true
+end
+
+local function receive()
+    local text = readFile(ipc .. "trainer.msg")
+    if not text or not os.remove(ipc .. "trainer.msg") then return {} end
+    local lines = {}
+    for line in text:gmatch("[^\n]+") do lines[#lines+1] = line end
+    if table.remove(lines, 1) ~= token then return {} end
+    return lines
+end
+
 local function close()
     closed = true
-    client:close()
     ExecuteInGameThread(function() locks = {}; restore() end)
     return true
 end
 
 LoopAsync(40, function()
-    if busy then return false end
-    if #pending > 0 then
-        local sent, err, last = client:send(pending)
-        if not sent and err ~= "timeout" then return close() end
-        pending = pending:sub((sent or last) + 1)
-        if #pending > 0 then return false end
+    if closed then return true end
+    TICKS = TICKS + 1
+    -- The trainer removes the session file on disconnect.
+    if TICKS % BEAT == 0 and readFile(ipc .. "session") ~= token then return close() end
+    if pending and publish(pending) then pending = nil end
+    -- A trainer that stopped reading has crashed: give up its locks.
+    if pending and os.time() - delivered > 15 then return close() end
+    if busy then
+        if not pending and TICKS - lastSent > BEAT then publish('{"type":"beat"}') end
+        return false
     end
-    local line, err, prefix = client:receive("*l", partial)
-    if err and err ~= "timeout" then return close() end
-    partial = prefix or ""
-    if #partial > 2048 or (line and #line > 2048) then return close() end
-    local now = socket.gettime()
+    if pending then return false end
+    local lines = receive()
     -- Lock commands do not need an immediate snapshot. Edits do.
-    local due = now >= nextFrame or (line and not line:find('^{"op"'))
-    if not due and not line and next(locks) == nil then return false end
-    if due then nextFrame = now + 0.35 end
+    local due = TICKS >= nextFrame
+    for _, line in ipairs(lines) do
+        due = due or not line:find('^{"op"')
+    end
+    if not due and #lines == 0 and next(locks) == nil then return false end
+    if due then nextFrame = TICKS + FRAME end
     busy = true
     ExecuteInGameThread(function()
         local success, result = pcall(function()
-            if due and now >= nextScan then nextScan = now + 3; scan() end
-            if line then apply(line) end
+            if due and TICKS >= nextScan then nextScan = TICKS + SCAN; scan() end
+            local problem
+            for _, line in ipairs(lines) do
+                local applied, reason = pcall(apply, line)
+                if not applied then problem = tostring(reason) end
+            end
+            message = problem or message
             hold()
-            return due and snapshot() or ""
+            return due and snapshot() or nil
         end)
         if success then pending = result
         else
             message = tostring(result)
-            pending = '{"type":"error","message":' .. quote(message) .. '}\n'
+            pending = '{"type":"error","message":' .. quote(message) .. '}'
         end
         busy = false
     end)

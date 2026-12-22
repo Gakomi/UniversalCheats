@@ -57,25 +57,42 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - RPG Maker locks accept scalar variables only. Arrays and engine objects are
   copies in the snapshot and must not overwrite the originals.
 
+## Loader provisioning
+
+- `src/bridges/provision.rs` pins official archives by URL, size and SHA-256
+  and caches them in `<config>/UniversalCheats/runtimes/`. When changing a
+  version, update all three. IL2CPP must match the plugin's BepInEx API.
+- The manifest in the game root is written before any file. Cleanup removes
+  only listed files with unchanged hashes, known loader output and empty
+  directories we created. Existing files are never overwritten.
+- A temporary loader is removed after the game exits. Launch and **Restore
+  Clean Backup** recover interrupted sessions. The anti-cheat check comes
+  before download, recovery and installation.
+- `launcher/linux.rs` merges `WINEDLLOVERRIDES` with user and inherited
+  rules, and puts `run_bepinex.sh` before native games, also for `--wrap`.
+
 ## Unreal Engine 4/5
 
 - Detect a unique `*-Win64-Shipping.exe` in the root or a project's
   `Binaries/Win64` folder. An explicit shipping selection takes priority.
   Keep the full game root for anti-cheat scanning.
-- `src/bridges/unreal.rs` requires existing UE4SS and a Lua runtime with
-  LuaSocket `socket.core`. Only `Mods/UniversalCheatsUEBridge/` is staged.
-  No loader, DLL proxy or Wine override is installed. Cleanup checks the
-  directory structure and both files. Recovery accepts only a complete,
-  unchanged copy from this build after checking for a running game.
+- `src/bridges/unreal.rs` uses the game's UE4SS or provisions one, without
+  its bundled mods. Our mod is `Mods/UniversalCheatsUEBridge/`.
+- UE4SS embeds Lua 5.4 and exports no `lua_*` symbols, so neither LuaSocket
+  nor LuaJIT FFI can work. `src/bridges/mailbox.rs` and the mod exchange
+  files in the mod's `ipc/` folder. Each message starts with the session
+  token and is renamed into place; the reader deletes it. The mod sends a
+  heartbeat every second. Removing `ipc/session` ends it.
 - `bridges_src/unreal/Scripts/main.lua` authenticates with the inherited
-  session path over loopback TCP. Direct launch or `--wrap` is required.
+  session path. Direct launch or `--wrap` is required.
   The async loop schedules UE4SS reflection on the game thread. The UI
   reuses Unity's scalar row and edit schema with Unreal snapshot aliases.
   Globals are `GameInstance` properties. Object scans include controllers,
   characters and one optional user class. Time dilation is conditionally
   restored on disconnect. Property edits can persist in saves.
-- The Linux LuaSocket integration uses mock UE4SS objects. Actual UE4SS
-  Lua module loading, game-thread scheduling and Proton need runtime tests.
+- The mailbox round trip uses stock Lua with mock UE4SS objects. A Wine test
+  loads the official UE4SS in a stand-in executable, but UE4SS starts Lua
+  mods only after finding a real engine. Real games remain untested.
 
 ## Unity
 
@@ -85,16 +102,13 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `target/unity/`. `build.rs` embeds available plugins. Desktop release CI
   runs both builds. A Rust-only checkout builds with Unity launch disabled.
   Rebuild the C# project after changing its source.
-- `src/bridges/unity.rs` checks for the installed BepInEx core and plugins
-  directory. It only creates `UniversalCheatsUnityBridge.dll`, refuses
-  collisions and removes an unchanged copy on failure, disconnect or exit.
-  No loader installation, proxy DLL, Wine overrides or changes to BepInEx
-  configuration. A crash or Windows file lock may require manual cleanup.
+- `src/bridges/unity.rs` uses the game's BepInEx or provisions one. With an
+  existing loader only `UniversalCheatsUnityBridge.dll` comes and goes.
 - The child inherits `UNIVERSALCHEATS_SESSION`, the random path used by
   the shared loopback WebSocket. Use direct launch or Steam `--wrap`;
   a running Steam client or external Android container cannot reliably
   inherit this variable. Native Linux folder selection prefers an executable
-  `run_bepinex.sh`. Wine/Proton setups must already load BepInEx.
+  `run_bepinex.sh`.
 - `Update` applies typed edits and samples values on the Unity thread using
   unscaled time. A separate task handles WebSocket I/O. Snapshots update
   about every 350 ms; objects are rediscovered every three seconds.
@@ -161,8 +175,10 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
-# Optional Unreal round trip (Linux, Lua 5.4 and LuaSocket):
+# Optional Unreal round trip (Linux, Lua 5.4):
 cargo test --locked unreal_mock_round_trip -- --ignored
+# Optional official archive and UE4SS loading tests (network, Wine, MinGW):
+cargo test --locked official_ -- --ignored --test-threads=1
 # Optional JavaScript mock game (Node.js 22+ on Linux):
 cargo test --locked bridges::tests::end_to_end -- --ignored
 # Optional live Ren'Py test (Linux display, verified with SDK 8.3.7):

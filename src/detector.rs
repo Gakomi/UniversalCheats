@@ -51,7 +51,7 @@ impl EngineKind {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scripts {
     Unreal,
     Unity,
@@ -75,7 +75,7 @@ pub enum Runtime {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Game {
     pub root: PathBuf,
     pub executable: Option<PathBuf>,
@@ -405,8 +405,8 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
     }
     if matches!(scripts, Scripts::Unity) && executable.is_none() {
         let mut candidates = entries(&root).filter(|p| {
-            windows_exe(p)
-                && p.is_file()
+            executable_file(p)
+                && !suffix(p, ".so")
                 && p.file_stem().is_some_and(|stem| {
                     resolve(&root, &format!("{}_Data", stem.to_string_lossy())).is_dir()
                 })

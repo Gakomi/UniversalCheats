@@ -1,4 +1,4 @@
-use super::{injector, launcher, mv_mz, renpy, rgss, unity, unreal};
+use super::{injector, launcher, mailbox, mv_mz, provision, renpy, rgss, unity, unreal};
 use crate::{
     config::SharedSettings,
     detector::Game,
@@ -123,6 +123,8 @@ enum Kind {
     Snapshot,
     Error,
     Waiting,
+    /// Sent by the Unreal mod while the game thread is busy.
+    Beat,
 }
 
 // Decode directly through serde_json so numeric map keys use its JSON key parser.
@@ -207,7 +209,7 @@ pub(super) enum Mode {
 
 enum Installation {
     Unreal(unreal::Installation),
-    Unity(unity::Installation),
+    Unity(provision::Installation),
     RenPy(renpy::Installation),
     Plugins(injector::Installation),
     Ruby(rgss::Installation),
@@ -233,14 +235,6 @@ pub(super) fn launch_and_connect(
 ) -> io::Result<Session> {
     #[cfg(not(target_os = "android"))]
     let mut command = launcher::command(game, options)?;
-    #[cfg(not(target_os = "android"))]
-    let mut launch_details = launcher::details(&command);
-    #[cfg(target_os = "android")]
-    let mut launch_details = format!("Bridge ready at 127.0.0.1:18492. {}", options.handoff);
-    if let Some(exe) = &game.executable {
-        launch_details.push_str(&format!("\nExecutable: {}", exe.display()));
-    }
-    eprintln!("{launch_details}");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -262,12 +256,12 @@ pub(super) fn launch_and_connect(
         Mode::Unreal => {
             #[cfg(not(target_os = "android"))]
             command.env("UNIVERSALCHEATS_SESSION", &path);
-            Installation::Unreal(unreal::Installation::install(game)?)
+            Installation::Unreal(unreal::install(game, &path)?)
         }
         Mode::Unity => {
             #[cfg(not(target_os = "android"))]
             command.env("UNIVERSALCHEATS_SESSION", &path);
-            Installation::Unity(unity::Installation::install(game)?)
+            Installation::Unity(unity::install(game)?)
         }
         Mode::RenPy => Installation::RenPy(renpy::Installation::install(game, &path)?),
         Mode::Rgss => Installation::Ruby(rgss::Installation::install(game, &path)?),
@@ -275,6 +269,26 @@ pub(super) fn launch_and_connect(
             let url = format!("ws://{}{path}", listener.local_addr()?);
             Installation::Plugins(injector::Installation::install(game, &url)?)
         }
+    };
+    #[cfg(target_os = "linux")]
+    {
+        command = match mode {
+            Mode::Unity => unity::prepare(game, command)?,
+            Mode::Unreal => unreal::prepare(game, command)?,
+            _ => command,
+        };
+    }
+    #[cfg(not(target_os = "android"))]
+    let mut launch_details = launcher::details(&command);
+    #[cfg(target_os = "android")]
+    let mut launch_details = format!("Bridge ready at 127.0.0.1:18492. {}", options.handoff);
+    if let Some(exe) = &game.executable {
+        launch_details.push_str(&format!("\nExecutable: {}", exe.display()));
+    }
+    eprintln!("{launch_details}");
+    let files = match &installation {
+        Installation::Unreal(files) => Some(files.ipc.clone()),
+        _ => None,
     };
     #[cfg(not(target_os = "android"))]
     let (monitor_exe, exited) = {
@@ -337,7 +351,13 @@ pub(super) fn launch_and_connect(
                 tokio::select! {
                     _ = stopped => Ok("Disconnected. The game can keep running.".into()),
                     result = wait => result,
-                    result = serve(listener, path, state, tx, mode, settings) => result,
+                    result = async {
+                        match files {
+                            // The bound port still keeps other sessions out.
+                            Some(dir) => serve_files(&dir, &path, &state, &tx).await,
+                            None => serve(listener, path, state, tx, mode, settings).await,
+                        }
+                    } => result,
                 }
             });
             installation
@@ -353,6 +373,24 @@ pub(super) fn launch_and_connect(
     })
 }
 
+async fn serve_files(
+    dir: &std::path::Path,
+    token: &str,
+    state: &SharedState,
+    status: &watch::Sender<Status>,
+) -> io::Result<String> {
+    use tokio_util::codec::{Framed, LinesCodec};
+    loop {
+        let first = mailbox::accept(dir, token).await;
+        let (session, side) = tokio::io::duplex(1024 * 1024);
+        // The pump closes its side when the mod goes quiet, ending the exchange.
+        tokio::join!(
+            mailbox::pump(dir, token, first, side),
+            exchange(Framed::new(session, LinesCodec::new()), state, status, None),
+        );
+    }
+}
+
 async fn serve(
     listener: TcpListener,
     path: String,
@@ -363,12 +401,9 @@ async fn serve(
 ) -> io::Result<String> {
     loop {
         let (stream, _) = listener.accept().await?;
-        if matches!(mode, Mode::RenPy | Mode::Rgss | Mode::Unreal) {
+        if matches!(mode, Mode::RenPy | Mode::Rgss) {
             if let Some(lines) = rgss::authenticate(stream, &path).await {
                 exchange(lines, &state, &status, None).await;
-                if mode == Mode::Unreal {
-                    return Ok("Unreal disconnected.".into());
-                }
                 if mode == Mode::RenPy {
                     return Ok("Ren'Py disconnected.".into());
                 }
@@ -453,6 +488,7 @@ async fn exchange<S, E>(
                                 live = true;
                             }
                         }
+                        Ok(Incoming { kind: Kind::Beat, .. }) => {}
                         Ok(Incoming { kind: Kind::Waiting, .. }) => {
                             live = false;
                             status.send_modify(|s| { s.text = "Waiting for game data…".into(); s.edits = None; });

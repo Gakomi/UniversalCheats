@@ -138,6 +138,8 @@ pub struct Trainer {
     wrapped_game: bool,
     #[cfg(not(target_os = "android"))]
     show_settings: bool,
+    #[cfg(not(target_os = "android"))]
+    download: Option<bridges::Download>,
     opacity_pct: f32,
     translator: Translator,
     filters: [Filter; 3],
@@ -191,6 +193,8 @@ impl Trainer {
             wrapped_game: false,
             #[cfg(not(target_os = "android"))]
             show_settings: false,
+            #[cfg(not(target_os = "android"))]
+            download: None,
             opacity_pct: 84.,
             translator: Translator::new(),
             filters: Default::default(),
@@ -283,15 +287,11 @@ impl Trainer {
                 self.filters = Default::default();
                 self.renpy = Default::default();
                 self.unity = Default::default();
-                if matches!(game.scripts, Scripts::Unreal) && !game.has_anticheat {
-                    self.unity.problem = bridges::unreal_availability(&game)
-                        .err()
-                        .map(|e| e.to_string());
-                }
-                if matches!(game.scripts, Scripts::Unity) && !game.has_anticheat {
-                    self.unity.problem = bridges::unity_availability(&game)
-                        .err()
-                        .map(|e| e.to_string());
+                if matches!(game.scripts, Scripts::Unity | Scripts::Unreal) && !game.has_anticheat {
+                    match bridges::runtime_plan(&game) {
+                        Ok(plan) => self.unity.plan = plan,
+                        Err(e) => self.unity.problem = Some(e.to_string()),
+                    }
                 }
                 self.tab = Tab::Party;
                 #[cfg(target_os = "linux")]
@@ -377,7 +377,8 @@ impl Trainer {
                         }
                     });
             }
-            self.select(selected);
+            // A finished download launches the game it was started for.
+            self.select(selected.filter(|_| self.download.is_none()));
             if let Some(app) = self.steam.iter().find(|a| {
                 self.game.as_ref().is_some_and(|g| {
                     g.root == a.root
@@ -404,7 +405,7 @@ impl Trainer {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            let idle = self.session.is_none();
+            let idle = self.session.is_none() && self.download.is_none();
             if ui
                 .add_enabled(idle, egui::Button::new("Select Game"))
                 .clicked()
@@ -463,22 +464,64 @@ impl Trainer {
                     .fill(MINT),
                 )
                 .clicked()
-                && let Some(game) = &self.game
             {
-                self.message =
-                    match bridges::launch_and_connect(game, self.state.clone(), &self.options) {
-                        Ok(session) => {
-                            self.session = Some(session);
-                            String::new()
-                        }
-                        Err(error) => {
-                            eprintln!("Launch failed: {error}");
-                            error.to_string()
-                        }
-                    };
+                self.launch();
             }
         });
+        #[cfg(not(target_os = "android"))]
+        if let Some(download) = &self.download {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(download.label());
+                ui.add(
+                    egui::ProgressBar::new(download.progress())
+                        .desired_width(180.)
+                        .show_percentage(),
+                );
+            });
+        }
         ui.scope(|ui| self.game_details(ui));
+    }
+
+    /// Launch the selected game, downloading a missing loader first.
+    fn launch(&mut self) {
+        let Some(game) = &self.game else { return };
+        #[cfg(not(target_os = "android"))]
+        match bridges::runtime_plan(game) {
+            Ok(Some(runtime)) if runtime.cached().is_none() => {
+                self.message.clear();
+                self.download = Some(bridges::Download::start(runtime));
+                return;
+            }
+            Ok(_) => (),
+            Err(error) => {
+                self.message = error.to_string();
+                return;
+            }
+        }
+        self.message = match bridges::launch_and_connect(game, self.state.clone(), &self.options) {
+            Ok(session) => {
+                self.session = Some(session);
+                String::new()
+            }
+            Err(error) => {
+                eprintln!("Launch failed: {error}");
+                error.to_string()
+            }
+        };
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn poll_download(&mut self, ctx: &egui::Context) {
+        let Some(download) = &mut self.download else {
+            return;
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        match download.finished() {
+            None => return,
+            Some(Ok(())) => self.launch(),
+            Some(Err(error)) => self.message = error.to_string(),
+        }
+        self.download = None;
     }
 
     fn game_details(&mut self, ui: &mut Ui) {
@@ -533,10 +576,29 @@ impl Trainer {
                 Scripts::Unity | Scripts::Unreal => {
                     if let Some(reason) = &self.unity.problem {
                         status_banner(ui, reason);
+                    } else if let Some(runtime) = self.unity.plan {
+                        ui.colored_label(MINT, runtime.notice());
+                        ui.label(
+                            "Launch & Connect installs it and removes it when the game closes.",
+                        );
+                        if runtime.slow_start() {
+                            ui.weak("BepInEx needs internet access and may take several minutes to prepare an IL2CPP game before it starts.");
+                        }
                     } else if game.engine == EngineKind::Unreal {
-                        ui.label("Existing UE4SS + LuaSocket · Temporary Lua mod · Direct launch or Steam --wrap");
+                        ui.label("Uses the installed UE4SS · Only our temporary mod is added and removed");
                     } else {
-                        ui.label("Existing BepInEx · Temporary inspector plugin · Direct launch or Steam --wrap");
+                        ui.label("Uses the installed BepInEx · Only our temporary plugin is added and removed");
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    if self.unity.problem.is_none()
+                        && let Ok(program) = std::env::current_exe()
+                        && ui
+                            .button("Copy Steam launch option")
+                            .on_hover_text("Paste into the game's Steam Properties → Launch Options to start it from Steam. The loader and Wine DLL override are set automatically.")
+                            .clicked()
+                    {
+                        ui.ctx()
+                            .copy_text(format!("\"{}\" --wrap %command%", program.display()));
                     }
                 }
                 Scripts::RenPy(dir) => {
@@ -595,13 +657,13 @@ impl Trainer {
             && bridges::has_backup(game)
         {
             let warning = if self.message.is_empty() {
-                "Bridge backup found. Close the game before recovery."
+                "Files from an earlier session found. Close the game, then restore, or launch again."
             } else {
                 &self.message
             };
             status_banner(ui, warning);
             if ui.button("Restore Clean Backup")
-                    .on_hover_text("Restore the original game file and clean the bridge. Unexpected edits are saved beside it as .before-recovery.")
+                    .on_hover_text("Restore the original game files and remove temporary bridges and loaders. Changed files are kept or saved as .before-recovery.")
                     .clicked()
                 {
                     self.message = match bridges::restore_backup(game) {
@@ -621,7 +683,7 @@ impl Trainer {
         }
         #[cfg(not(target_os = "android"))]
         {
-            self.scanning.is_none()
+            self.scanning.is_none() && self.download.is_none()
         }
     }
 
@@ -1098,6 +1160,8 @@ impl eframe::App for Trainer {
             self.wrapped_game || self.session.as_ref().is_some_and(Session::connected),
             self.session.as_ref().is_some_and(Session::toggle),
         );
+        #[cfg(not(target_os = "android"))]
+        self.poll_download(ctx);
         let alpha = alpha_from_pct(self.opacity_pct);
         let panel_fill = rgba(PANEL_BASE, alpha.saturating_add(15));
         #[cfg(target_os = "android")]

@@ -1,6 +1,8 @@
 mod injector;
 mod launcher;
+mod mailbox;
 mod mv_mz;
+mod provision;
 mod recovery;
 mod renpy;
 mod rgss;
@@ -8,8 +10,9 @@ mod rpgm;
 mod session;
 mod unity;
 mod unreal;
-pub use unity::availability as unity_availability;
-pub use unreal::availability as unreal_availability;
+#[cfg(not(target_os = "android"))]
+pub use provision::Download;
+pub use provision::Runtime;
 
 use crate::{
     detector::{self, EngineKind, Game},
@@ -21,6 +24,15 @@ pub use launcher::{Runner, proton_scripts};
 pub use recovery::{has_backup, restore_backup};
 pub use session::{Edit, Session};
 use std::io;
+
+/// The loader a Unity or Unreal launch will install, if any is missing.
+pub fn runtime_plan(game: &Game) -> io::Result<Option<&'static Runtime>> {
+    match game.engine {
+        EngineKind::Unity(_) => unity::plan(game),
+        EngineKind::Unreal => unreal::plan(game),
+        _ => Ok(None),
+    }
+}
 
 trait Bridge {
     fn connect(

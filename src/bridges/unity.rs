@@ -1,11 +1,15 @@
-use super::{Bridge, LaunchOptions, Session, injector, session};
+use super::{
+    Bridge, LaunchOptions, Session,
+    provision::{self, Asset, Installation, Runtime},
+    session,
+};
 use crate::{
     detector::{EngineKind, Game, UnityBackend},
     state::SharedState,
 };
-use std::{fs, io, path::PathBuf};
+use std::io;
 
-const DLL: &str = "UniversalCheatsUnityBridge.dll";
+const PLUGIN: &str = "BepInEx/plugins/UniversalCheatsUnityBridge.dll";
 const MONO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mono.dll"));
 const IL2CPP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/il2cpp.dll"));
 
@@ -24,42 +28,17 @@ impl Bridge for Unity {
                 "Unity needs direct launch or Steam --wrap to receive its session token.",
             ));
         }
-        availability(game)?;
+        plan(game)?;
         session::launch_and_connect(game, state, options, session::Mode::Unity)
     }
 }
 
-fn destination(game: &Game) -> io::Result<PathBuf> {
-    let core = match game.engine {
-        EngineKind::Unity(UnityBackend::Mono) => "BepInEx.dll",
-        EngineKind::Unity(UnityBackend::Il2Cpp) => "BepInEx.Unity.IL2CPP.dll",
-        _ => return Err(io::Error::other("Unsupported Unity backend.")),
-    };
-    let loader = game.root.join("BepInEx");
-    let plugins = loader.join("plugins");
-    let library = loader.join("core").join(core);
-    if !library.is_file() || !plugins.is_dir() {
-        return Err(io::Error::other(format!(
-            "Existing BepInEx required: expected BepInEx/core/{core} and BepInEx/plugins/."
-        )));
+fn core(game: &Game) -> io::Result<&'static str> {
+    match game.engine {
+        EngineKind::Unity(UnityBackend::Mono) => Ok("BepInEx/core/BepInEx.dll"),
+        EngineKind::Unity(UnityBackend::Il2Cpp) => Ok("BepInEx/core/BepInEx.Unity.IL2CPP.dll"),
+        _ => Err(io::Error::other("Unsupported Unity backend.")),
     }
-    if loader.is_symlink()
-        || plugins.is_symlink()
-        || !plugins.canonicalize()?.starts_with(&game.root)
-        || !library.canonicalize()?.starts_with(&game.root)
-    {
-        return Err(io::Error::other(
-            "Expected BepInEx directories inside the selected game.",
-        ));
-    }
-    let file = plugins.join(DLL);
-    if file.try_exists()? || file.is_symlink() {
-        return Err(io::Error::other(format!(
-            "Plugin already exists. Close the game and check {} before launch.",
-            file.display()
-        )));
-    }
-    Ok(file)
 }
 
 fn plugin(game: &Game) -> io::Result<&'static [u8]> {
@@ -76,71 +55,101 @@ fn plugin(game: &Game) -> io::Result<&'static [u8]> {
     Ok(bytes)
 }
 
-pub fn availability(game: &Game) -> io::Result<()> {
+/// The runtime to install for this game, or `None` to use its own BepInEx.
+pub fn plan(game: &Game) -> io::Result<Option<&'static Runtime>> {
     if cfg!(target_os = "android") {
         return Err(io::Error::other(
             "Unity requires a desktop launch with a private session token.",
         ));
     }
-    destination(game)?;
     plugin(game)?;
-    Ok(())
+    loader(game)
 }
 
-pub(super) struct Installation {
-    path: PathBuf,
-    bytes: &'static [u8],
-    active: bool,
+fn loader(game: &Game) -> io::Result<Option<&'static Runtime>> {
+    let core = core(game)?;
+    let folder = game.root.join("BepInEx");
+    let library = game.root.join(core);
+    if provision::owns(game, core) || folder.symlink_metadata().is_err() {
+        return Runtime::for_game(game).map(Some);
+    }
+    if !library.is_file() {
+        return Err(io::Error::other(format!(
+            "This game has a BepInEx folder without {core}. Complete or remove that installation first."
+        )));
+    }
+    if folder.is_symlink() || !library.canonicalize()?.starts_with(&game.root) {
+        return Err(io::Error::other(
+            "Expected BepInEx directories inside the selected game.",
+        ));
+    }
+    Ok(None)
 }
 
-impl Installation {
-    pub(super) fn install(game: &Game) -> io::Result<Self> {
-        Self::publish(game, plugin(game)?)
-    }
-
-    fn publish(game: &Game, bytes: &'static [u8]) -> io::Result<Self> {
-        let path = destination(game)?;
-        injector::publish_new(injector::stage(&path, bytes)?, &path)?;
-        Ok(Self {
-            path,
-            bytes,
-            active: true,
-        })
-    }
-
-    pub(super) fn restore(&mut self) -> io::Result<()> {
-        if !self.active {
-            return Ok(());
-        }
-        if self.path.try_exists()? {
-            injector::unchanged(&self.path, self.bytes)?;
-            fs::remove_file(&self.path).map_err(|e| {
-                io::Error::other(format!(
-                    "Close the game and remove {}: {e}",
-                    self.path.display()
-                ))
-            })?;
-        }
-        self.active = false;
-        Ok(())
-    }
+pub(super) fn install(game: &Game) -> io::Result<Installation> {
+    provision::recover(game)?;
+    let runtime = plan(game)?;
+    let archive = runtime.map(Runtime::archive).transpose()?;
+    deploy(game, archive.as_deref(), plugin(game)?)
 }
 
-impl Drop for Installation {
-    fn drop(&mut self) {
-        if let Err(e) = self.restore() {
-            eprintln!("Unity cleanup incomplete: {e}");
+fn deploy(game: &Game, archive: Option<&[u8]>, plugin: &[u8]) -> io::Result<Installation> {
+    let mut assets = match archive {
+        Some(bytes) => provision::unpack(bytes, "", |name| name != "changelog.txt")?,
+        None => Vec::new(),
+    };
+    assets.push(Asset {
+        path: PLUGIN.into(),
+        bytes: plugin.to_vec(),
+    });
+    Installation::install(
+        game,
+        assets,
+        &["BepInEx/patchers".into()],
+        archive.is_some(),
+    )
+}
+
+/// Make Wine or the native loader script pick up BepInEx.
+#[cfg(target_os = "linux")]
+pub(super) fn prepare(
+    game: &Game,
+    command: std::process::Command,
+) -> io::Result<std::process::Command> {
+    use super::launcher;
+    let mut command = command;
+    let Some(exe) = &game.executable else {
+        return Ok(command);
+    };
+    if game.runtime() != Some(crate::detector::Runtime::Native) {
+        if game.root.join("winhttp.dll").is_file() {
+            launcher::override_dll(&mut command, "winhttp");
         }
+    } else if provision::owns(game, provision::DOORSTOP_SCRIPT) {
+        command =
+            launcher::through_script(command, &game.root.join(provision::DOORSTOP_SCRIPT), exe)?;
     }
+    Ok(command)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::detector::detect;
+    use std::{fs, io::Write};
+
+    fn archive(files: &[&str]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for file in files {
+            zip.start_file(*file, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"runtime").unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
 
     #[test]
-    fn plugin_only_lifecycle_for_both_backends() {
+    fn existing_and_temporary_loaders_for_both_backends() {
         for (marker, core) in [
             ("Test_Data/Managed/Assembly-CSharp.dll", "BepInEx.dll"),
             ("GameAssembly.dll", "BepInEx.Unity.IL2CPP.dll"),
@@ -150,28 +159,39 @@ mod tests {
             fs::create_dir_all(root.join("Test_Data/Managed")).unwrap();
             fs::write(root.join(marker), "").unwrap();
             fs::write(root.join("UnityPlayer.dll"), "").unwrap();
-            fs::write(root.join("Test.exe"), "").unwrap();
+            let mut exe = vec![0; 0x100];
+            exe[..2].copy_from_slice(b"MZ");
+            exe[0x3c] = 0x80;
+            exe[0x80..0x86].copy_from_slice(b"PE\0\0\x64\x86");
+            fs::write(root.join("Test.exe"), exe).unwrap();
             fs::write(root.join("UnityCrashHandler64.exe"), "").unwrap();
             let game = detect(root).unwrap();
             assert_eq!(game.executable, Some(game.root.join("Test.exe")));
-            assert!(Installation::publish(&game, b"plugin").is_err());
-            assert!(!root.join("BepInEx").exists());
+
+            // Missing: the runtime and plugin are temporary.
+            assert!(loader(&game).unwrap().is_some());
+            let core_path = format!("BepInEx/core/{core}");
+            let zip = archive(&["winhttp.dll", "changelog.txt", &core_path]);
+            let files = deploy(&game, Some(&zip), b"plugin").unwrap();
+            assert!(root.join("winhttp.dll").is_file() && !root.join("changelog.txt").exists());
+            // Our own leftovers must not look like the user's installation.
+            assert!(loader(&game).unwrap().is_some());
+            drop(files);
+            assert!(!root.join("BepInEx").exists() && !root.join("winhttp.dll").exists());
+
+            // Incomplete: never guess.
             fs::create_dir_all(root.join("BepInEx/core")).unwrap();
-            fs::create_dir_all(root.join("BepInEx/plugins")).unwrap();
-            let loader = root.join("BepInEx/core").join(core);
-            fs::write(&loader, "loader").unwrap();
-            let path = destination(&game).unwrap();
-            let files = Installation::publish(&game, b"plugin").unwrap();
-            assert!(Installation::publish(&game, b"collision").is_err());
-            assert_eq!(fs::read(&path).unwrap(), b"plugin");
+            assert!(loader(&game).is_err());
+
+            // Existing: only the plugin comes and goes.
+            fs::write(root.join(&core_path), "loader").unwrap();
+            assert!(loader(&game).unwrap().is_none());
+            let files = deploy(&game, None, b"plugin").unwrap();
+            assert!(deploy(&game, None, b"collision").is_err());
+            assert_eq!(fs::read(root.join(PLUGIN)).unwrap(), b"plugin");
             drop(files);
-            assert!(!path.exists());
-            let mut files = Installation::publish(&game, b"plugin").unwrap();
-            fs::write(&path, "external").unwrap();
-            assert!(files.restore().is_err());
-            drop(files);
-            assert_eq!(fs::read(&path).unwrap(), b"external");
-            assert_eq!(fs::read(&loader).unwrap(), b"loader");
+            assert!(!root.join(PLUGIN).exists());
+            assert_eq!(fs::read(root.join(&core_path)).unwrap(), b"loader");
         }
     }
 }

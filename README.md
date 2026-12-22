@@ -7,41 +7,59 @@ Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Exp
 
 ## Engine support
 
-| Engine | v0.2.0 compatibility |
+| Engine | Compatibility |
 | --- | --- |
 | RPG Maker | XP/VX/VX Ace with accessible RGSS scripts; MV/MZ with unpacked JavaScript |
 | Ren'Py | Live store variables, boolean flags and watchlist |
-| Unity | Experimental Mono and IL2CPP inspector for existing desktop BepInEx installations |
-| Unreal Engine 4/5 | Experimental Win64 shipping builds with existing UE4SS and LuaSocket |
+| Unity | Experimental Mono and IL2CPP inspector on desktop; BepInEx is installed temporarily if missing |
+| Unreal Engine 4/5 | Experimental Win64 shipping builds; UE4SS is installed temporarily if missing |
 
 Select the game folder or executable, or choose a detected Steam game. Back up your game and saves first. After an interrupted RPG Maker session, close the game before using **Restore Clean Backup**.
 
 UniversalCheats checks the game directory for anti-cheat markers including EasyAntiCheat, BattlEye, ACE and Vanguard. A match or unreadable directory blocks bridge installation. The scan cannot certify offline play or detect every protection system. It skips linked subdirectories and cannot see system-wide services. If unsure, do not launch.
 
+## Automatic loader setup (Unity and Unreal)
+
+Unity and Unreal games need a mod loader: BepInEx or UE4SS. If the game already has one, UniversalCheats uses it and only adds and removes its own plugin or mod. If not, the game panel shows **Will auto-provision temporary BepInEx** or **UE4SS**, and **Launch & Connect** does the rest:
+
+1. Downloads the official release once and checks its SHA-256. Files are kept in `~/.config/UniversalCheats/runtimes/` (`%APPDATA%\UniversalCheats\runtimes\` on Windows).
+
+   | Game | Loader | Download |
+   | --- | --- | --- |
+   | Unity Mono, x64 or x86 | BepInEx 5.4.23.6 | 0.6 MB |
+   | Unity IL2CPP, x64 or x86 (native Linux: x64 only) | BepInEx 6.0.0-be.794 | about 40 MB |
+   | Unreal Win64 | UE4SS 4.0.0 | 9 MB |
+
+2. Writes `.universalcheats-unity-manifest.json` or `.universalcheats-unreal-manifest.json` in the game root, listing every file it will add, then extracts the loader. It never overwrites a file. If a file such as `winhttp.dll` or `dwmapi.dll` already exists, the launch stops with a message.
+3. On Linux, adds `winhttp=n,b` (Unity) or `dwmapi=n,b` (Unreal; `xinput1_3=n,b` for older UE4SS installations) to `WINEDLLOVERRIDES` for Wine and Proton. Your other overrides are kept. Native Linux Unity games start through BepInEx's `run_bepinex.sh`.
+4. Removes the loader when the game exits. After **Disconnect** the loader stays until the game closes, because the running game still uses it. Loader logs, caches and settings created in a temporary installation are removed too. Files you add, and installed files that changed, are kept.
+
+If the trainer or computer stops first, close the game and launch it again, or choose **Restore Clean Backup**. Both use the manifest to clean up.
+
+To start the game from its own Steam entry, choose **Copy Steam launch option** and paste it into the game's **Properties → Launch Options**. It reads `"/absolute/path/to/universal_cheats" --wrap %command%`. The loader and DLL override are then set up as above. **Launch via Steam for Achievements** is not available for Unity and Unreal because the Steam client cannot pass on the private session token.
+
+The first IL2CPP launch can take several minutes and needs internet access while BepInEx generates its wrappers. A temporary installation repeats this on each launch. Install BepInEx yourself to keep the result. UE4SS needs the Microsoft Visual C++ runtime, which most Unreal games already install.
+
 ## Unreal Engine 4/5 (desktop)
 
-Select the game root or `Project/Binaries/Win64/Project-Win64-Shipping.exe`. Select the specific shipping executable if several exist. **Launch & Connect** requires a working UE4SS installation with `UE4SS.dll` and `Mods/` beside the shipping executable or under `ue4ss/`. Its Lua runtime must support `require("socket.core")` from LuaSocket. This module is not bundled. If the trainer stays at **Waiting for game**, check the UE4SS log for a missing module.
-
-Use direct launch or Steam launch options `"/absolute/path/to/universal_cheats" --wrap %command%`. On Linux and Steam Deck, the game must already load UE4SS through its Wine or Proton environment. UniversalCheats leaves loader files and Wine settings unchanged.
+Select the game root or `Project/Binaries/Win64/Project-Win64-Shipping.exe`. Select the specific shipping executable if several exist. An existing UE4SS is used if `UE4SS.dll` and `Mods/` are beside that executable or under `ue4ss/`. LuaSocket is not needed: the mod and trainer exchange small files in the mod's `ipc` folder. If the trainer stays at **Waiting for game**, check `UE4SS.log`; UE4SS may not support that game.
 
 - **Speed & TimeScale** edits `WorldSettings.TimeDilation` from 0.05× to 10×. On disconnect the mod restores the original value if the game still uses the trainer setting.
 - **Globals** lists `GameInstance` properties. **Object & Property Inspector** scans `PlayerController` and `Character`. Enter a short class name and choose **Find class** to add another class. Search and edit integer, float and boolean properties. Scans are limited to 128 objects and snapshots to 4,096 properties.
 - **Watchlist** follows selected properties during the session. Scene changes can invalidate objects. Disconnecting leaves property edits in place; games may save those changes.
 
-The temporary `Mods/UniversalCheatsUEBridge/` directory is removed on exit or disconnect. After a crash, close the game and reconnect to recover an unchanged copy from the same build. If the directory has changed, inspect it manually. The Lua bridge has been tested with simulated UE4SS objects. Real game compatibility is unverified.
+The temporary mod is `Mods/UniversalCheatsUEBridge/`. A temporary UE4SS is installed without its bundled mods. Loading and removal of the official UE4SS release have been tested under Wine, and the Lua mod with simulated UE4SS objects. Compatibility with real games is unverified.
 
 ## Unity (desktop)
 
-Use an offline game that already loads **BepInEx 5 for Mono** or **BepInEx 6 for IL2CPP**. The trainer checks for the matching core and a writable `BepInEx/plugins/` directory. It leaves loader files and Wine settings alone. Unknown backends are detection-only.
-
-Launch directly or use `universal_cheats --wrap %command%` in Steam so the game inherits the session token. Native Linux users can select a configured `run_bepinex.sh`. Windows games running through Wine or Proton must already load BepInEx in that environment.
+Select an offline game. An existing **BepInEx 5 (Mono)** or **BepInEx 6 (IL2CPP)** is used as it is. An incomplete `BepInEx/` folder must be completed or removed first. Unknown backends are detection-only.
 
 - **Speed & TimeScale:** Set scaled time from 0× to 10×. Games can override the setting or use unscaled time.
 - **PlayerPrefs:** Scan saved keys or look up an exact key. **Set saves edits to disk immediately.** Back up preferences first.
 - **Class & Object Inspector:** Search active components by class, object, field or value. The inspector supports mutable integer, float, boolean and string fields. IL2CPP requires generated wrappers and available field metadata.
 - **Watchlist:** Follow selected fields and preferences until disconnect. Object watches use instance IDs and may disappear when a scene unloads.
 
-The trainer temporarily adds `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. It refuses to overwrite an existing plugin. If a crash or file lock prevents cleanup, close the game and remove only the trainer's copy. The plugin has been tested with a mock Unity runtime; compatibility with individual games is unverified.
+The temporary plugin is `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. It has been tested with a mock Unity runtime; compatibility with individual games is unverified.
 
 ## Ren'Py
 

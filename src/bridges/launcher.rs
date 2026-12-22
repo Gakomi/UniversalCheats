@@ -7,6 +7,8 @@ use std::{io, process::Command};
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{Runner, proton_scripts};
+#[cfg(target_os = "linux")]
+pub(super) use linux::{override_dll, through_script};
 
 #[derive(Default)]
 pub struct LaunchOptions {
@@ -37,7 +39,9 @@ pub(super) fn details(cmd: &Command) -> String {
         text.push_str(&format!("\nWorking directory: {}", dir.display()));
     }
     for (key, value) in cmd.get_envs() {
-        if (key == "STEAM_COMPAT_CLIENT_INSTALL_PATH" || key == "STEAM_COMPAT_DATA_PATH")
+        if (key == "STEAM_COMPAT_CLIENT_INSTALL_PATH"
+            || key == "STEAM_COMPAT_DATA_PATH"
+            || key == "WINEDLLOVERRIDES")
             && let Some(value) = value
         {
             text.push_str(&format!(

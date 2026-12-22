@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(super) struct Inspector {
     pub problem: Option<String>,
+    /// Loader to install temporarily. None when the game has its own.
+    pub plan: Option<&'static crate::bridges::Runtime>,
     tab: usize,
     query: [String; 4],
     lookup: String,
@@ -70,9 +72,9 @@ impl Inspector {
         ui.separator();
         let Some(session) = session.filter(|s| s.live()) else {
             ui.weak(if unreal {
-                "Connect with UE4SS and LuaSocket to inspect live values."
+                "Connect to an Unreal game to inspect live values."
             } else {
-                "Connect to a supported Unity game with BepInEx to inspect live values."
+                "Connect to a supported Unity game to inspect live values."
             });
             return;
         };

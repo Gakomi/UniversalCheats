@@ -261,6 +261,102 @@ pub(super) fn apply_options(cmd: &mut Command, text: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn merge_override(current: &str, dll: &str) -> String {
+    let mut rules: Vec<String> = Vec::new();
+    for rule in current.split(';').filter(|s| !s.trim().is_empty()) {
+        let (names, mode) = rule.split_once('=').unwrap_or((rule, ""));
+        let names: Vec<_> = names
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.trim_end_matches(".dll").eq_ignore_ascii_case(dll))
+            .collect();
+        if !names.is_empty() {
+            rules.push(format!("{}={mode}", names.join(",")));
+        }
+    }
+    rules.push(format!("{dll}=n,b"));
+    rules.join(";")
+}
+
+/// Prefer the game's copy of a DLL, keeping the user's other overrides.
+pub(crate) fn override_dll(cmd: &mut Command, dll: &str) {
+    const KEY: &str = "WINEDLLOVERRIDES";
+    let current = match cmd.get_envs().find(|(k, _)| *k == KEY) {
+        Some((_, value)) => value.map(|v| v.to_owned()),
+        None => env::var_os(KEY),
+    };
+    let current = current.unwrap_or_default();
+    cmd.env(KEY, merge_override(&current.to_string_lossy(), dll));
+}
+
+/// Start a native game through a script which takes the game as its first
+/// argument. Steam's own wrappers stay in front of the script.
+pub(crate) fn through_script(cmd: Command, script: &Path, exe: &Path) -> io::Result<Command> {
+    let is_game = |word: &std::ffi::OsStr| {
+        Path::new(word) == exe || Path::new(word).canonicalize().is_ok_and(|p| p == exe)
+    };
+    let mut words: Vec<_> = std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|w| w.to_owned())
+        .collect();
+    let at = words
+        .iter()
+        .position(|w| is_game(w))
+        .ok_or_else(|| io::Error::other("The launch command does not contain the game."))?;
+    words.insert(at, script.into());
+    let mut next = Command::new(&words[0]);
+    next.args(&words[1..]);
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => next.env(key, value),
+            None => next.env_remove(key),
+        };
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        next.current_dir(dir);
+    }
+    Ok(next)
+}
+
+#[test]
+fn dll_overrides_keep_user_rules() {
+    assert_eq!(merge_override("", "winhttp"), "winhttp=n,b");
+    assert_eq!(
+        merge_override("dinput8=n,b;winhttp,version.dll=b;", "winhttp"),
+        "dinput8=n,b;version.dll=b;winhttp=n,b"
+    );
+    let mut cmd = Command::new("wine");
+    apply_options(&mut cmd, "WINEDLLOVERRIDES=d3d9=n,b").unwrap();
+    override_dll(&mut cmd, "dwmapi");
+    let (_, value) = cmd.get_envs().next().unwrap();
+    assert_eq!(value.unwrap(), "d3d9=n,b;dwmapi=n,b");
+}
+
+#[test]
+fn native_script_goes_directly_before_the_game() {
+    let exe = Path::new("/games/Test/Test.x86_64");
+    let script = Path::new("/games/Test/run_bepinex.sh");
+    let mut cmd = Command::new("/steam/reaper");
+    cmd.args(["SteamLaunch", "--", "/games/Test/Test.x86_64", "-flag"])
+        .env("TOKEN", "x");
+    let next = through_script(cmd, script, exe).unwrap();
+    assert_eq!(next.get_program(), "/steam/reaper");
+    assert_eq!(
+        next.get_args().collect::<Vec<_>>(),
+        [
+            "SteamLaunch",
+            "--",
+            "/games/Test/run_bepinex.sh",
+            "/games/Test/Test.x86_64",
+            "-flag"
+        ]
+    );
+    assert_eq!(next.get_envs().count(), 1);
+    let direct = through_script(Command::new(exe), script, exe).unwrap();
+    assert_eq!(direct.get_program(), script);
+    assert!(through_script(Command::new("other"), script, exe).is_err());
+}
+
 #[test]
 fn wayland_focus_defaults_respect_display_overrides() {
     let kde = |key: &str| match key {
