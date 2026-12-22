@@ -19,7 +19,7 @@ using Il2CppInterop.Runtime;
 
 namespace UniversalCheats
 {
-    [BepInPlugin("io.github.gakomi.universalcheats", "UniversalCheats", "0.2.0")]
+    [BepInPlugin("io.github.gakomi.universalcheats", "UniversalCheats", "0.3.0")]
 #if NET6_0
     public sealed class Plugin : BasePlugin
     {
