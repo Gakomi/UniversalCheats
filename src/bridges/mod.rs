@@ -2,6 +2,7 @@ mod injector;
 mod launcher;
 mod mv_mz;
 mod recovery;
+mod renpy;
 mod rgss;
 mod rpgm;
 mod session;
@@ -29,7 +30,8 @@ trait Bridge {
 fn bridge_for(engine: EngineKind) -> Option<&'static dyn Bridge> {
     match engine {
         EngineKind::RpgMaker(_) => Some(&rpgm::RpgMaker),
-        EngineKind::RenPy | EngineKind::Unity(_) | EngineKind::Unreal => None,
+        EngineKind::RenPy => Some(&renpy::RenPy),
+        EngineKind::Unity(_) | EngineKind::Unreal => None,
     }
 }
 

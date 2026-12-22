@@ -1,4 +1,4 @@
-# UniversalCheats — Session 1
+# UniversalCheats — Session 2
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -35,10 +35,32 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   and `.rpgmcheats.bak` suffixes compatible with the original recovery code.
   Close the game before manual recovery; conflicting edits are preserved
   as `.before-recovery`.
-- Ren'Py (Session 2), Unity (Session 3) and Unreal (Session 4) have detection
-  and preview tabs only. Unity reports Mono, IL2CPP or unknown. Unreal's
-  badge covers both major versions. No bridge is registered for these
-  engines. Future work will need engine-specific state and edit types.
+- Unity (Session 3) and Unreal (Session 4) have detection and preview tabs
+  only. Unity reports Mono, IL2CPP or unknown. Unreal's badge covers both
+  major versions. No bridge is registered for either engine.
+
+## Ren'Py
+
+- Detection requires `renpy/` plus `game/*.rpy` or `game/*.rpyc`. Linux
+  prefers a single executable `.sh` launcher when selecting a folder.
+- `bridges/renpy.rs` reserves `.universalcheats-renpy-backup/` in the game
+  root, moves any existing `00_universal_cheats_bridge.rpy` and `.rpyc`
+  there, then writes a temporary script in `game/`. Exit, disconnect and
+  failed launch restore originals. A leftover backup directory blocks a
+  new installation. See README for manual recovery after a crash.
+- `bridges/renpy.rpy` starts a daemon at `init 999 python:` and waits for
+  initialization to finish. It uses standard-library sockets and the shared
+  token-authenticated newline JSON protocol on loopback. Snapshots arrive
+  roughly every 250 ms. Closing the authenticated connection ends the session.
+- The bridge reads public scalar entries from `renpy.store`, excluding
+  default-store names, private names and the `renpy` prefix. Supported values
+  are signed 64-bit integers, finite floats, booleans and strings of up to
+  256 characters. `Edit::Store` queues a main-thread callback which checks
+  the name and current type again before assignment. No expression evaluation,
+  nested objects, persistent data, skip or rollback changes are provided.
+- `ui/renpy.rs` implements Store Variables, Flags (Booleans) and Watchlist.
+  Only keys enter the translation pipeline. Drafts clear on disconnect;
+  selecting a game clears watches, searches and drafts.
 
 ## Platform notes
 
@@ -68,9 +90,11 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 # Optional JavaScript mock game (Node.js 22+ on Linux):
 cargo test --locked bridges::tests::end_to_end -- --ignored
+# Optional live Ren'Py test (Linux display, verified with SDK 8.3.7):
+RENPY_SDK=/path/to/renpy-sdk cargo test --locked renpy_sdk_round_trip -- --ignored
 ```
 
-Run the mock game after the main suite exits. Both use port 18492 and
+Run the suites one at a time. They share port 18492 and
 require an idle bridge. Tests use temporary game directories, manifests, mock games and RGSS
 archives. Cross-compilation checks do not cover runtime behavior on Windows,
 Steam Deck or Android. Keep actual game and save backups before live testing.

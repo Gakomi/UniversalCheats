@@ -53,6 +53,7 @@ impl EngineKind {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Scripts {
+    RenPy(PathBuf),
     Unavailable,
     Rgss(PathBuf),
     Packed(PathBuf),
@@ -350,13 +351,25 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
     let (engine, scripts) = if let Some((version, scripts)) = identify(&root) {
         (EngineKind::RpgMaker(version), scripts)
     } else {
-        (
-            identify_other(&root).ok_or("No supported engine found.")?,
-            Scripts::Unavailable,
-        )
+        let engine = identify_other(&root).ok_or("No supported engine found.")?;
+        let scripts = if engine == EngineKind::RenPy {
+            Scripts::RenPy(resolve(&root, "game"))
+        } else {
+            Scripts::Unavailable
+        };
+        (engine, scripts)
     };
     let has_anticheat = scan_anticheat(&root)
         .map_err(|e| format!("Launch blocked: incomplete anti-cheat scan: {e}"))?;
+    #[cfg(target_os = "linux")]
+    if engine == EngineKind::RenPy && executable.is_none() {
+        let mut scripts = entries(&root).filter(|p| suffix(p, ".sh") && executable_file(p));
+        if let Some(script) = scripts.next()
+            && scripts.next().is_none()
+        {
+            executable = Some(script);
+        }
+    }
     executable = executable.or_else(|| find_executable(&root));
     Ok(Game {
         root,
@@ -427,7 +440,11 @@ mod tests {
             for path in [root, &exe] {
                 let game = detect(path).unwrap();
                 assert_eq!(game.engine, engine);
-                assert_eq!(game.scripts, Scripts::Unavailable);
+                if engine == EngineKind::RenPy {
+                    assert!(matches!(game.scripts, Scripts::RenPy(ref dir) if dir.is_dir()));
+                } else {
+                    assert_eq!(game.scripts, Scripts::Unavailable);
+                }
                 assert!(!game.has_anticheat);
             }
         }

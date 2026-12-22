@@ -6,6 +6,7 @@ use crate::{
 };
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::{collections::BTreeMap, path::PathBuf};
+mod renpy;
 
 const MINT: Color32 = Color32::from_rgb(103, 226, 190);
 const WARNING: &str = "WARNING: For single-player offline games ONLY. Never use UniversalCheats on multiplayer, online, or anti-cheat protected games (VAC, EAC, BattlEye, etc.)—injecting runtime bridges or DLL proxies can trigger permanent account bans.";
@@ -105,6 +106,7 @@ pub struct Trainer {
     game: Option<Game>,
     tab: Tab,
     preview_tab: usize,
+    renpy: renpy::Inspector,
     message: String,
     session: Option<Session>,
     draft: Option<(u32, String)>,
@@ -151,6 +153,7 @@ impl Trainer {
             game: None,
             tab: Tab::Party,
             preview_tab: 0,
+            renpy: Default::default(),
             message: String::new(),
             session: None,
             draft: None,
@@ -226,6 +229,7 @@ impl Trainer {
                 }
                 self.filters = Default::default();
                 self.preview_tab = 0;
+                self.renpy = Default::default();
                 self.tab = Tab::Party;
                 #[cfg(target_os = "linux")]
                 {
@@ -313,7 +317,9 @@ impl Trainer {
             self.select(selected);
             if let Some(app) = self.steam.iter().find(|a| {
                 self.game.as_ref().is_some_and(|g| {
-                    g.root == a.root && !g.has_anticheat && g.engine.rpg_version().is_some()
+                    g.root == a.root
+                        && !g.has_anticheat
+                        && !matches!(g.scripts, Scripts::Unavailable)
                 })
             }) {
                 let mut enabled = self.options.steam_id.is_some();
@@ -369,6 +375,7 @@ impl Trainer {
                     && match &g.scripts {
                         Scripts::Plugins { .. } | Scripts::Html(_) => true,
                         Scripts::Rgss(path) => path.is_file(),
+                        Scripts::RenPy(dir) => dir.is_dir(),
                         Scripts::Packed(_) | Scripts::Unavailable => false,
                     }
             });
@@ -456,6 +463,10 @@ impl Trainer {
             }
             match &game.scripts {
                 Scripts::Unavailable => (),
+                Scripts::RenPy(dir) => {
+                    metadata(ui, "Ren'Py scripts", dir.display());
+                    ui.label("The temporary script and compiled copy are removed on disconnect.");
+                }
                 Scripts::Html(index) => {
                     metadata(ui, "Custom plugin loader", index.display());
                     ui.label("The temporary bridge backs up this file on launch.");
@@ -550,6 +561,7 @@ impl Trainer {
                 .push_str(&format!("\n{}", session.launch_details));
         }
         self.draft = None;
+        self.renpy.clear_drafts();
         *self.state.lock().unwrap() = Default::default();
     }
 
@@ -557,7 +569,15 @@ impl Trainer {
         let Some(game) = &self.game else { return };
         let preview = match game.engine {
             EngineKind::RpgMaker(_) => None,
-            EngineKind::RenPy => Some((["Store variables", "Persistent data"], 2)),
+            EngineKind::RenPy => {
+                return self.renpy.show(
+                    ui,
+                    self.session.as_ref(),
+                    &self.state,
+                    &self.translator,
+                    &mut self.message,
+                );
+            }
             EngineKind::Unity(_) => Some((["Scene objects", "Components"], 3)),
             EngineKind::Unreal => Some((["Actors", "Properties"], 4)),
         };

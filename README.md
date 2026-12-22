@@ -3,7 +3,7 @@
 
 # UniversalCheats
 
-Live trainer and overlay for RPG Maker XP, VX, VX Ace, MV, and MZ games on Linux, Steam Deck, Windows, and experimentally Android. Includes live search, CJK font rendering, and optional English translation. Desktop builds support Steam library detection, playtime and achievements.
+Live trainer and overlay for RPG Maker and Ren'Py games on Linux, Steam Deck, Windows, and experimentally Android. Includes live search, CJK font rendering, and optional English translation. Desktop builds support Steam library detection, playtime and achievements.
 
 ## Engine support
 
@@ -11,17 +11,27 @@ Live trainer and overlay for RPG Maker XP, VX, VX Ace, MV, and MZ games on Linux
 | --- | --- |
 | RPG Maker XP, VX, VX Ace | Reversible RGSS bridge for accessible scripts |
 | RPG Maker MV, MZ | Reversible JavaScript bridge for unpacked games |
-| Ren'Py | Detection and preview tabs for store variables and persistent data |
+| Ren'Py | Live store variables, boolean flags and watchlist |
 | Unity | Mono, IL2CPP or unknown backend; preview tabs for scene objects and components |
 | Unreal 4/5 | Detection and preview tabs for actors and properties |
 
-Select the game folder or executable, or choose a detected Steam game. Only RPG Maker supports **Launch & Connect**. Back up your game and saves first. After an interrupted session, close the game before using **Restore Clean Backup**.
+Select the game folder or executable, or choose a detected Steam game. RPG Maker and Ren'Py support **Launch & Connect**. Back up your game and saves first. After an interrupted RPG Maker session, close the game before using **Restore Clean Backup**.
 
 UniversalCheats checks the game directory for anti-cheat markers including EasyAntiCheat, BattlEye, ACE and Vanguard. A match or unreadable directory blocks bridge installation. The scan cannot certify offline play or detect every protection system. It skips linked subdirectories and cannot see system-wide services. If unsure, do not launch.
 
+## Ren'Py
+
+Choose a game with a writable `game/` directory and loose `.rpy` or `.rpyc` scripts. On Linux, select the game's executable `.sh` launcher for native play. Start or load a story, then open the overlay.
+
+- **Store Variables:** Search by name, translated label or value. Use **− / +** to step numbers, or type a value and press **Set** or Enter. Strings are limited to 256 characters.
+- **Flags (Booleans):** Toggle a flag with its checkbox. Game logic and rollback can change edited values again.
+- **Watchlist:** Choose **Watch** beside a variable or flag to follow and edit it. Selecting a game resets the list.
+
+On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.rpy` and its `.rpyc` and restores any originals. If the trainer crashes, close the game and check `.universalcheats-renpy-backup/` in the game root. Save copies of both locations before recovery. Remove only the generated bridge and its compiled copy, move any originals from the backup directory back into `game/`, then remove the empty backup directory.
+
 ## Features
 
-- **Steam AppID launcher:** Reads `libraryfolders.vdf` and `appmanifest_*.acf` to list all four engine families under **Detected Steam Games**. For eligible offline RPG Maker games, **Launch via Steam for Achievements** uses the Steam client or a `steam://rungameid/<appid>` URL. Keep Steam in offline mode during play.
+- **Steam AppID launcher:** Reads `libraryfolders.vdf` and `appmanifest_*.acf` to list all four engine families under **Detected Steam Games**. For eligible offline games, **Launch via Steam for Achievements** uses the Steam client or a `steam://rungameid/<appid>` URL. Keep Steam in offline mode during play.
 - **Direct Wine/Proton & native launch:** Standalone / non-Steam games (or Steam games with the checkbox unchecked) can be launched directly with runner selection and custom launch options (including `SPEEDHACK_SPEED=...` presets on SpeedHack-enabled Proton builds).
 - **Reversible temporary bridges:** Injects a local bridge plugin/script before launching and restores original game files automatically when the game exits or you disconnect.
 - **Toggleable overlay & controller support:**
@@ -42,12 +52,12 @@ UniversalCheats checks the game directory for anti-cheat markers including EasyA
 Use `universal_cheats-android-arm64.apk` from a release that includes Android. Install GameNative or Winlator separately. UniversalCheats handles the bridge and guides you through switching apps. The external app runs Wine, manages the container and selects its active Proton version.
 
 1. In Android **Settings → Apps → Special app access → All files access**, enable UniversalCheats. This broad permission allows reversible changes to unpacked game files. Back up your game and saves first. Put the game in a shared writable folder such as `/storage/emulated/0/Games/MyGame` and map the same folder in your container. Android restricts other apps' private storage even with this permission.
-2. Tap **Browse** to navigate from `/storage/emulated/0`, or type the path. **Select Game** accepts a folder or `.exe`. An unpacked MV/MZ project or accessible XP/VX/VX Ace scripts are required.
+2. Tap **Browse** to navigate from `/storage/emulated/0`, or type the path. **Select Game** accepts a folder or `.exe`. Use a writable Ren'Py game, an unpacked MV/MZ project or accessible XP/VX/VX Ace scripts.
 3. Use **GameNative / Winlator runners** to choose an existing container or scan for accessible Wine installations and packages under Download, GameNative, Winlator and their shared Android directories. For local packages browse to the archive and tap **Import path**. **Download from GameNative** offers [Proton 11.0-3 testing builds](https://github.com/GameNative/proton-wine/releases/tag/proton-11.0-3-20261222): `proton-11.0-3-{x86_64,arm64ec}.wcp` for GameNative and `proton-wine-11.0-3-{x86_64,arm64ec}.wcp.xz` for Winlator. Choose the architecture supported by your container.
 4. Imported and downloaded packages are checked for a Wine/Proton profile and binaries and stored intact under `<app_data>/runners/`. Use only trusted packages. **Export to Download** makes a private package accessible for import in the other app. If the file is already there, use it directly. Import and activate it in your container manager before launching.
 5. Tap **Launch & Connect**, switch apps, run that same executable, then load a save. Allow loopback access to `127.0.0.1:18492` in the container. Return to edit Gold, Items, Switches and Variables or enable **Translate to English**. Models and cache use private app storage.
 6. The bridge thread stays active while switching apps as long as Android keeps the process alive. Use split-screen or a system floating window where available. The movable **Hide / Show** button works inside the trainer window. Android can suspend or kill background apps; avoid battery restrictions during a session.
-7. Close the game and tap **Disconnect** to restore files. Android cannot monitor the external process. After a forced stop, close the container, reselect the game and use **Restore Clean Backup**.
+7. Close the game and tap **Disconnect** to restore files. Android cannot monitor the external process. After a forced stop, close the container and follow the Ren'Py recovery steps above or use **Restore Clean Backup** for RPG Maker.
 
 ### Build an APK
 
@@ -78,7 +88,7 @@ cargo build --release --locked
 2. Click **Browse…** and select the `universal_cheats` (Linux) or `universal_cheats.exe` (Windows) binary.
 3. Click **Add Selected Programs**.
 4. Launch **UniversalCheats** from your Steam Library.
-5. Pick your RPG Maker game from **Detected Steam Games** (or use **Select Game** / **Select Folder** for non-Steam games).
+5. Pick your RPG Maker or Ren'Py game from **Detected Steam Games** (or use **Select Game** / **Select Folder** for non-Steam games).
 6. Keep **Launch via Steam for Achievements** checked and click **Launch & Connect**.
 7. Once the game connects, the trainer hides automatically. Press **`PageUp`** (or **`View/Select + A`**) to toggle the overlay on top of the game.
 

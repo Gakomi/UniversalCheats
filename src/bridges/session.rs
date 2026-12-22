@@ -1,4 +1,4 @@
-use super::{injector, launcher, mv_mz, rgss};
+use super::{injector, launcher, mv_mz, renpy, rgss};
 use crate::{
     detector::Game,
     state::{GameState, SharedState},
@@ -14,6 +14,10 @@ use tokio::{
 #[derive(Serialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Edit {
+    Store {
+        key: String,
+        value: serde_json::Value,
+    },
     Gold {
         value: u64,
     },
@@ -119,7 +123,15 @@ impl Drop for Session {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Plugins,
+    Rgss,
+    RenPy,
+}
+
 enum Installation {
+    RenPy(renpy::Installation),
     Plugins(injector::Installation),
     Ruby(rgss::Installation),
 }
@@ -127,6 +139,7 @@ enum Installation {
 impl Installation {
     fn restore(&mut self) -> io::Result<()> {
         match self {
+            Self::RenPy(files) => files.restore(),
             Self::Plugins(files) => files.restore(),
             Self::Ruby(files) => files.restore(),
         }
@@ -137,7 +150,7 @@ pub(super) fn launch_and_connect(
     game: &Game,
     state: SharedState,
     options: &launcher::LaunchOptions,
-    ruby: bool,
+    mode: Mode,
 ) -> io::Result<Session> {
     #[cfg(not(target_os = "android"))]
     let mut command = launcher::command(game, options)?;
@@ -157,18 +170,22 @@ pub(super) fn launch_and_connect(
         .block_on(TcpListener::bind(("127.0.0.1", port)))
         .map_err(|e| io::Error::other(format!("Cannot bind 127.0.0.1:{port}: {e}")))?;
     // Both protocols share this port. Keep it reserved across recovery and injection.
-    super::recovery::recover_if_needed(game, false)?;
+    if mode != Mode::RenPy {
+        super::recovery::recover_if_needed(game, false)?;
+    }
     let mut bytes = [0u8; 24];
     getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
     let path = format!(
         "/{}",
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     );
-    let mut installation = if ruby {
-        Installation::Ruby(rgss::Installation::install(game, &path)?)
-    } else {
-        let url = format!("ws://{}{path}", listener.local_addr()?);
-        Installation::Plugins(injector::Installation::install(game, &url)?)
+    let mut installation = match mode {
+        Mode::RenPy => Installation::RenPy(renpy::Installation::install(game, &path)?),
+        Mode::Rgss => Installation::Ruby(rgss::Installation::install(game, &path)?),
+        Mode::Plugins => {
+            let url = format!("ws://{}{path}", listener.local_addr()?);
+            Installation::Plugins(injector::Installation::install(game, &url)?)
+        }
     };
     #[cfg(not(target_os = "android"))]
     let (monitor_exe, exited) = {
@@ -230,7 +247,7 @@ pub(super) fn launch_and_connect(
                 tokio::select! {
                     _ = stopped => Ok("Disconnected. The game can keep running.".into()),
                     result = wait => result,
-                    result = serve(listener, path, state, tx, ruby) => result,
+                    result = serve(listener, path, state, tx, mode) => result,
                 }
             });
             installation
@@ -251,13 +268,16 @@ async fn serve(
     path: String,
     state: SharedState,
     status: watch::Sender<Status>,
-    ruby: bool,
+    mode: Mode,
 ) -> io::Result<String> {
     loop {
         let (stream, _) = listener.accept().await?;
-        if ruby {
+        if mode != Mode::Plugins {
             if let Some(lines) = rgss::authenticate(stream, &path).await {
                 exchange(lines, &state, &status).await;
+                if mode == Mode::RenPy {
+                    return Ok("Ren'Py disconnected.".into());
+                }
             }
             continue;
         }
@@ -333,7 +353,13 @@ async fn rgss_tcp_protocol() {
         edits: None,
     });
     let state = SharedState::default();
-    let server = tokio::spawn(serve(listener, "/session".into(), state.clone(), tx, true));
+    let server = tokio::spawn(serve(
+        listener,
+        "/session".into(),
+        state.clone(),
+        tx,
+        Mode::Rgss,
+    ));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut bad = Framed::new(TcpStream::connect(addr).await.unwrap(), LinesCodec::new());
         bad.send("/wrong").await.unwrap();
@@ -362,7 +388,13 @@ async fn loopback_protocol() {
         edits: None,
     });
     let state = SharedState::default();
-    let server = tokio::spawn(serve(listener, "/session".into(), state.clone(), tx, false));
+    let server = tokio::spawn(serve(
+        listener,
+        "/session".into(),
+        state.clone(),
+        tx,
+        Mode::Plugins,
+    ));
     tokio::time::timeout(Duration::from_secs(5), async {
         assert!(tokio_tungstenite::connect_async(format!("{url}/wrong")).await.is_err());
         let (mut client, _) = tokio_tungstenite::connect_async(format!("{url}/session")).await.unwrap();

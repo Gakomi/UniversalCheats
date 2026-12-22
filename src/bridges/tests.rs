@@ -38,13 +38,104 @@ fn protected_games_are_rejected_before_launch_or_install() {
 fn preview_engines_have_no_bridge() {
     use crate::detector::{EngineKind, UnityBackend};
     for engine in [
-        EngineKind::RenPy,
         EngineKind::Unity(UnityBackend::Mono),
         EngineKind::Unity(UnityBackend::Il2Cpp),
         EngineKind::Unreal,
     ] {
         assert!(bridge_for(engine).is_none());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires RENPY_SDK pointing to a Linux Ren'Py SDK and a display"]
+fn renpy_sdk_round_trip() {
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    let _lock = PORT_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("game");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(temp.path().join("renpy")).unwrap();
+    fs::write(
+        dir.join("script.rpy"),
+        r#"
+define config.name = "UniversalCheats Test"
+define config.has_sound = False
+default money = 42
+default affection = 1.5
+default met = False
+default hero = "夏"
+default bag = [1, 2]
+default _private_value = 19
+label main_menu:
+    $ import time
+    $ deadline = time.time() + 15
+    while time.time() < deadline and money != 43:
+        $ renpy.pause(0.1, hard=True)
+    $ renpy.pause(1.0, hard=True)
+    $ renpy.quit()
+"#,
+    )
+    .unwrap();
+    let game = detect(temp.path()).unwrap();
+    let sdk = PathBuf::from(std::env::var_os("RENPY_SDK").unwrap());
+    let options = LaunchOptions {
+        wrapped: vec![
+            sdk.join("renpy.sh").into_os_string(),
+            temp.path().as_os_str().into(),
+        ],
+        ..Default::default()
+    };
+    let state = crate::state::SharedState::default();
+    let mut session = launch_and_connect(&game, state.clone(), &options).unwrap();
+    let start = Instant::now();
+    let mut sent = false;
+    loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(14) && !session.finished(),
+            "status: {}, log: {:?}",
+            session.status(),
+            fs::read_to_string(temp.path().join("log.txt"))
+        );
+        if session.live() {
+            let snapshot = state.lock().unwrap();
+            let store = &snapshot.store;
+            if !sent && store.get("money") == Some(&json!(42)) {
+                assert!(!store.contains_key("_private_value") && !store.contains_key("bag"));
+                assert_eq!(store["hero"], "夏");
+                for (key, value) in [
+                    ("money", json!(43)),
+                    ("affection", json!(2.25)),
+                    ("met", json!(true)),
+                    ("hero", json!("春")),
+                ] {
+                    session
+                        .send(Edit::Store {
+                            key: key.into(),
+                            value,
+                        })
+                        .unwrap();
+                }
+                sent = true;
+            } else if sent
+                && store["money"] == 43
+                && store["affection"] == 2.25
+                && store["met"] == true
+                && store["hero"] == "春"
+            {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    while !session.finished() && start.elapsed() < Duration::from_secs(18) {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(session.finished());
+    session.disconnect().unwrap();
+    assert!(!dir.join("00_universal_cheats_bridge.rpy").exists());
+    assert!(!dir.join("00_universal_cheats_bridge.rpyc").exists());
 }
 
 #[test]
