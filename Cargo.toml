@@ -42,6 +42,16 @@ sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 x11rb = "0.13"
 winit = { version = "0.30", default-features = false, features = ["x11"] }
 shlex = "2"
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.32", default-features = false, features = ["android-native-activity"] }

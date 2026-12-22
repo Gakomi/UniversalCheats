@@ -29,7 +29,7 @@ pub(super) struct Inspector {
     drafts: BTreeMap<(String, String), String>,
 }
 
-fn command(action: &str, id: &str, kind: &str, value: String) -> Edit {
+pub(super) fn command(action: &str, id: &str, kind: &str, value: String) -> Edit {
     Edit::Unity {
         action: action.into(),
         id: id.into(),
@@ -38,9 +38,13 @@ fn command(action: &str, id: &str, kind: &str, value: String) -> Edit {
     }
 }
 
-fn valid(kind: &str, value: &str) -> bool {
+pub(super) fn valid(kind: &str, value: &str) -> bool {
     match kind {
         "Int" => value.parse::<i32>().is_ok(),
+        // Stored as 2n + 1 in 32 bits.
+        "Tagged" => value
+            .parse::<i32>()
+            .is_ok_and(|n| n.checked_mul(2).is_some()),
         "Long" => value.parse::<i64>().is_ok(),
         "Short" => value.parse::<i16>().is_ok(),
         "SByte" => value.parse::<i8>().is_ok(),

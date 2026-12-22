@@ -275,6 +275,11 @@ pub fn command(id: u32) -> Command {
 // Match the game itself by executable path, filename in the game directory,
 // or Wine's Windows argv[0], without confusing another install named Game.exe.
 pub(crate) fn running(sys: &mut System, exe: &Path) -> bool {
+    !processes(sys, exe).is_empty()
+}
+
+/// Process IDs of the game.
+pub(crate) fn processes(sys: &mut System, exe: &Path) -> Vec<u32> {
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -285,10 +290,14 @@ pub(crate) fn running(sys: &mut System, exe: &Path) -> bool {
             .with_cmd(UpdateKind::OnlyIfNotSet),
     );
     let Some(name) = exe.file_name() else {
-        return false;
+        return Vec::new();
     };
     let game_dir = exe.parent();
-    sys.processes().values().any(|p| {
+    let game = |p: &sysinfo::Process| {
+        // A process that ended keeps its entry until its parent collects it.
+        if p.status() == sysinfo::ProcessStatus::Zombie {
+            return false;
+        }
         if let Some(actual) = p
             .exe()
             .filter(|x| x.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)))
@@ -323,7 +332,12 @@ pub(crate) fn running(sys: &mut System, exe: &Path) -> bool {
             }
         }
         false
-    })
+    };
+    sys.processes()
+        .values()
+        .filter(|p| game(p))
+        .map(|p| p.pid().as_u32())
+        .collect()
 }
 
 pub async fn monitor(

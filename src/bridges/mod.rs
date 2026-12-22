@@ -11,6 +11,9 @@ mod rpgm;
 mod session;
 mod unity;
 mod unreal;
+mod wolf_labels;
+#[cfg(not(target_os = "android"))]
+mod wolfrpg;
 #[cfg(not(target_os = "android"))]
 pub use provision::Download;
 pub use provision::Runtime;
@@ -25,6 +28,7 @@ pub use launcher::{Runner, proton_scripts};
 pub use recovery::{has_backup, restore_backup};
 pub use session::{Edit, Session};
 use std::io;
+pub use wolf_labels::{DatabaseLabel, database_labels};
 
 /// The loader a Unity or Unreal launch will install, if any is missing.
 pub fn runtime_plan(game: &Game) -> io::Result<Option<&'static Runtime>> {
@@ -53,6 +57,10 @@ fn bridge_for(engine: EngineKind) -> Option<&'static dyn Bridge> {
         EngineKind::Godot { major: 3 | 4, .. } => Some(&godot::Godot),
         EngineKind::Godot { .. } => None,
         EngineKind::Unity(_) => Some(&unity::Unity),
+        #[cfg(not(target_os = "android"))]
+        EngineKind::WolfRpg => Some(&wolfrpg::WolfRpg),
+        #[cfg(target_os = "android")]
+        EngineKind::WolfRpg => None,
     }
 }
 

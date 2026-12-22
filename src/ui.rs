@@ -9,6 +9,7 @@ use eframe::egui::{self, Color32, RichText, Ui};
 use std::{collections::BTreeMap, path::PathBuf};
 mod renpy;
 mod unity;
+mod wolfrpg;
 
 const MINT: Color32 = Color32::from_rgb(103, 226, 190);
 const WARNING: &str = "WARNING: For single-player offline games ONLY. Never use UniversalCheats on multiplayer, online, or anti-cheat protected games (VAC, EAC, BattlEye, etc.)—injecting runtime bridges or DLL proxies can trigger permanent account bans.";
@@ -151,6 +152,7 @@ pub struct Trainer {
     tab: Tab,
     renpy: renpy::Inspector,
     unity: unity::Inspector,
+    wolf: wolfrpg::Inspector,
     message: String,
     session: Option<Session>,
     draft: Option<(u32, String)>,
@@ -209,6 +211,7 @@ impl Trainer {
             tab: Tab::Party,
             renpy: Default::default(),
             unity: Default::default(),
+            wolf: Default::default(),
             message: String::new(),
             session: None,
             draft: None,
@@ -248,6 +251,7 @@ impl Trainer {
             bridges::launch_and_connect(&game, self.state.clone(), &options)
                 .map_err(|e| e.to_string())?,
         );
+        self.wolf = wolfrpg::Inspector::new(&game);
         self.game = Some(game);
         self.wrapped_game = true;
         Ok(())
@@ -277,7 +281,8 @@ impl Trainer {
                 #[cfg(not(target_os = "android"))]
                 {
                     let folder = path.is_dir()
-                        && !matches!(game.engine, EngineKind::Unity(_) | EngineKind::Unreal);
+                        && !matches!(game.engine, EngineKind::Unity(_) | EngineKind::Unreal)
+                        && !needs_wrapper(&game.scripts);
                     self.options.steam_id = self
                         .steam
                         .iter()
@@ -287,6 +292,7 @@ impl Trainer {
                 self.filters = Default::default();
                 self.renpy = Default::default();
                 self.unity = Default::default();
+                self.wolf = wolfrpg::Inspector::new(&game);
                 if matches!(game.scripts, Scripts::Unity | Scripts::Unreal) && !game.has_anticheat {
                     match bridges::runtime_plan(&game) {
                         Ok(plan) => self.unity.plan = plan,
@@ -383,6 +389,7 @@ impl Trainer {
                 self.game.as_ref().is_some_and(|g| {
                     g.root == a.root
                         && !g.has_anticheat
+                        && !needs_wrapper(&g.scripts)
                         && !matches!(
                             g.scripts,
                             Scripts::Unavailable | Scripts::Unity | Scripts::Unreal
@@ -443,7 +450,7 @@ impl Trainer {
                         Scripts::Plugins { .. } | Scripts::Html(_) => true,
                         Scripts::Rgss(path) => path.is_file(),
                         Scripts::RenPy(dir) => dir.is_dir(),
-                        Scripts::Godot => true,
+                        Scripts::Godot | Scripts::WolfRpg => true,
                         Scripts::Unity | Scripts::Unreal => self.unity.problem.is_none(),
                         Scripts::Packed(_) | Scripts::Unavailable => false,
                     }
@@ -594,16 +601,14 @@ impl Trainer {
                         ui.label("Uses the installed BepInEx · Only our temporary plugin is added and removed");
                     }
                     #[cfg(not(target_os = "android"))]
-                    if self.unity.problem.is_none()
-                        && let Ok(program) = std::env::current_exe()
-                        && ui
-                            .button("Copy Steam launch option")
-                            .on_hover_text("Paste into the game's Steam Properties → Launch Options to start it from Steam. The loader and Wine DLL override are set automatically.")
-                            .clicked()
-                    {
-                        ui.ctx()
-                            .copy_text(format!("\"{}\" --wrap %command%", program.display()));
+                    if self.unity.problem.is_none() {
+                        copy_launch_option(ui);
                     }
+                }
+                Scripts::WolfRpg => {
+                    ui.label("Reads and edits values in the running game's memory. No game files are added or changed.");
+                    #[cfg(not(target_os = "android"))]
+                    copy_launch_option(ui);
                 }
                 Scripts::RenPy(dir) => {
                     metadata(ui, "Ren'Py scripts", dir.display());
@@ -705,6 +710,7 @@ impl Trainer {
         self.draft = None;
         self.renpy.clear_drafts();
         self.unity.clear_session();
+        self.wolf.clear_session();
         *self.state.lock().unwrap() = Default::default();
     }
 
@@ -714,6 +720,15 @@ impl Trainer {
             EngineKind::RpgMaker(_) => (),
             EngineKind::RenPy => {
                 return self.renpy.show(
+                    ui,
+                    self.session.as_ref(),
+                    &self.state,
+                    &self.translator,
+                    &mut self.message,
+                );
+            }
+            EngineKind::WolfRpg => {
+                return self.wolf.show(
                     ui,
                     self.session.as_ref(),
                     &self.state,
@@ -921,6 +936,26 @@ impl Trainer {
         if let Some(edit) = edited {
             self.message = submit(session, locks, edit);
         }
+    }
+}
+
+/// Linux only allows access to the memory of games that we start ourselves,
+/// not to those started by the Steam client.
+#[cfg(not(target_os = "android"))]
+fn needs_wrapper(scripts: &Scripts) -> bool {
+    cfg!(target_os = "linux") && *scripts == Scripts::WolfRpg
+}
+
+#[cfg(not(target_os = "android"))]
+fn copy_launch_option(ui: &mut Ui) {
+    if let Ok(program) = std::env::current_exe()
+        && ui
+            .button("Copy Steam launch option")
+            .on_hover_text("Paste into the game's Steam Properties → Launch Options to start it from Steam. Everything else is set up automatically.")
+            .clicked()
+    {
+        ui.ctx()
+            .copy_text(format!("\"{}\" --wrap %command%", program.display()));
     }
 }
 

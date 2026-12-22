@@ -37,7 +37,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   as `.before-recovery`.
 - Unity Mono and IL2CPP have desktop BepInEx plugins. Unknown Unity
   backends remain detection-only. Unreal supports UE4SS on desktop.
-  Godot 3 and 4 need no loader.
+  Godot 3 and 4 need no loader. WOLF RPG Editor games are edited from outside.
 
 ## Settings and value locks
 
@@ -175,6 +175,32 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   template. Tested with 3.6.3, 4.0.4 and 4.8, Linux and Windows (Wine), and by
   hand with a 4.5.2 C# export.
 
+## WOLF RPG Editor
+
+- `detector.rs::wolf` needs an `.exe` plus `Data.wolf`, `Data/*.wolf`, a
+  `Data.pak` starting with `DX`, or unpacked `BasicData/` and `MapData/`.
+  `Config.exe` and `Editor.exe` are replaced by the game's executable.
+- `src/bridges/wolfrpg.rs` installs nothing. `find` picks the process of the
+  selected executable with the most writable memory. The engine speaks the
+  newline JSON protocol over an in-process stream, so `exchange`, `Freeze`
+  and the Unity edit schema are shared. Row IDs are `<hex address> <type>`.
+- Scans run in 15 ms slices on the session thread. Locks run every 100 ms.
+  Every write checks that the address is in a currently writable region.
+- `wolfrpg/linux.rs` uses `/proc/<pid>/mem`. The open file belongs to one
+  process image, so a reused PID is never touched. Only anonymous memory and
+  the game's own image are scanned, below 4 GB for 32-bit games.
+- Yama's default `ptrace_scope=1` allows access to descendants only, and Wine
+  detaches the game. `adopt_descendants` sets `PR_SET_CHILD_SUBREAPER` before
+  the launch and collects adopted zombies. Games started by the Steam client
+  are out of reach; use `--wrap`. `steam::processes` skips zombies.
+- `wolfrpg/windows.rs` uses `OpenProcess`, `VirtualQueryEx` and
+  `Read`/`WriteProcessMemory` with the same region rules.
+- `wolf_labels.rs` reads names from `CDataBase`, `SysDatabase` and
+  `DataBase.project` (UTF-8 in version 3, Shift JIS before). Only names on
+  screen are translated, through `GameState::names`.
+- In 3.739 a database record is a row of plain `i32`: level, level limit, HP,
+  maximum HP, SP and so on, in field order without the text fields.
+
 ## Value search and views (Unity, Unreal and Godot)
 
 - The UI sends `view` with the open tab. Bridges only sample rows for that
@@ -247,6 +273,8 @@ dotnet build tests/unity
 cargo test --locked unity_mock_round_trip -- --ignored
 # Optional Godot round trip (Linux display, exported by tests/godot/export.sh):
 UNIVERSALCHEATS_GODOT=/path/to/Test.x86_64 cargo test --locked godot_round_trip -- --ignored
+# Optional WOLF RPG Editor game (Linux display, Wine or Proton; use a copy):
+UNIVERSALCHEATS_WOLF=/path/to/Game.exe cargo test --locked real_wolf_game -- --ignored
 # Optional real Unity or Unreal game (use a copy; it is closed by force):
 UNIVERSALCHEATS_GAME=/path/to/game.exe cargo test --locked real_game_smoke -- --ignored --nocapture
 # Optional RGSS bridge test (any Ruby from 1.8, once per version 1, 2 and 3):

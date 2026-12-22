@@ -91,6 +91,9 @@ pub struct GameState {
     /// Trainer-side only. Snapshots from the game never contain locks.
     #[serde(skip)]
     pub locks: Locks,
+    /// Database names on screen, for translation. WOLF RPG only.
+    #[serde(skip)]
+    pub names: Vec<String>,
     #[serde(default)]
     pub unity: UnityState,
     #[serde(default)]
@@ -168,6 +171,7 @@ impl GameState {
             .chain(self.switches.values().map(|v| v.name.as_str()))
             .chain(self.variables.values().map(|v| v.name.as_str()))
             .chain(self.store.keys().map(String::as_str))
+            .chain(self.names.iter().map(String::as_str))
             .chain(self.unity.rows.iter().flat_map(|row| {
                 [
                     row.name.as_str(),

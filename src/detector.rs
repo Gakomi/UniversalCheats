@@ -31,6 +31,7 @@ pub enum EngineKind {
         major: u32,
         csharp: bool,
     },
+    WolfRpg,
 }
 
 impl EngineKind {
@@ -42,6 +43,7 @@ impl EngineKind {
             Self::RpgMaker(Engine::MV) => "RPG Maker MV",
             Self::RpgMaker(Engine::MZ) => "RPG Maker MZ",
             Self::RenPy => "Ren'Py",
+            Self::WolfRpg => "WOLF RPG Editor",
             Self::Unity(UnityBackend::Mono) => "Unity Mono",
             Self::Unity(UnityBackend::Il2Cpp) => "Unity IL2CPP",
             Self::Unity(UnityBackend::Unknown) => "Unity (unknown backend)",
@@ -76,6 +78,8 @@ impl EngineKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scripts {
+    /// Nothing to install. Values are edited in the running game.
+    WolfRpg,
     Godot,
     Unreal,
     Unity,
@@ -131,7 +135,7 @@ fn windows_exe(path: &Path) -> bool {
 }
 
 // Preserve the actual spelling of Windows game assets on case-sensitive disks.
-fn resolve(root: &Path, relative: &str) -> PathBuf {
+pub(crate) fn resolve(root: &Path, relative: &str) -> PathBuf {
     relative.split('/').fold(root.to_owned(), |base, name| {
         let exact = base.join(name);
         if exact.exists() {
@@ -288,7 +292,46 @@ fn identify_other(root: &Path) -> Option<EngineKind> {
     {
         return Some(EngineKind::Unreal);
     }
-    None
+    wolf(root).then_some(EngineKind::WolfRpg)
+}
+
+pub(crate) fn wolf_basic_data(root: &Path) -> PathBuf {
+    resolve(root, "Data/BasicData")
+}
+
+/// WOLF RPG Editor games are Windows programs with a `Data` folder, either
+/// loose, packed into `Data.wolf`, or with each subfolder packed.
+fn wolf(root: &Path) -> bool {
+    if !entries(root).any(|p| windows_exe(&p) && p.is_file()) {
+        return false;
+    }
+    let packed = |p: &Path| (suffix(p, ".wolf") || suffix(p, ".wolfx")) && p.is_file();
+    if packed(&resolve(root, "Data.wolf")) || entries(&resolve(root, "Data")).any(|p| packed(&p)) {
+        return true;
+    }
+    let basic = wolf_basic_data(root);
+    if resolve(root, "Data/MapData").is_dir()
+        && ["CommonEvent.dat", "Game.dat", "SysDatabase.project"]
+            .iter()
+            .any(|name| resolve(&basic, name).is_file())
+    {
+        return true;
+    }
+    // Other engines use this name too. WOLF archives start with "DX".
+    let mut magic = [0; 2];
+    wolf_executable(root).is_some()
+        && fs::File::open(resolve(root, "Data.pak"))
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+        && magic == *b"DX"
+}
+
+/// `GamePro.exe` comes from the Pro edition.
+fn wolf_executable(root: &Path) -> Option<PathBuf> {
+    ["Game.exe", "GamePro.exe"]
+        .iter()
+        .map(|name| resolve(root, name))
+        .find(|p| p.is_file())
 }
 
 /// Major version in the header of a Godot resource pack at `offset`.
@@ -491,6 +534,20 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
             EngineKind::Unity(UnityBackend::Mono | UnityBackend::Il2Cpp)
         ) {
             Scripts::Unity
+        } else if engine == EngineKind::WolfRpg {
+            // The editor and settings programs may sit beside the game.
+            if executable.as_ref().is_none_or(|p| {
+                ["editor.exe", "editorpro.exe", "config.exe"]
+                    .iter()
+                    .any(|name| suffix(p, name))
+            }) {
+                executable = wolf_executable(&root).or(executable);
+            }
+            if cfg!(target_os = "android") {
+                Scripts::Unavailable
+            } else {
+                Scripts::WolfRpg
+            }
         } else if matches!(engine, EngineKind::Godot { major: 3 | 4, .. }) {
             Scripts::Godot
         } else if engine == EngineKind::Unreal {
@@ -625,6 +682,56 @@ mod tests {
                 }
                 assert!(!game.has_anticheat);
             }
+        }
+    }
+
+    #[test]
+    fn wolf_rpg_layouts() {
+        for (files, found) in [
+            (&["Data.wolf"][..], true),
+            (&["data/basicdata.WOLF"], true),
+            (
+                &["Data/BasicData/CommonEvent.dat", "Data/MapData/a.mps"],
+                true,
+            ),
+            (
+                &["Data/BasicData/SysDatabase.project", "Data/MapData/a.mps"],
+                true,
+            ),
+            // Either half alone is not enough.
+            (&["Data/BasicData/Game.dat"], false),
+            (&["Data/MapData/a.mps"], false),
+            (&["Data.pak"], false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            for name in files {
+                let path = root.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "").unwrap();
+            }
+            // The engine is always a Windows program.
+            assert!(detect(&root).is_err(), "{files:?}");
+            let exe = root.join("Game.exe");
+            fs::write(&exe, "").unwrap();
+            fs::write(root.join("Config.exe"), "").unwrap();
+            for path in [&root, &exe, &root.join("Config.exe")] {
+                let game = detect(path);
+                assert_eq!(game.is_ok(), found, "{files:?}");
+                if let Ok(game) = game {
+                    assert_eq!(game.engine, EngineKind::WolfRpg);
+                    assert_eq!(game.scripts, Scripts::WolfRpg);
+                    assert_eq!(game.executable.as_ref(), Some(&exe));
+                    #[cfg(target_os = "linux")]
+                    assert!(matches!(game.runtime(), Some(Runtime::WineOrProton { .. })));
+                }
+            }
+            if files == ["Data.pak"] {
+                fs::write(root.join("Data.pak"), "DX\x06\0").unwrap();
+                assert_eq!(detect(&root).unwrap().engine, EngineKind::WolfRpg);
+            }
+            fs::write(root.join("EasyAntiCheat.exe"), "").unwrap();
+            assert!(detect(&root).map_or(true, |g| g.has_anticheat));
         }
     }
 

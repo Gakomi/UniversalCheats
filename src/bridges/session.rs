@@ -200,6 +200,8 @@ impl Drop for Session {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
+    #[cfg(not(target_os = "android"))]
+    WolfRpg,
     Godot,
     Unreal,
     Unity,
@@ -209,6 +211,9 @@ pub(super) enum Mode {
 }
 
 enum Installation {
+    /// WOLF RPG games are edited from outside.
+    #[cfg(not(target_os = "android"))]
+    None,
     Unreal(unreal::Installation),
     /// Unity and Godot need nothing beyond the listed files.
     Files(provision::Installation),
@@ -220,6 +225,8 @@ enum Installation {
 impl Installation {
     fn restore(&mut self) -> io::Result<()> {
         match self {
+            #[cfg(not(target_os = "android"))]
+            Self::None => Ok(()),
             Self::Files(files) => files.restore(),
             Self::Unreal(files) => files.restore(),
             Self::RenPy(files) => files.restore(),
@@ -266,6 +273,12 @@ pub(super) fn launch_and_connect(
             Installation::Files(unity::install(game, &path)?)
         }
         Mode::Godot => Installation::Files(godot::install(game, &path)?),
+        #[cfg(not(target_os = "android"))]
+        Mode::WolfRpg => {
+            #[cfg(target_os = "linux")]
+            super::wolfrpg::adopt_descendants()?;
+            Installation::None
+        }
         Mode::RenPy => Installation::RenPy(renpy::Installation::install(game, &path)?),
         Mode::Rgss => Installation::Ruby(rgss::Installation::install(game, &path)?),
         Mode::Plugins => {
@@ -298,7 +311,10 @@ pub(super) fn launch_and_connect(
         // Follow the game's own processes, not the launcher we started: Steam
         // games may restart themselves and leave the first process behind.
         let relaunches = options.steam_id.is_some()
-            || matches!(mode, Mode::Unity | Mode::Unreal | Mode::Godot)
+            || matches!(
+                mode,
+                Mode::Unity | Mode::Unreal | Mode::Godot | Mode::WolfRpg
+            )
             || game.root.join("steam_appid.txt").is_file()
             || crate::steam::installed(&game.root).is_some();
         let monitor_exe = relaunches.then(|| game.executable.clone()).flatten();
@@ -326,6 +342,10 @@ pub(super) fn launch_and_connect(
         edits: None,
     });
     let settings = options.settings.clone();
+    #[cfg(not(target_os = "android"))]
+    let memory = (mode == Mode::WolfRpg)
+        .then(|| game.executable.clone())
+        .flatten();
     #[cfg(not(target_os = "android"))]
     let connection = status.clone();
     let worker = thread::Builder::new()
@@ -358,6 +378,10 @@ pub(super) fn launch_and_connect(
                     _ = stopped => Ok("Disconnected. The game can keep running.".into()),
                     result = wait => result,
                     result = async {
+                        #[cfg(not(target_os = "android"))]
+                        if let Some(exe) = memory {
+                            return serve_memory(&exe, &state, &tx).await;
+                        }
                         match files {
                             // The bound port still keeps other sessions out.
                             Some(dir) => serve_files(&dir, &path, &state, &tx).await,
@@ -377,6 +401,34 @@ pub(super) fn launch_and_connect(
         stop: Some(stop),
         worker: Some(worker),
     })
+}
+
+#[cfg(not(target_os = "android"))]
+async fn serve_memory(
+    exe: &std::path::Path,
+    state: &SharedState,
+    status: &watch::Sender<Status>,
+) -> io::Result<String> {
+    use super::wolfrpg;
+    use tokio_util::codec::{Framed, LinesCodec};
+    let mut processes = sysinfo::System::new();
+    loop {
+        match wolfrpg::find(&mut processes, exe) {
+            Ok(Some(process)) => {
+                let (session, side) = tokio::io::duplex(1024 * 1024);
+                // The engine closes its side when the game exits.
+                tokio::join!(
+                    wolfrpg::run(process, side),
+                    exchange(Framed::new(session, LinesCodec::new()), state, status, None),
+                );
+            }
+            Ok(None) => (),
+            Err(e) => {
+                status.send_modify(|s| s.text = e.to_string());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 async fn serve_files(
