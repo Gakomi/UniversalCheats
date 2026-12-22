@@ -7,7 +7,7 @@ Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Exp
 
 ## Engine support
 
-| Engine | v0.1.0 compatibility |
+| Engine | v0.2.0 compatibility |
 | --- | --- |
 | RPG Maker | XP/VX/VX Ace with accessible RGSS scripts; MV/MZ with unpacked JavaScript |
 | Ren'Py | Live store variables, boolean flags and watchlist |
