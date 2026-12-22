@@ -3687,44 +3687,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "universal_cheats"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "android-activity",
- "base64 0.22.1",
- "bytes",
- "candle-core",
- "candle-nn",
- "candle-transformers",
- "dirs",
- "eframe",
- "encoding_rs",
- "flate2",
- "futures-util",
- "getrandom 0.3.4",
- "gilrs",
- "global-hotkey",
- "keyvalues-parser",
- "lzma-rust2",
- "reqwest",
- "rfd",
- "ruzstd",
- "serde",
- "serde_json",
- "shlex",
- "sysinfo",
- "tar",
- "tempfile",
- "tokenizers",
- "tokio",
- "tokio-tungstenite",
- "tokio-util",
- "winit",
- "x11rb",
-]
-
-[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4709,6 +4671,44 @@ name = "unicode_categories"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39ec24b3121d976906ece63c9daad25b85969647682eee313cb5779fdd69e14e"
+
+[[package]]
+name = "universal_cheats"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "android-activity",
+ "base64 0.22.1",
+ "bytes",
+ "candle-core",
+ "candle-nn",
+ "candle-transformers",
+ "dirs",
+ "eframe",
+ "encoding_rs",
+ "flate2",
+ "futures-util",
+ "getrandom 0.3.4",
+ "gilrs",
+ "global-hotkey",
+ "keyvalues-parser",
+ "lzma-rust2",
+ "reqwest",
+ "rfd",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "shlex",
+ "sysinfo",
+ "tar",
+ "tempfile",
+ "tokenizers",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "winit",
+ "x11rb",
+]
 
 [[package]]
 name = "untrusted"
