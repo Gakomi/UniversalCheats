@@ -1,0 +1,129 @@
+> [!WARNING]
+> WARNING: For single-player offline games ONLY. Never use UniversalCheats on multiplayer, online, or anti-cheat protected games (VAC, EAC, BattlEye, etc.)—injecting runtime bridges or DLL proxies can trigger permanent account bans.
+
+# UniversalCheats
+
+Live trainer and overlay for RPG Maker XP, VX, VX Ace, MV, and MZ games on Linux, Steam Deck, Windows, and experimentally Android. Includes live search, CJK font rendering, and optional English translation. Desktop builds support Steam library detection, playtime and achievements.
+
+## Engine support
+
+| Engine | Session 1 support |
+| --- | --- |
+| RPG Maker XP, VX, VX Ace | Reversible RGSS bridge for accessible scripts |
+| RPG Maker MV, MZ | Reversible JavaScript bridge for unpacked games |
+| Ren'Py | Detection and preview tabs for store variables and persistent data |
+| Unity | Mono, IL2CPP or unknown backend; preview tabs for scene objects and components |
+| Unreal 4/5 | Detection and preview tabs for actors and properties |
+
+Select the game folder or executable, or choose a detected Steam game. Only RPG Maker supports **Launch & Connect**. Back up your game and saves first. After an interrupted session, close the game before using **Restore Clean Backup**.
+
+UniversalCheats checks the game directory for anti-cheat markers including EasyAntiCheat, BattlEye, ACE and Vanguard. A match or unreadable directory blocks bridge installation. The scan cannot certify offline play or detect every protection system. It skips linked subdirectories and cannot see system-wide services. If unsure, do not launch.
+
+## Features
+
+- **Steam AppID launcher:** Reads `libraryfolders.vdf` and `appmanifest_*.acf` to list all four engine families under **Detected Steam Games**. For eligible offline RPG Maker games, **Launch via Steam for Achievements** uses the Steam client or a `steam://rungameid/<appid>` URL. Keep Steam in offline mode during play.
+- **Direct Wine/Proton & native launch:** Standalone / non-Steam games (or Steam games with the checkbox unchecked) can be launched directly with runner selection and custom launch options (including `SPEEDHACK_SPEED=...` presets on SpeedHack-enabled Proton builds).
+- **Reversible temporary bridges:** Injects a local bridge plugin/script before launching and restores original game files automatically when the game exits or you disconnect.
+- **Toggleable overlay & controller support:**
+  - Automatically hides the trainer window when the game connects so the game keeps fullscreen focus.
+  - Toggle the overlay open/closed with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers.
+  - Navigate the UI with a controller (D-pad Up/Down to cycle controls, Left/Right to adjust values, A/Start to activate, B to cancel, Y for backspace, X for the built-in on-screen keyboard, triggers for Arrow Up/Down, bumpers to scroll).
+- **Search, CJK fonts & 100% offline translation:**
+  - Per-tab case-insensitive search (including `#42` exact ID match and **Hide Empty / Unnamed**).
+  - Automatic system/bundled CJK font rendering (GNU Unifont fallback).
+  - Self-contained two-layer offline English translation engine with zero external APIs or rate limits:
+    1. **Built-in compressed RPG glossary** (Japanese, Simplified/Traditional Chinese, and Korean) embedded directly inside the binary for instant offline translation of common items, weapons, armor, stats, elements, statuses, and switches.
+    2. **Pure-Rust MarianMT (`candle`) neural translation** (`opus-mt-ja-en`, `opus-mt-zh-en`, `opus-mt-ko-en`) that auto-detects the game script, downloads the model once on first use into `~/.config/UniversalCheats/models/` (`%APPDATA%\UniversalCheats\models\` on Windows), and runs 100% locally in-process.
+  - **First use:** When you enable **Translate to English** for the first time, allow a few seconds to a few minutes for UniversalCheats to download the MarianMT model and translate the game's database entries locally. You need an internet connection for the initial download of each language model. After that, translation works offline.
+  - UniversalCheats saves translated labels in `translation_cache.json` for faster loading next time and displays them as `English Translation (Original)`.
+
+## Android (ARM64, Android 11+)
+
+Use `universal_cheats-android-arm64.apk` from a release that includes Android. Install GameNative or Winlator separately. UniversalCheats handles the bridge and guides you through switching apps. The external app runs Wine, manages the container and selects its active Proton version.
+
+1. In Android **Settings → Apps → Special app access → All files access**, enable UniversalCheats. This broad permission allows reversible changes to unpacked game files. Back up your game and saves first. Put the game in a shared writable folder such as `/storage/emulated/0/Games/MyGame` and map the same folder in your container. Android restricts other apps' private storage even with this permission.
+2. Tap **Browse** to navigate from `/storage/emulated/0`, or type the path. **Select Game** accepts a folder or `.exe`. An unpacked MV/MZ project or accessible XP/VX/VX Ace scripts are required.
+3. Use **GameNative / Winlator runners** to choose an existing container or scan for accessible Wine installations and packages under Download, GameNative, Winlator and their shared Android directories. For local packages browse to the archive and tap **Import path**. **Download from GameNative** offers [Proton 11.0-3 testing builds](https://github.com/GameNative/proton-wine/releases/tag/proton-11.0-3-20261222): `proton-11.0-3-{x86_64,arm64ec}.wcp` for GameNative and `proton-wine-11.0-3-{x86_64,arm64ec}.wcp.xz` for Winlator. Choose the architecture supported by your container.
+4. Imported and downloaded packages are checked for a Wine/Proton profile and binaries and stored intact under `<app_data>/runners/`. Use only trusted packages. **Export to Download** makes a private package accessible for import in the other app. If the file is already there, use it directly. Import and activate it in your container manager before launching.
+5. Tap **Launch & Connect**, switch apps, run that same executable, then load a save. Allow loopback access to `127.0.0.1:18492` in the container. Return to edit Gold, Items, Switches and Variables or enable **Translate to English**. Models and cache use private app storage.
+6. The bridge thread stays active while switching apps as long as Android keeps the process alive. Use split-screen or a system floating window where available. The movable **Hide / Show** button works inside the trainer window. Android can suspend or kill background apps; avoid battery restrictions during a session.
+7. Close the game and tap **Disconnect** to restore files. Android cannot monitor the external process. After a forced stop, close the container, reselect the game and use **Restore Clean Backup**.
+
+### Build an APK
+
+Install Java, Android SDK platform 35, build-tools 35.0.0, NDK r27d and Rust. Set `ANDROID_HOME` and `ANDROID_NDK_ROOT` to the SDK and NDK paths. Set `CARGO_APK_RELEASE_KEYSTORE` and `CARGO_APK_RELEASE_KEYSTORE_PASSWORD` to a signing keystore path and its password.
+
+```sh
+rustup target add aarch64-linux-android
+cargo install cargo-apk --version 0.10.0 --locked
+cargo apk build --release --lib
+```
+
+Output: `target/release/apk/universal_cheats.apk`. For updates signed with the same key, configure GitHub Actions secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD`. Without a configured keystore each tag uses a new signing key, requiring uninstall and reinstall. Uninstalling removes private packages and translation data.
+
+## Adding UniversalCheats as a Non-Steam Game
+
+### Build or download the binary
+
+```bash
+cargo build --release --locked
+```
+
+- **Linux / Steam Deck:** `target/release/universal_cheats`
+- **Windows:** `target/release/universal_cheats.exe`
+
+### PC (Linux or Windows)
+
+1. Open Steam and click **Games → Add a Non-Steam Game to My Library…**.
+2. Click **Browse…** and select the `universal_cheats` (Linux) or `universal_cheats.exe` (Windows) binary.
+3. Click **Add Selected Programs**.
+4. Launch **UniversalCheats** from your Steam Library.
+5. Pick your RPG Maker game from **Detected Steam Games** (or use **Select Game** / **Select Folder** for non-Steam games).
+6. Keep **Launch via Steam for Achievements** checked and click **Launch & Connect**.
+7. Once the game connects, the trainer hides automatically. Press **`PageUp`** (or **`View/Select + A`**) to toggle the overlay on top of the game.
+
+### Steam Deck (Gaming Mode)
+
+1. Switch to **Desktop Mode** (`STEAM` button → **Power → Switch to Desktop**).
+2. Place the Linux `universal_cheats` binary in a permanent folder (for example, `~/Applications/universal_cheats`) and ensure it is executable:
+   ```bash
+   chmod +x ~/Applications/universal_cheats
+   ```
+3. Open Steam in Desktop Mode, click **Games → Add a Non-Steam Game to My Library…**, browse to `~/Applications/universal_cheats`, and add it.
+4. Do **not** force a Proton compatibility tool on `UniversalCheats` itself—it is a native Linux binary.
+5. Return to **Gaming Mode**, find **UniversalCheats** in your Library under **Non-Steam**, and launch it.
+6. Use the D-pad and **A** to select your game from **Detected Steam Games** and click **Launch & Connect**.
+   - Steam launches the game natively using the game's own Proton/compatibility settings so achievements and playtime work normally.
+7. Toggle the overlay anytime with **`View + A`** or **`L1 + R1 + View`**.
+8. Use **Resume Game / Hide Overlay** (or press the combo again) to return cleanly to the game.
+
+> **Note:** Inside Gamescope (Steam Deck Gaming Mode), window visibility and global hotkeys are managed by the compositor. If a shortcut does not toggle the window in your configuration, you can switch between **UniversalCheats** and the game via the **`STEAM`** menu.
+
+## Controller Controls Inside the Overlay
+
+| Input | Action |
+|---|---|
+| `View/Select + A` or `L1 + R1 + View/Select` | Toggle overlay visibility |
+| D-pad Up / Down | Move focus (Shift+Tab / Tab) |
+| D-pad Left / Right | Decrement / increment focused value (Arrow Left/Right) |
+| A / Start | Activate / confirm (Enter) |
+| B | Cancel / close keyboard (Escape) |
+| Y | Backspace |
+| X | Open / close on-screen keyboard |
+| L2 / R2 | Arrow Down / Arrow Up |
+| L1 / R1 | Scroll list |
+
+## Building and Testing
+
+```bash
+cargo check --locked
+cargo test --locked
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+For Windows cross-compilation from Linux:
+
+```bash
+cargo build --locked --target x86_64-pc-windows-gnu
+```

@@ -1,0 +1,40 @@
+#!/usr/bin/env node
+// Minimal MV/MZ API fixture. Run by the Rust end-to-end test in a temp game.
+const fs = require("node:fs");
+const vm = require("node:vm");
+const root = fs.existsSync("www") ? "www/js/" : "js/";
+global.window = global;
+global.$gameParty = {
+    _gold: 100, _items: {},
+    gainGold(delta) { this._gold += delta; },
+    gainItem(item, delta) { this._items[item.id] = (this._items[item.id] || 0) + delta; }
+};
+global.$dataItems = [null, { id: 1, name: "Potion" }];
+global.$dataSystem = { switches: ["", "Quest"], variables: ["", "Score"] };
+function store() { return { _data: [], setValue(id, v) { this._data[id] = v; } }; }
+global.$gameSwitches = store();
+global.$gameSwitches._data = [null, null];
+global.$gameVariables = store();
+global.$gameActors = { _data: [null, {
+    name: () => "Hero", hp: 100, mp: 10, level: 1, exp: 0,
+    params: [100, 50, 20, 20, 20, 20, 20, 20],
+    currentExp() { return this.exp; },
+    param(i) { return this.params[i]; },
+    paramRate() { return 1; }, paramBuffRate() { return 1; },
+    paramMax() { return 9999; }, paramMin() { return 0; },
+    addParam(i, delta) { this.params[i] += delta; },
+    changeExp(n) { this.exp = n; }, changeLevel(n) { this.level = n; },
+    setHp(n) { this.hp = n; }, setMp(n) { this.mp = n; }
+}] };
+if (fs.existsSync("www/index.html")) {
+    const page = fs.readFileSync("www/index.html", "utf8");
+    if (!page.includes('<script src="RpgmCheatsBridge.js"></script>')) throw Error("missing bridge");
+    vm.runInThisContext(fs.readFileSync("www/RpgmCheatsBridge.js", "utf8"));
+} else {
+    vm.runInThisContext(fs.readFileSync(root + "plugins.js", "utf8"));
+    for (const plugin of $plugins) {
+        if (plugin.status) vm.runInThisContext(fs.readFileSync(root + "plugins/" + plugin.name + ".js", "utf8"));
+    }
+}
+setInterval(() => { if (fs.existsSync("quit")) process.exit(0); }, 20).unref();
+setTimeout(() => process.exit(1), 15000).unref();

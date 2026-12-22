@@ -1,0 +1,89 @@
+#[cfg(not(target_os = "android"))]
+use crate::detector::Game;
+#[cfg(not(target_os = "android"))]
+use std::{io, process::Command};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{Runner, proton_scripts};
+
+#[derive(Default)]
+pub struct LaunchOptions {
+    #[cfg(not(target_os = "android"))]
+    pub wrapped: Vec<std::ffi::OsString>,
+    #[cfg(not(target_os = "android"))]
+    pub steam_id: Option<u32>,
+    #[cfg(target_os = "android")]
+    pub handoff: String,
+    #[cfg(target_os = "linux")]
+    pub runner: Runner,
+    #[cfg(target_os = "linux")]
+    pub text: String,
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn details(cmd: &Command) -> String {
+    // User-supplied arguments and unrelated environment variables may contain secrets.
+    let mut text = format!("Launch: {}", cmd.get_program().to_string_lossy());
+    if let Some(verb) = cmd.get_args().next()
+        && (verb == "run" || verb == "waitforexitandrun")
+    {
+        text.push_str(&format!(" {}", verb.to_string_lossy()));
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        text.push_str(&format!("\nWorking directory: {}", dir.display()));
+    }
+    for (key, value) in cmd.get_envs() {
+        if (key == "STEAM_COMPAT_CLIENT_INSTALL_PATH" || key == "STEAM_COMPAT_DATA_PATH")
+            && let Some(value) = value
+        {
+            text.push_str(&format!(
+                "\n{}={}",
+                key.to_string_lossy(),
+                value.to_string_lossy()
+            ));
+        }
+    }
+    text
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn command(game: &Game, _options: &LaunchOptions) -> io::Result<Command> {
+    if let Some((program, args)) = _options.wrapped.split_first() {
+        let mut command = Command::new(program);
+        command.args(args);
+        return Ok(command);
+    }
+    if let Some(id) = _options.steam_id {
+        return Ok(crate::steam::command(id));
+    }
+    let exe = game
+        .executable
+        .as_ref()
+        .ok_or_else(|| io::Error::other("Choose the game executable."))?;
+    if !exe.is_file() {
+        return Err(io::Error::other(format!(
+            "Missing game executable: {}",
+            exe.display()
+        )));
+    }
+    let mut cmd = Command::new(exe);
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(crate::detector::Runtime::WineOrProton { steam_library }) = game.runtime() {
+            cmd = linux::windows_command(game, _options, steam_library)?;
+            // Only Proton has a verb before the executable; Wine has no arguments yet.
+            let proton = cmd.get_args().next().is_some();
+            cmd.arg(exe);
+            linux::apply_options(&mut cmd, &_options.text)?;
+            if proton {
+                linux::configure_proton(&mut cmd, &game.root)?;
+            }
+        } else {
+            linux::apply_options(&mut cmd, &_options.text)?;
+        }
+    }
+    cmd.current_dir(&game.root);
+    Ok(cmd)
+}

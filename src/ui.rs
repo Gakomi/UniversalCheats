@@ -1,0 +1,1060 @@
+use crate::{
+    bridges::{self, Edit, Session},
+    detector::{self, Engine, EngineKind, Game, Runtime, Scripts},
+    state::{Named, SharedState},
+    translator::Translator,
+};
+use eframe::egui::{self, Color32, RichText, Ui};
+use std::{collections::BTreeMap, path::PathBuf};
+
+const MINT: Color32 = Color32::from_rgb(103, 226, 190);
+const WARNING: &str = "WARNING: For single-player offline games ONLY. Never use UniversalCheats on multiplayer, online, or anti-cheat protected games (VAC, EAC, BattlEye, etc.)—injecting runtime bridges or DLL proxies can trigger permanent account bans.";
+const DETAIL_HEADING: Color32 = Color32::from_rgb(240, 244, 248);
+const DETAIL_PATH: Color32 = Color32::from_rgb(185, 195, 210);
+
+fn metadata(ui: &mut Ui, label: &str, value: impl ToString) {
+    let mut job = egui::text::LayoutJob::default();
+    for (text, bold, color) in [
+        (format!("{label}: "), true, DETAIL_HEADING),
+        (value.to_string(), false, DETAIL_PATH),
+    ] {
+        job.append(
+            &text,
+            0.,
+            egui::TextFormat {
+                font_id: egui::FontId::new(12.5, crate::fonts::details(bold)),
+                color,
+                ..Default::default()
+            },
+        );
+    }
+    ui.add(egui::Label::new(job).wrap());
+}
+
+fn status_banner(ui: &mut Ui, message: &str) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(62, 51, 35))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .corner_radius(6)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(message)
+                        .size(13.0)
+                        .color(Color32::LIGHT_YELLOW),
+                )
+                .wrap(),
+            );
+        });
+}
+const PANEL_BASE: [u8; 3] = [30, 35, 46];
+const BG_BASE: [u8; 3] = [16, 18, 24];
+
+fn rgba(rgb: [u8; 3], alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha)
+}
+
+#[derive(Clone, Copy, PartialEq, Hash)]
+enum Tab {
+    Party,
+    Items,
+    Switches,
+    Variables,
+}
+
+#[derive(Default)]
+struct Filter {
+    query: String,
+    hide_unnamed: bool,
+}
+
+fn matches(id: u32, name: &str, english: Option<&str>, needle: &str, hide_unnamed: bool) -> bool {
+    if hide_unnamed && name.trim().is_empty() {
+        return false;
+    }
+    if needle.is_empty() {
+        return true;
+    }
+    if let Some(number) = needle.strip_prefix('#') {
+        return number.parse::<u32>() == Ok(id);
+    }
+    (needle.as_bytes()[0].is_ascii_digit() && format!("{id:04}").contains(needle))
+        || name.to_lowercase().contains(needle)
+        || english.is_some_and(|s| s.to_lowercase().contains(needle))
+}
+
+pub struct Trainer {
+    #[cfg(target_os = "android")]
+    mobile: crate::android_ui::Mobile,
+    #[cfg(not(target_os = "android"))]
+    steam: Vec<crate::steam::App>,
+    #[cfg(not(target_os = "android"))]
+    scanning: Option<std::sync::mpsc::Receiver<Vec<crate::steam::App>>>,
+    #[cfg(not(target_os = "android"))]
+    overlay: crate::overlay::Overlay,
+    #[cfg(not(target_os = "android"))]
+    wrapped_game: bool,
+    opacity_pct: f32,
+    translator: Translator,
+    filters: [Filter; 3],
+    options: bridges::LaunchOptions,
+    #[cfg(target_os = "linux")]
+    protons: Vec<PathBuf>,
+    state: SharedState,
+    game: Option<Game>,
+    tab: Tab,
+    preview_tab: usize,
+    message: String,
+    session: Option<Session>,
+    draft: Option<(u32, String)>,
+}
+
+fn alpha_from_pct(pct: f32) -> u8 {
+    (pct.clamp(50., 100.) / 100. * 255.).round() as u8
+}
+
+fn apply_theme(ctx: &egui::Context, alpha: u8) {
+    let mut visuals = egui::Visuals::dark();
+    let bg = rgba(BG_BASE, alpha);
+    visuals.window_fill = bg;
+    visuals.panel_fill = bg;
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(36, 90, 83, alpha);
+    ctx.set_visuals(visuals);
+}
+
+impl Trainer {
+    pub fn new(
+        #[cfg(not(target_os = "android"))] wrapped: Option<Vec<std::ffi::OsString>>,
+    ) -> Self {
+        let state = SharedState::default();
+        #[cfg(not(target_os = "android"))]
+        let start_hidden = wrapped.is_some();
+        let trainer = Self {
+            #[cfg(target_os = "android")]
+            mobile: Default::default(),
+            #[cfg(not(target_os = "android"))]
+            steam: Vec::new(),
+            #[cfg(not(target_os = "android"))]
+            scanning: wrapped.as_ref().is_none_or(Vec::is_empty).then(scan),
+            #[cfg(not(target_os = "android"))]
+            overlay: crate::overlay::Overlay::new(start_hidden),
+            #[cfg(not(target_os = "android"))]
+            wrapped_game: false,
+            opacity_pct: 84.,
+            translator: Translator::new(),
+            filters: Default::default(),
+            options: Default::default(),
+            #[cfg(target_os = "linux")]
+            protons: Vec::new(),
+            state,
+            game: None,
+            tab: Tab::Party,
+            preview_tab: 0,
+            message: String::new(),
+            session: None,
+            draft: None,
+        };
+        #[cfg(not(target_os = "android"))]
+        let mut trainer = trainer;
+        #[cfg(not(target_os = "android"))]
+        if let Some(args) = wrapped.filter(|args| !args.is_empty())
+            && let Err(message) = trainer.launch_wrapped(args)
+        {
+            trainer.message = message;
+            trainer.overlay = crate::overlay::Overlay::new(false);
+        }
+        trainer
+    }
+
+    pub fn install_style(&self, ctx: &egui::Context) {
+        crate::fonts::install(ctx);
+        apply_theme(ctx, alpha_from_pct(self.opacity_pct));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn launch_wrapped(&mut self, args: Vec<std::ffi::OsString>) -> Result<(), String> {
+        // Steam can prepend a runtime and Proton to the game's executable.
+        let game = args
+            .iter()
+            .map(std::path::Path::new)
+            .filter(|p| p.is_file())
+            .find_map(|p| detector::detect(p).ok())
+            .ok_or("No supported game executable in --wrap command.")?;
+        let options = bridges::LaunchOptions {
+            wrapped: args,
+            ..Default::default()
+        };
+        self.session = Some(
+            bridges::launch_and_connect(&game, self.state.clone(), &options)
+                .map_err(|e| e.to_string())?,
+        );
+        self.game = Some(game);
+        self.wrapped_game = true;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn wait_for_wrapper(&mut self) -> bool {
+        // Native Wayland cannot hide a mapped surface. Delay creating it
+        // until the first controller, global shortcut or in-game toggle.
+        while self
+            .overlay
+            .waiting_for_toggle(self.session.as_ref().is_some_and(Session::toggle))
+        {
+            if self.session.as_ref().is_some_and(Session::finished) {
+                self.disconnect();
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(33));
+        }
+        true
+    }
+
+    fn select(&mut self, path: Option<PathBuf>) {
+        let Some(path) = path else { return };
+        match detector::detect(&path) {
+            Ok(game) => {
+                #[cfg(not(target_os = "android"))]
+                {
+                    let folder = path.is_dir();
+                    self.options.steam_id = self
+                        .steam
+                        .iter()
+                        .find(|app| folder && app.root == game.root)
+                        .map(|app| app.id);
+                }
+                self.filters = Default::default();
+                self.preview_tab = 0;
+                self.tab = Tab::Party;
+                #[cfg(target_os = "linux")]
+                {
+                    self.protons = bridges::proton_scripts(&game);
+                }
+                self.game = Some(game);
+                self.message.clear();
+                *self.state.lock().unwrap() = Default::default();
+            }
+            Err(error) => {
+                #[cfg(not(target_os = "android"))]
+                {
+                    self.options.steam_id = None;
+                }
+                self.game = None;
+                self.message = error;
+            }
+        }
+    }
+
+    fn game_panel(&mut self, ui: &mut Ui) {
+        if self.session.is_none() && ui.available_width() >= 740. {
+            ui.columns(2, |cols| {
+                self.picker(&mut cols[0]);
+                self.launch_controls(&mut cols[1]);
+            });
+        } else {
+            if self.session.is_none() {
+                self.picker(ui);
+            }
+            self.launch_controls(ui);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn picker(&mut self, ui: &mut Ui) {
+        let selected = self.mobile.picker(ui, &mut self.options.handoff);
+        self.select(selected);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn picker(&mut self, ui: &mut Ui) {
+        if self.session.is_none() {
+            let mut selected = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Detected Steam Games");
+                if self.scanning.is_some() {
+                    ui.spinner();
+                } else if ui.button("Refresh").clicked() {
+                    self.scanning = Some(scan());
+                }
+                if self.steam.is_empty() && self.scanning.is_none() {
+                    ui.weak("No games found");
+                }
+            });
+            if !self.steam.is_empty() {
+                egui::ScrollArea::vertical()
+                    .id_salt("steam")
+                    .max_height(105.)
+                    .show(ui, |ui| {
+                        for app in &self.steam {
+                            let current = self.game.as_ref().is_some_and(|g| g.root == app.root);
+                            if ui
+                                .selectable_label(
+                                    current,
+                                    format!(
+                                        "{}  ·  {}  ·  {}{}",
+                                        app.title,
+                                        app.id,
+                                        app.engine.label(),
+                                        if app.has_anticheat {
+                                            " · Blocked: anti-cheat"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                selected = Some(app.root.clone());
+                            }
+                        }
+                    });
+            }
+            self.select(selected);
+            if let Some(app) = self.steam.iter().find(|a| {
+                self.game.as_ref().is_some_and(|g| {
+                    g.root == a.root && !g.has_anticheat && g.engine.rpg_version().is_some()
+                })
+            }) {
+                let mut enabled = self.options.steam_id.is_some();
+                if ui
+                    .checkbox(&mut enabled, "Launch via Steam for Achievements")
+                    .changed()
+                {
+                    self.options.steam_id = enabled.then_some(app.id);
+                }
+                if enabled {
+                    ui.small(format!(
+                        "{} · AppID {} · Uses Steam’s compatibility and launch options",
+                        app.title, app.id
+                    ));
+                }
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            let idle = self.session.is_none();
+            if ui
+                .add_enabled(idle, egui::Button::new("Select Game"))
+                .clicked()
+            {
+                self.select(
+                    rfd::FileDialog::new()
+                        .set_title("Select game executable")
+                        .pick_file(),
+                );
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new("Select Folder"))
+                .clicked()
+            {
+                self.select(rfd::FileDialog::new().pick_folder());
+            }
+        });
+    }
+
+    fn launch_controls(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let idle = self.session.is_none();
+            if let Some(game) = &self.game {
+                ui.label(
+                    RichText::new(format!(" {} ", game.engine.label()))
+                        .background_color(Color32::from_rgb(26, 74, 66))
+                        .color(MINT)
+                        .strong(),
+                );
+            }
+            let ready = self.game.as_ref().is_some_and(|g| {
+                !g.has_anticheat
+                    && g.executable.is_some()
+                    && match &g.scripts {
+                        Scripts::Plugins { .. } | Scripts::Html(_) => true,
+                        Scripts::Rgss(path) => path.is_file(),
+                        Scripts::Packed(_) | Scripts::Unavailable => false,
+                    }
+            });
+            if !idle {
+                #[cfg(not(target_os = "android"))]
+                self.overlay.controls(ui);
+                if ui.button("Disconnect").clicked() {
+                    self.disconnect();
+                }
+            } else if ui
+                .add_enabled(
+                    ready && self.ready(),
+                    egui::Button::new(
+                        RichText::new("Launch & Connect")
+                            .color(Color32::BLACK)
+                            .strong(),
+                    )
+                    .fill(MINT),
+                )
+                .clicked()
+                && let Some(game) = &self.game
+            {
+                self.message =
+                    match bridges::launch_and_connect(game, self.state.clone(), &self.options) {
+                        Ok(session) => {
+                            self.session = Some(session);
+                            String::new()
+                        }
+                        Err(error) => {
+                            eprintln!("Launch failed: {error}");
+                            error.to_string()
+                        }
+                    };
+            }
+        });
+        ui.scope(|ui| self.game_details(ui));
+    }
+
+    fn game_details(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for font in ui.style_mut().text_styles.values_mut() {
+            if font.family == egui::FontFamily::Proportional {
+                font.family = crate::fonts::details(false);
+            }
+        }
+        if self.session.is_none()
+            && let Some(game) = &self.game
+        {
+            let folder = RichText::new(game.root.display().to_string())
+                .family(crate::fonts::details(true))
+                .size(15.5)
+                .strong()
+                .color(DETAIL_HEADING);
+            ui.add(egui::Label::new(folder).wrap());
+            if game.has_anticheat {
+                status_banner(ui, detector::BLOCKED);
+                return;
+            }
+            if matches!(game.scripts, Scripts::Unavailable) {
+                ui.label(
+                    "Detection only. Live editing and launch are unavailable for this engine.",
+                );
+                return;
+            }
+            if let Some(exe) = &game.executable {
+                metadata(ui, "Executable", exe.display());
+            }
+            let runtime = match game.runtime() {
+                None => "Executable unclear. Use Select Game to choose it.",
+                Some(Runtime::Native) if cfg!(target_os = "android") => {
+                    "External GameNative / Winlator container"
+                }
+                Some(Runtime::Native) => "Native executable",
+                #[cfg(target_os = "linux")]
+                Some(Runtime::WineOrProton { .. }) => "Windows executable · Wine or Proton",
+            };
+            ui.label(
+                RichText::new(runtime)
+                    .size(13.5)
+                    .color(Color32::from_rgb(145, 218, 234)),
+            );
+            #[cfg(target_os = "linux")]
+            if self.options.steam_id.is_none() {
+                linux_options(ui, game, &mut self.options, &mut self.protons);
+            }
+            match &game.scripts {
+                Scripts::Unavailable => (),
+                Scripts::Html(index) => {
+                    metadata(ui, "Custom plugin loader", index.display());
+                    ui.label("The temporary bridge backs up this file on launch.");
+                }
+                Scripts::Rgss(p) => {
+                    ui.label("RGSS · Creates a temporary .rpgmcheats.bak beside the scripts file.");
+                    metadata(
+                        ui,
+                        "Scripts",
+                        format!(
+                            "{}{}",
+                            p.display(),
+                            if p.is_file() { "" } else { " (missing)" }
+                        ),
+                    );
+                }
+                Scripts::Packed(p) => {
+                    metadata(ui, "Packed scripts", p.display());
+                    ui.label("Live editing requires an unpacked project.");
+                }
+                Scripts::Plugins {
+                    registry,
+                    directory,
+                } => {
+                    metadata(ui, "Registry", registry.display());
+                    metadata(ui, "Plugins", directory.display());
+                }
+            }
+        } else if self.game.is_none() {
+            ui.weak("Choose a game executable or its containing folder.");
+        }
+        if let Some(session) = &self.session {
+            #[cfg(target_os = "android")]
+            if !session.connected() {
+                ui.label(&self.options.handoff);
+            }
+            ui.collapsing("Launch details", |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&session.launch_details)
+                            .size(12.5)
+                            .color(DETAIL_PATH),
+                    )
+                    .wrap(),
+                );
+            });
+        }
+        if self.session.is_none()
+            && let Some(game) = &self.game
+            && bridges::has_backup(game)
+        {
+            let warning = if self.message.is_empty() {
+                "Bridge backup found. Close the game before recovery."
+            } else {
+                &self.message
+            };
+            status_banner(ui, warning);
+            if ui.button("Restore Clean Backup")
+                    .on_hover_text("Restore the original game file and clean the bridge. Unexpected edits are saved beside it as .before-recovery.")
+                    .clicked()
+                {
+                    self.message = match bridges::restore_backup(game) {
+                        Ok(()) => "Backup restored and bridge cleaned. Ready to launch.".into(),
+                        Err(e) => format!("Backup recovery failed: {e}"),
+                    };
+                }
+        } else if !self.message.is_empty() {
+            status_banner(ui, &self.message);
+        }
+    }
+
+    fn ready(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            true
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.scanning.is_none()
+        }
+    }
+
+    fn disconnect(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        {
+            self.wrapped_game = false;
+        }
+        if let Some(mut session) = self.session.take() {
+            self.message = session.disconnect().unwrap_or_else(|e| e.to_string());
+            eprintln!("{}", self.message);
+            self.message
+                .push_str(&format!("\n{}", session.launch_details));
+        }
+        self.draft = None;
+        *self.state.lock().unwrap() = Default::default();
+    }
+
+    fn editor(&mut self, ui: &mut Ui) {
+        let Some(game) = &self.game else { return };
+        let preview = match game.engine {
+            EngineKind::RpgMaker(_) => None,
+            EngineKind::RenPy => Some((["Store variables", "Persistent data"], 2)),
+            EngineKind::Unity(_) => Some((["Scene objects", "Components"], 3)),
+            EngineKind::Unreal => Some((["Actors", "Properties"], 4)),
+        };
+        if let Some((tabs, session)) = preview {
+            ui.horizontal_wrapped(|ui| {
+                for (i, title) in tabs.iter().enumerate() {
+                    ui.selectable_value(&mut self.preview_tab, i, *title);
+                }
+            });
+            ui.separator();
+            ui.weak(format!(
+                "{} · {} inspection is planned for Session {session}.",
+                game.engine.label(),
+                tabs[self.preview_tab]
+            ));
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (tab, title) in [
+                (Tab::Party, "Party & Gold"),
+                (Tab::Items, "Items"),
+                (Tab::Switches, "Switches"),
+                (Tab::Variables, "Variables"),
+            ] {
+                ui.selectable_value(&mut self.tab, tab, title);
+            }
+        });
+        ui.separator();
+        let Some(session) = self.session.as_ref().filter(|s| s.live()) else {
+            ui.weak("Launch a supported game and load a save to edit live values.");
+            return;
+        };
+        let mut send = |edit| {
+            self.message = session.send(edit).err().unwrap_or_default();
+        };
+        let mut state = self.state.lock().unwrap();
+        match self.tab {
+            Tab::Party => {
+                egui::ScrollArea::vertical()
+                    .id_salt("party")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong("Gold");
+                            if number(ui, &mut state.gold, "") {
+                                send(Edit::Gold { value: state.gold });
+                            }
+                        });
+                        ui.heading("Party");
+                        if state.actors.is_empty() {
+                            ui.weak("No party data loaded.");
+                        }
+                        let engine = game.engine.rpg_version();
+                        let xp = engine == Some(Engine::XP);
+                        let labels = match engine {
+                            Some(Engine::XP) => [
+                                "Max HP ", "Max SP ", "STR ", "DEX ", "INT ", "PDEF ", "AGI ",
+                                "ATK ",
+                            ],
+                            Some(Engine::VX) => {
+                                ["Max HP ", "Max MP ", "ATK ", "DEF ", "SPI ", "", "AGI ", ""]
+                            }
+                            _ => [
+                                "Max HP ", "Max MP ", "ATK ", "DEF ", "MAT ", "MDF ", "AGI ",
+                                "LUK ",
+                            ],
+                        };
+                        for (id, actor) in &mut state.actors {
+                            ui.push_id(id, |ui| {
+                                ui.label(format!(
+                                    "#{id}  {}",
+                                    self.translator.display_with_original(&actor.name)
+                                ))
+                                .on_hover_text(&actor.name);
+                                ui.horizontal_wrapped(|ui| {
+                                    for (field, n) in [
+                                        ("level", &mut actor.level),
+                                        ("hp", &mut actor.hp),
+                                        ("mp", &mut actor.mp),
+                                    ] {
+                                        let label = if xp && field == "mp" {
+                                            "SP".into()
+                                        } else {
+                                            field.to_uppercase()
+                                        };
+                                        if number(ui, n, &format!("{label} ")) {
+                                            send(Edit::Actor {
+                                                id: *id,
+                                                field,
+                                                value: u64::from(*n),
+                                            });
+                                        }
+                                    }
+                                    if number(ui, &mut actor.exp, "EXP ") {
+                                        send(Edit::Actor {
+                                            id: *id,
+                                            field: "exp",
+                                            value: actor.exp,
+                                        });
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    for (index, label) in labels.iter().enumerate() {
+                                        if label.is_empty() {
+                                            continue;
+                                        }
+                                        let value = &mut actor.stats[index];
+                                        if xp && matches!(index, 5 | 7) {
+                                            ui.label(format!("{label}{value}"));
+                                            continue;
+                                        }
+                                        if number(ui, value, label) {
+                                            send(Edit::Stat {
+                                                id: *id,
+                                                index,
+                                                value: *value,
+                                            });
+                                        }
+                                    }
+                                });
+                                ui.separator();
+                            });
+                        }
+                    });
+            }
+            Tab::Items => rows(
+                ui,
+                self.tab,
+                &mut self.filters[0],
+                &self.translator,
+                &mut state.items,
+                |ui, id, n| {
+                    if number(ui, n, "Quantity ") {
+                        send(Edit::Item { id, value: *n });
+                    }
+                },
+            ),
+            Tab::Switches => rows(
+                ui,
+                self.tab,
+                &mut self.filters[1],
+                &self.translator,
+                &mut state.switches,
+                |ui, id, on| {
+                    if ui.checkbox(on, "Enabled").changed() {
+                        send(Edit::Switch { id, value: *on });
+                    }
+                },
+            ),
+            Tab::Variables => rows(
+                ui,
+                self.tab,
+                &mut self.filters[2],
+                &self.translator,
+                &mut state.variables,
+                |ui, id, value| {
+                    if let Some((_, text)) = self.draft.as_mut().filter(|(key, _)| *key == id) {
+                        ui.add(
+                            egui::TextEdit::singleline(text)
+                                .desired_width((ui.available_width() - 150.).clamp(60., 160.)),
+                        );
+                        let parsed = serde_json::from_str(text);
+                        if ui
+                            .add_enabled(parsed.is_ok(), egui::Button::new("Apply"))
+                            .clicked()
+                        {
+                            send(Edit::Variable {
+                                id,
+                                value: parsed.unwrap(),
+                            });
+                            self.draft = None;
+                        } else if ui.button("Cancel").clicked() {
+                            self.draft = None;
+                        } else if parsed.is_err() {
+                            ui.colored_label(Color32::LIGHT_YELLOW, "!")
+                                .on_hover_text("Enter valid JSON");
+                        }
+                    } else {
+                        if ui.button("Edit JSON").clicked() {
+                            self.draft = Some((id, value.to_string()));
+                        }
+                        ui.add(
+                            egui::Label::new(RichText::new(value.to_string()).monospace())
+                                .truncate(),
+                        );
+                    }
+                },
+            ),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_options(
+    ui: &mut Ui,
+    game: &Game,
+    options: &mut bridges::LaunchOptions,
+    protons: &mut Vec<PathBuf>,
+) {
+    use bridges::Runner;
+    const SPEED: &str = "SPEEDHACK_SPEED=4 SPEEDHACK_TOGGLE=1 SPEEDHACK_KEYS=page_down %command%";
+    if matches!(game.runtime(), Some(Runtime::WineOrProton { .. })) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Runner");
+            egui::ComboBox::from_id_salt("linux-runner")
+                .selected_text(options.runner.label())
+                .width(255.)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut options.runner, Runner::Auto, "Automatic");
+                    ui.selectable_value(&mut options.runner, Runner::Wine, "Wine");
+                    for script in protons.iter() {
+                        let runner = Runner::Proton(script.clone());
+                        let label = runner.label();
+                        ui.selectable_value(&mut options.runner, runner, label)
+                            .on_hover_text(script.display().to_string());
+                    }
+                });
+            if ui.button("Browse Proton…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Select the proton executable")
+                    .pick_file()
+            {
+                if !protons.contains(&path) {
+                    protons.push(path.clone());
+                }
+                options.runner = Runner::Proton(path);
+            }
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Launch options");
+        if ui
+            .add_enabled(
+                options.text.is_empty(),
+                egui::Button::new("4× SpeedHack preset"),
+            )
+            .on_hover_text("Requires a SpeedHack-enabled Proton build. Toggle with Page Down.")
+            .clicked()
+        {
+            options.text = SPEED.into();
+        }
+        if !options.text.is_empty() && ui.button("Clear").clicked() {
+            options.text.clear();
+        }
+    });
+    ui.add(
+        egui::TextEdit::singleline(&mut options.text)
+            .desired_width(f32::INFINITY)
+            .hint_text("NAME=value %command% --game-argument"),
+    );
+}
+
+fn number(ui: &mut Ui, value: &mut impl egui::emath::Numeric, label: &str) -> bool {
+    ui.add(
+        egui::DragValue::new(value)
+            .prefix(label)
+            .range(0..=9_007_199_254_740_991u64),
+    )
+    .changed()
+}
+
+fn rows<T>(
+    ui: &mut Ui,
+    tab: Tab,
+    filter: &mut Filter,
+    translator: &Translator,
+    values: &mut BTreeMap<u32, Named<T>>,
+    mut edit: impl FnMut(&mut Ui, u32, &mut T),
+) {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        let width = (ui.available_width() - 230.).max(140.);
+        changed |= ui
+            .add(
+                egui::TextEdit::singleline(&mut filter.query)
+                    .id_salt(("search", tab))
+                    .desired_width(width)
+                    .hint_text("Search by ID, original or English name"),
+            )
+            .changed();
+        changed |= ui
+            .checkbox(&mut filter.hide_unnamed, "Hide Empty / Unnamed")
+            .on_hover_text("Hide blank labels. Zero quantities and off switches remain editable.")
+            .changed();
+    });
+    let needle = filter.query.trim().to_lowercase();
+    let mut keys = Vec::with_capacity(values.len());
+    for (&id, entry) in values.iter() {
+        let translated = if needle.is_empty() {
+            None
+        } else {
+            translator.english(&entry.name)
+        };
+        if matches(id, &entry.name, translated, &needle, filter.hide_unnamed) {
+            keys.push(id);
+        }
+    }
+    ui.weak(format!("{} of {} entries", keys.len(), values.len()));
+    let mut scroll = egui::ScrollArea::vertical().id_salt(tab);
+    if changed {
+        scroll = scroll.vertical_scroll_offset(0.);
+    }
+    let stacked = tab == Tab::Variables && ui.available_width() < 480.;
+    let height = if stacked { 64. } else { 32. };
+    scroll.show_rows(ui, height, keys.len(), |ui, range| {
+        for &id in &keys[range] {
+            let entry = values.get_mut(&id).unwrap();
+            ui.push_id((tab, id), |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(32.);
+                    ui.monospace(format!("#{id:04}"));
+                    let name = translator.display_with_original(&entry.name);
+                    let width = if stacked {
+                        ui.available_width()
+                    } else {
+                        (ui.available_width() - if tab == Tab::Variables { 300. } else { 160. })
+                            .max(48.)
+                    };
+                    ui.add_sized([width, 32.], egui::Label::new(&name).truncate())
+                        .on_hover_text(&entry.name);
+                    if !stacked {
+                        edit(ui, id, &mut entry.value);
+                    }
+                });
+                if stacked {
+                    ui.horizontal(|ui| edit(ui, id, &mut entry.value));
+                }
+            });
+        }
+    });
+}
+
+#[cfg(not(target_os = "android"))]
+fn scan() -> std::sync::mpsc::Receiver<Vec<crate::steam::App>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::steam::scan());
+    });
+    rx
+}
+
+impl eframe::App for Trainer {
+    #[cfg(not(target_os = "android"))]
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.overlay.is_overlay() {
+            Color32::TRANSPARENT.to_normalized_gamma_f32()
+        } else {
+            rgba(BG_BASE, alpha_from_pct(self.opacity_pct)).to_normalized_gamma_f32()
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.overlay.input(ctx, raw);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(not(target_os = "android"))]
+        if let Some(rx) = &self.scanning {
+            match rx.try_recv() {
+                Ok(apps) => {
+                    self.steam = apps;
+                    // Refresh must never replace a direct runner with Steam.
+                    self.options.steam_id = self.options.steam_id.filter(|id| {
+                        self.steam.iter().any(|a| {
+                            a.id == *id && self.game.as_ref().is_some_and(|g| g.root == a.root)
+                        })
+                    });
+                    self.scanning = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.message = "Steam scan failed".into();
+                    self.scanning = None;
+                }
+                Err(_) => {}
+            }
+        }
+        if self.session.as_ref().is_some_and(Session::finished) {
+            #[cfg(not(target_os = "android"))]
+            if self.wrapped_game {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            self.disconnect();
+        }
+        #[cfg(target_os = "android")]
+        if self.mobile.collapsed(ctx, self.session.as_ref()) {
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        self.overlay.update(
+            ctx,
+            self.wrapped_game || self.session.as_ref().is_some_and(Session::connected),
+            self.session.as_ref().is_some_and(Session::toggle),
+        );
+        let alpha = alpha_from_pct(self.opacity_pct);
+        let panel_fill = rgba(PANEL_BASE, alpha.saturating_add(15));
+        #[cfg(target_os = "android")]
+        let frame_fill = rgba(BG_BASE, 255);
+        #[cfg(not(target_os = "android"))]
+        let frame_fill = if self.overlay.is_overlay() {
+            rgba(BG_BASE, alpha)
+        } else {
+            rgba(BG_BASE, 255)
+        };
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.style())
+                    .fill(frame_fill)
+                    .inner_margin(if ctx.screen_rect().width() < 600. { 8 } else { 20 }),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8., 7.);
+                ui.spacing_mut().button_padding = egui::vec2(10., 6.);
+                egui::Frame::new().fill(Color32::from_rgb(103, 31, 24)).inner_margin(8).corner_radius(6).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(WARNING).strong().color(Color32::WHITE)).wrap());
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading("UniversalCheats");
+                    ui.checkbox(&mut self.translator.enabled, "Translate to English")
+                        .on_hover_text("100% offline built-in RPG glossary + local MarianMT (downloads ja/zh/ko model once on first use).");
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        if ui
+                            .selectable_label(self.overlay.is_overlay(), "Overlay Mode")
+                            .on_hover_text("Borderless translucent always-on-top overlay (PageUp / View+A)")
+                            .clicked()
+                        {
+                            self.overlay.toggle_overlay_mode(ctx);
+                        }
+                        let slider = egui::Slider::new(&mut self.opacity_pct, 50.0..=100.0)
+                            .fixed_decimals(0)
+                            .suffix("%")
+                            .text("Opacity");
+                        if ui.add(slider).changed() {
+                            apply_theme(ctx, alpha_from_pct(self.opacity_pct));
+                        }
+                    }
+                    ui.colored_label(
+                        MINT,
+                        self.session
+                            .as_ref()
+                            .map(Session::status)
+                            .unwrap_or_else(|| "Offline".into()),
+                    );
+                });
+                let live = self.session.as_ref().is_some_and(Session::live);
+                self.translator.update(live.then_some(&self.state));
+                if self.translator.enabled && !self.translator.status.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(&self.translator.status);
+                        if let Some(progress) = self.translator.progress {
+                            ui.add(
+                                egui::ProgressBar::new(progress)
+                                    .desired_width(180.)
+                                    .show_percentage(),
+                            );
+                        }
+                    });
+                }
+                let width = ui.available_width();
+                let mut panel = |ui: &mut Ui| {
+                    ui.set_width(width);
+                    egui::Frame::new()
+                        .fill(panel_fill)
+                        .inner_margin(16)
+                        .corner_radius(10)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            self.game_panel(ui);
+                        });
+                    self.editor(ui);
+                };
+                if live {
+                    panel(ui);
+                } else {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, panel);
+                }
+            });
+    }
+}
+
+#[test]
+fn match_ids_names_and_empty_labels() {
+    let hit = |q: &str| {
+        matches(
+            42,
+            "薬草 Élite",
+            Some("Healing Herb"),
+            &q.to_lowercase(),
+            false,
+        )
+    };
+    for q in ["0042", "#42", "薬", "ÉLITE", "hErB"] {
+        assert!(hit(q));
+    }
+    assert!(!hit("#4"));
+    assert!(!hit("sword"));
+    assert!(!matches(1, " \t", None, "", true));
+    assert!(matches(1, "", None, "1", false));
+}

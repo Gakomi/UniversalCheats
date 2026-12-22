@@ -1,0 +1,311 @@
+use crate::detector::{Engine, Game};
+use std::{
+    env, fs, io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub enum Runner {
+    #[default]
+    Auto,
+    Wine,
+    Proton(PathBuf),
+}
+
+impl Runner {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Auto => "Automatic".into(),
+            Self::Wine => "Wine".into(),
+            Self::Proton(p) => p
+                .parent()
+                .and_then(Path::file_name)
+                .unwrap_or(p.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+}
+
+fn executable(p: &Path) -> bool {
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn steam_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<_> = env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH")
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        roots.extend(
+            [
+                ".local/share/Steam",
+                ".steam/steam",
+                ".var/app/com.valvesoftware.Steam/data/Steam",
+            ]
+            .map(|p| home.join(p)),
+        );
+    }
+    roots
+}
+
+pub fn proton_scripts(game: &Game) -> Vec<PathBuf> {
+    let mut locations = Vec::new();
+    for steam in steam_roots() {
+        locations.push(steam.join("steamapps/common"));
+        locations.push(steam.join("compatibilitytools.d"));
+    }
+    if let Some(apps) = game.root.ancestors().find(|p| p.ends_with("steamapps")) {
+        locations.push(apps.join("common"));
+    }
+    let mut scripts: Vec<_> = locations
+        .iter()
+        .flat_map(|p| fs::read_dir(p).into_iter().flatten().flatten())
+        .filter(|entry| {
+            entry
+                .path()
+                .parent()
+                .is_some_and(|p| p.ends_with("compatibilitytools.d"))
+                || entry.file_name().to_string_lossy().starts_with("Proton ")
+        })
+        .map(|entry| entry.path().join("proton"))
+        .chain(env::var_os("UNIVERSALCHEATS_PROTON").map(PathBuf::from))
+        .filter(|p| executable(p))
+        .filter_map(|p| p.canonicalize().ok())
+        .collect();
+    scripts.sort();
+    scripts.dedup();
+    scripts
+}
+
+// Fullscreen NW.js can stop delivering mouse buttons on KWin/XWayland.
+// Keep both display sockets available; let Proton select its Wayland driver.
+fn prefer_wayland(engine: Engine, text: &str, get: impl Fn(&str) -> Option<String>) -> bool {
+    if !matches!(engine, Engine::MV | Engine::MZ)
+        || get("WAYLAND_DISPLAY").is_none_or(|s| s.is_empty())
+        || !get("XDG_CURRENT_DESKTOP")
+            .is_some_and(|s| s.split(':').any(|d| d.eq_ignore_ascii_case("KDE")))
+    {
+        return false;
+    }
+    let keys = [
+        "PROTON_ENABLE_WAYLAND",
+        "PROTON_USE_WAYLAND",
+        "WINE_GRAPHICS_DRIVER",
+    ];
+    !keys.iter().any(|key| get(key).is_some())
+        && !shlex::split(text)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|word| *word != "%command%")
+            .any(|word| {
+                word.split_once('=').is_some_and(|(key, _)| {
+                    keys.contains(&key) || matches!(key, "DISPLAY" | "WAYLAND_DISPLAY")
+                })
+            })
+}
+
+fn supports_wayland(script: &Path) -> bool {
+    fs::read_to_string(script).is_ok_and(|s| s.contains("PROTON_ENABLE_WAYLAND"))
+}
+
+fn proton(script: &Path, wayland: bool) -> io::Result<Command> {
+    if !executable(script) {
+        return Err(io::Error::other(format!(
+            "Missing or non-executable Proton script: {}",
+            script.display()
+        )));
+    }
+    let mut cmd = Command::new(script.canonicalize()?);
+    let source = fs::read_to_string(script).unwrap_or_default();
+    if wayland && source.contains("PROTON_ENABLE_WAYLAND") {
+        cmd.env("PROTON_ENABLE_WAYLAND", "1");
+    }
+    cmd.arg(if source.contains("waitforexitandrun") {
+        "waitforexitandrun"
+    } else {
+        "run"
+    });
+    Ok(cmd)
+}
+
+// Resolve after applying launch options, before switching to the game's cwd.
+pub(super) fn configure_proton(cmd: &mut Command, root: &Path) -> io::Result<()> {
+    const CLIENT: &str = "STEAM_COMPAT_CLIENT_INSTALL_PATH";
+    const DATA: &str = "STEAM_COMPAT_DATA_PATH";
+    let configured = |key: &str| {
+        cmd.get_envs()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v.map(PathBuf::from))
+            .or_else(|| {
+                env::var_os(key)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+    };
+    let steam = configured(CLIENT)
+        .or_else(|| steam_roots().into_iter().find(|p| p.is_dir()))
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "Steam not found. Set {CLIENT} to the Steam installation directory."
+            ))
+        })?;
+    if !steam.is_dir() {
+        return Err(io::Error::other(format!(
+            "{CLIENT} is not a directory: {}",
+            steam.display()
+        )));
+    }
+    let prefix = configured(DATA)
+        .or_else(|| dirs::home_dir().map(|p| p.join(".local/share/UniversalCheats/compatdata")))
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::other(format!("Set {DATA} to a writable directory.")))?;
+    let prefix = std::path::absolute(&prefix)?;
+    // GE's protonfixes otherwise guesses an AppID from digits in the prefix
+    // path, crashing on paths like ~/.local/share/UniversalCheats/compatdata.
+    if configured("SteamAppId").is_none() && configured("SteamGameId").is_none() {
+        let id = fs::read_to_string(root.join("steam_appid.txt"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or_default();
+        cmd.env("SteamAppId", id.to_string());
+    }
+    fs::create_dir_all(&prefix)
+        .and_then(|_| tempfile::NamedTempFile::new_in(&prefix))
+        .map_err(|e| {
+            io::Error::other(format!("{DATA} {} is not writable: {e}", prefix.display()))
+        })?;
+    cmd.env(CLIENT, std::path::absolute(steam)?)
+        .env(DATA, prefix);
+    Ok(())
+}
+
+pub(super) fn windows_command(
+    game: &Game,
+    options: &super::LaunchOptions,
+    steam_library: bool,
+) -> io::Result<Command> {
+    let wayland = game
+        .engine
+        .rpg_version()
+        .is_some_and(|version| prefer_wayland(version, &options.text, |key| env::var(key).ok()));
+    if let Runner::Proton(script) = &options.runner {
+        return proton(script, wayland);
+    }
+    let wine = env::var_os("PATH").and_then(|path| {
+        env::split_paths(&path)
+            .flat_map(|dir| [dir.join("wine"), dir.join("wine64")])
+            .find(|p| executable(p))
+    });
+    if matches!(options.runner, Runner::Auto) {
+        if let Some(script) = env::var_os("UNIVERSALCHEATS_PROTON") {
+            return proton(Path::new(&script), wayland);
+        }
+        if steam_library || wine.is_none() {
+            let scripts = proton_scripts(game);
+            if let Some(script) = scripts.iter().max_by_key(|p| {
+                let native = wayland && supports_wayland(p);
+                let ge = p
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|s| s.to_string_lossy().starts_with("GE-Proton"));
+                (
+                    native,
+                    native && ge,
+                    p.ancestors().any(|a| a.ends_with("steamapps/common")),
+                )
+            }) {
+                return proton(script, wayland);
+            }
+        }
+    }
+    wine.map(Command::new).ok_or_else(|| {
+        io::Error::other("Wine was not found. Install Wine or select a Proton script.")
+    })
+}
+
+// Keep the runner and game path as native arguments, including spaces and Unicode.
+// %command% separates environment assignments from arguments. No shell is run.
+pub(super) fn apply_options(cmd: &mut Command, text: &str) -> io::Result<()> {
+    let words = shlex::split(text).ok_or_else(|| {
+        io::Error::other("Launch options contain unmatched quotes or a trailing escape.")
+    })?;
+    let mut after = false;
+    for word in &words {
+        if word == "%command%" {
+            if after {
+                return Err(io::Error::other("Use %command% only once."));
+            }
+            after = true;
+        } else if after {
+            cmd.arg(word);
+        } else {
+            let (key, value) = word.split_once('=').ok_or_else(|| {
+                io::Error::other("Use NAME=value before %command% and game arguments after it.")
+            })?;
+            if key.is_empty()
+                || !key.bytes().enumerate().all(|(i, b)| {
+                    b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                })
+            {
+                return Err(io::Error::other(format!(
+                    "Invalid environment variable name: {key}"
+                )));
+            }
+            cmd.env(key, value);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wayland_focus_defaults_respect_display_overrides() {
+    let kde = |key: &str| match key {
+        "WAYLAND_DISPLAY" => Some("wayland-1".into()),
+        "XDG_CURRENT_DESKTOP" => Some("KDE".into()),
+        _ => None,
+    };
+    assert!(prefer_wayland(
+        Engine::MV,
+        "SPEEDHACK_SPEED=4 %command%",
+        kde
+    ));
+    assert!(prefer_wayland(Engine::MZ, "", kde));
+    assert!(!prefer_wayland(Engine::VXAce, "", kde));
+    assert!(!prefer_wayland(Engine::MV, "", |_| None));
+    assert!(!prefer_wayland(Engine::MV, "", |k| kde(k)
+        .or_else(|| (k == "PROTON_USE_WAYLAND").then(|| "0".into()))));
+    for opt in [
+        "PROTON_ENABLE_WAYLAND=0",
+        "WINE_GRAPHICS_DRIVER=x11",
+        "WAYLAND_DISPLAY=''",
+        "DISPLAY=:1",
+    ] {
+        assert!(!prefer_wayland(Engine::MV, opt, kde));
+    }
+}
+
+#[test]
+fn launch_options_preserve_command_and_quotes() {
+    let mut cmd = Command::new("/test/GE Proton/proton");
+    cmd.args(["run", "/test/ゲーム (V1.01)/ゲーム.exe"]);
+    apply_options(&mut cmd, r#"SPEEDHACK_SPEED=4 SPEEDHACK_TOGGLE=1 SPEEDHACK_KEYS=page_down FLAG="a b" %command% --title "A B""#).unwrap();
+    assert_eq!(
+        cmd.get_args().collect::<Vec<_>>(),
+        ["run", "/test/ゲーム (V1.01)/ゲーム.exe", "--title", "A B"]
+    );
+    let vars: std::collections::BTreeMap<_, _> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+        .collect();
+    assert_eq!(vars["SPEEDHACK_SPEED"], "4");
+    assert_eq!(vars["SPEEDHACK_TOGGLE"], "1");
+    assert_eq!(vars["SPEEDHACK_KEYS"], "page_down");
+    assert_eq!(vars["FLAG"], "a b");
+    for bad in ["bad option", "A='", "1a=1", "%command% %command%"] {
+        assert!(apply_options(&mut cmd, bad).is_err());
+    }
+}
