@@ -137,6 +137,8 @@ pub enum PadCombo {
     BumpersView,
     Sticks,
     ViewStart,
+    #[cfg(not(target_os = "android"))]
+    Custom([Option<crate::gamepad::Control>; 3]),
     Disabled,
 }
 
@@ -151,8 +153,16 @@ impl PadCombo {
         Self::Disabled,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
+            Self::Custom(keys) => {
+                return keys
+                    .into_iter()
+                    .flatten()
+                    .map(|k| k.label())
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+            }
             Self::ViewAOrBumpersView => "View + A or L1 + R1 + View",
             Self::ViewA => "View + A",
             Self::BumpersView => "L1 + R1 + View",
@@ -160,6 +170,7 @@ impl PadCombo {
             Self::ViewStart => "View + Start",
             Self::Disabled => "Disabled",
         }
+        .into()
     }
 }
 

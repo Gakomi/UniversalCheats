@@ -1,6 +1,7 @@
 use crate::config::{AppSettings, PadCombo, SharedSettings, ToggleKey};
+use crate::gamepad::{Capture, Control, Pads, custom_matches};
 use eframe::egui::{self, Event, Key, Modifiers, RawInput, ViewportCommand as Cmd, WindowLevel};
-use gilrs::{Button, EventType, Gilrs};
+use gilrs::{Button, Gilrs};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use std::time::{Duration, Instant};
 
@@ -96,7 +97,7 @@ fn combos(combo: PadCombo) -> &'static [&'static [Button]] {
         PadCombo::BumpersView => &[&[LeftTrigger, RightTrigger, Select]],
         PadCombo::Sticks => &[&[LeftThumb, RightThumb]],
         PadCombo::ViewStart => &[&[Select, Start]],
-        PadCombo::Disabled => &[],
+        PadCombo::Disabled | PadCombo::Custom(_) => &[],
     }
 }
 
@@ -142,9 +143,12 @@ impl KeyState {
 }
 
 pub struct Overlay {
+    gamescope: bool,
+    pads: Pads,
+    pad_error: Option<String>,
     pad: Option<Gilrs>,
     #[cfg(target_os = "linux")]
-    pad_init: std::sync::mpsc::Receiver<Gilrs>,
+    pad_init: std::sync::mpsc::Receiver<Result<Gilrs, String>>,
     settings: SharedSettings,
     saved: AppSettings,
     save_error: Option<String>,
@@ -174,13 +178,13 @@ impl Overlay {
         #[cfg(target_os = "linux")]
         let (tx, pad_init) = std::sync::mpsc::channel();
         #[cfg(target_os = "linux")]
-        std::thread::spawn(move || match Gilrs::new() {
-            Ok(pad) => {
-                let _ = tx.send(pad);
-            }
-            Err(e) => eprintln!("Controller support unavailable: {e}"),
+        std::thread::spawn(move || {
+            let _ = tx.send(Gilrs::new().map_err(|e| e.to_string()));
         });
         let mut overlay = Self {
+            gamescope: *crate::GAMESCOPE,
+            pads: Pads::default(),
+            pad_error: None,
             #[cfg(target_os = "linux")]
             pad_init,
             #[cfg(target_os = "linux")]
@@ -286,6 +290,32 @@ impl Overlay {
     }
 
     pub fn input(&mut self, ctx: &egui::Context, raw: &mut RawInput) {
+        // A Steam menu switch can restore the window without a toggle event.
+        if self.gamescope
+            && self.hidden
+            && !self.initial_hide
+            && raw
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::WindowFocused(true)))
+            && raw.viewport().minimized != Some(true)
+        {
+            self.visible(ctx, true);
+        }
+        if self.pads.capture.is_some()
+            && raw.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        {
+            self.pads.capture = None;
+        }
         if self.capturing {
             self.capture(raw);
         }
@@ -301,7 +331,7 @@ impl Overlay {
                 } if Some(*key) == toggle_key
             )
         });
-        self.toggle |= local;
+        self.toggle |= local && self.pads.capture.is_none();
         self.poll(Some((ctx, raw)));
     }
 
@@ -325,7 +355,6 @@ impl Overlay {
 
     fn poll(&mut self, mut input: Option<(&egui::Context, &mut RawInput)>) {
         use Button::*;
-        let combo = self.settings().toggle_pad;
         let id = self.hotkey.as_ref().map(|(_, key)| key.id());
         // Drain every event; one may belong to a shortcut that was just replaced.
         let mut pressed = false;
@@ -345,28 +374,59 @@ impl Overlay {
         if pressed && self.capturing {
             // The system swallowed the key that is already bound. Keep it.
             self.capturing = false;
-        } else {
+        } else if self.pads.capture.is_none() {
             self.toggle |= pressed;
         }
         #[cfg(target_os = "linux")]
-        if self.pad.is_none() {
-            self.pad = self.pad_init.try_recv().ok();
+        if self.pad.is_none()
+            && let Ok(result) = self.pad_init.try_recv()
+        {
+            match result {
+                Ok(pad) => self.pad = Some(pad),
+                Err(e) => self.pad_error = Some(e),
+            }
         }
+        if self
+            .pads
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.remaining().is_zero())
+            && let Some(binding) = self.pads.capture.take().and_then(|c| c.binding())
+        {
+            self.settings.lock().unwrap().toggle_pad = binding;
+            self.last = Some(Instant::now());
+        }
+        let combo = self.settings().toggle_pad;
         let Some(pad) = &mut self.pad else { return };
         while let Some(event) = pad.next_event() {
-            let EventType::ButtonPressed(button, _) = event.event else {
+            let Some((key_down, held)) = self.pads.event(event.id.into(), event.event) else {
                 continue;
             };
-            let gamepad = pad.gamepad(event.id);
-            if chord(combo, button, |b| gamepad.is_pressed(b)) {
+            let matches = match combo {
+                PadCombo::Custom(keys) => custom_matches(keys, held),
+                _ => matches!(key_down, Control::Button(b)
+                    if chord(combo, b, |k| held.contains(&Control::Button(k)))),
+            };
+            if self.active && matches {
                 self.toggle = true;
                 continue;
             }
+            let Control::Button(button) = key_down else {
+                continue;
+            };
             let Some((ctx, raw)) = input.as_mut() else {
                 continue;
             };
-            if self.hidden || !raw.focused || gamepad.is_pressed(Select) {
+            if self.hidden
+                || (!raw.focused && !self.gamescope)
+                || held.contains(&Control::Button(Select))
+            {
                 continue;
+            }
+            // egui checks RawInput::focused for focus rings and text editing.
+            // Gamescope may leave keyboard focus with the game during pad input.
+            if self.gamescope {
+                raw.focused = true;
             }
             if self.keyboard.is_some() && matches!(button, East | West | Start) {
                 self.keyboard = None;
@@ -403,6 +463,7 @@ impl Overlay {
     fn visible(&mut self, ctx: &egui::Context, visible: bool) {
         self.hidden = !visible;
         self.capturing = false;
+        self.pads.capture = None;
         self.keyboard = None;
         self.focus_next = visible;
         ctx.send_viewport_cmd(Cmd::WindowLevel(if visible && self.active {
@@ -411,7 +472,7 @@ impl Overlay {
             WindowLevel::Normal
         }));
         if !visible {
-            ctx.send_viewport_cmd(Cmd::Visible(false));
+            ctx.send_viewport_cmd(background_command(self.gamescope));
             return;
         }
         ctx.send_viewport_cmd(Cmd::Decorations(!self.active));
@@ -452,15 +513,17 @@ impl Overlay {
         if std::mem::take(&mut self.initial_hide) {
             self.visible(ctx, false);
         }
-        if self.focus_next {
+        if self.focus_next && (!connected || self.active) {
             self.focus_next = false;
+            show_cursor(ctx);
             if self.active {
                 ctx.send_viewport_cmd(Cmd::WindowLevel(WindowLevel::AlwaysOnTop));
             }
             ctx.send_viewport_cmd(Cmd::Maximized(true));
             ctx.send_viewport_cmd(Cmd::Focus);
         }
-        let toggle = std::mem::take(&mut self.toggle) || bridge_toggle != self.bridge_toggle;
+        let toggle = (std::mem::take(&mut self.toggle) || bridge_toggle != self.bridge_toggle)
+            && self.pads.capture.is_none();
         self.bridge_toggle = bridge_toggle;
         if connected != self.active && !self.manual {
             self.active = connected;
@@ -496,6 +559,9 @@ impl Overlay {
     }
 
     fn register_hotkey(key: ToggleKey) -> Option<(GlobalHotKeyManager, HotKey)> {
+        if cfg!(test) {
+            return None;
+        }
         #[cfg(target_os = "linux")]
         if !*crate::USE_X11 {
             return None;
@@ -510,6 +576,10 @@ impl Overlay {
     }
 
     fn can_hide(&self) -> bool {
+        // Gamescope can also restore a minimized trainer from the Steam menu.
+        if self.gamescope {
+            return true;
+        }
         #[cfg(target_os = "linux")]
         if !*crate::USE_X11 {
             return false;
@@ -533,6 +603,11 @@ impl Overlay {
         } else {
             ui.weak("Overlay unavailable · switch windows manually");
         }
+    }
+
+    pub fn cancel_capture(&mut self) {
+        self.capturing = false;
+        self.pads.capture = None;
     }
 
     pub fn settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -559,6 +634,7 @@ impl Overlay {
                 .clicked()
             {
                 self.capturing = !self.capturing;
+                self.pads.capture = None;
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -568,10 +644,50 @@ impl Overlay {
                 .selected_text(next.toggle_pad.label())
                 .show_ui(ui, |ui| {
                     for combo in PadCombo::ALL {
-                        ui.selectable_value(&mut next.toggle_pad, combo, combo.label());
+                        if ui
+                            .selectable_value(&mut next.toggle_pad, combo, combo.label())
+                            .clicked()
+                        {
+                            self.pads.capture = None;
+                        }
                     }
                 });
+            let label = self.pads.capture.as_ref().map_or_else(
+                || "Press Controller Button(s) to Bind…".to_owned(),
+                |record| {
+                    let keys = record
+                        .binding()
+                        .map_or_else(|| "Hold 1–3 buttons".into(), |combo| combo.label());
+                    format!("{keys} · {:.1}s · Cancel", record.remaining().as_secs_f32())
+                },
+            );
+            if ui
+                .selectable_label(self.pads.capture.is_some(), label)
+                .clicked()
+            {
+                self.capturing = false;
+                self.pads.capture = if self.pads.capture.is_some() {
+                    None
+                } else {
+                    Some(Capture::new())
+                };
+            }
         });
+        if let Some(e) = &self.pad_error {
+            ui.weak(format!("Controller input unavailable: {e}"));
+        } else if let Some(pad) = &self.pad {
+            let names = pad
+                .gamepads()
+                .map(|(id, p)| format!("#{id} {}", p.os_name()))
+                .collect::<Vec<_>>();
+            if names.is_empty() {
+                ui.weak("No controllers detected · Check Steam Input layout");
+            } else {
+                ui.weak(format!("Controllers: {}", names.join(" · ")));
+            }
+        } else {
+            ui.weak("Checking controllers…");
+        }
         ui.weak("While the overlay is active, this key is reserved and may not reach the game.");
         if self.active && self.hotkey.is_none() {
             ui.colored_label(
@@ -589,12 +705,26 @@ impl Overlay {
     }
 }
 
+fn background_command(gamescope: bool) -> Cmd {
+    if gamescope {
+        Cmd::Minimized(true)
+    } else {
+        Cmd::Visible(false)
+    }
+}
+
+pub fn show_cursor(ctx: &egui::Context) {
+    ctx.set_cursor_icon(egui::CursorIcon::Default);
+    ctx.send_viewport_cmd(Cmd::CursorVisible(true));
+}
+
 fn restore_window(ctx: &egui::Context) {
     // Let the compositor choose the usable area, including titlebar and panels.
     ctx.send_viewport_cmd(Cmd::Visible(true));
     ctx.send_viewport_cmd(Cmd::Minimized(false));
     ctx.send_viewport_cmd(Cmd::Maximized(true));
     ctx.send_viewport_cmd(Cmd::Focus);
+    show_cursor(ctx);
     ctx.request_repaint();
 }
 
@@ -609,9 +739,37 @@ fn restore_maximizes_without_forcing_geometry() {
             Cmd::Visible(true),
             Cmd::Minimized(false),
             Cmd::Maximized(true),
-            Cmd::Focus
+            Cmd::Focus,
+            Cmd::CursorVisible(true)
         ]
     ));
+}
+
+#[test]
+fn gamescope_minimizes_instead_of_unmapping() {
+    assert!(matches!(background_command(true), Cmd::Minimized(true)));
+    assert!(matches!(background_command(false), Cmd::Visible(false)));
+}
+
+#[test]
+fn connected_window_handoff_and_restore() {
+    let ctx = egui::Context::default();
+    let mut overlay = Overlay::new(false, SharedSettings::default());
+    overlay.gamescope = true;
+    let output = ctx.run(Default::default(), |ctx| overlay.update(ctx, true, false));
+    let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(commands.contains(&Cmd::WindowLevel(WindowLevel::Normal)));
+    assert!(commands.contains(&Cmd::Minimized(true)));
+    assert!(!commands.contains(&Cmd::Visible(false)));
+    assert!(!commands.contains(&Cmd::Focus));
+    overlay.toggle = true;
+    let output = ctx.run(Default::default(), |ctx| overlay.update(ctx, true, false));
+    let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(commands.contains(&Cmd::WindowLevel(WindowLevel::AlwaysOnTop)));
+    assert!(commands.contains(&Cmd::Minimized(false)));
+    assert!(commands.contains(&Cmd::Visible(true)));
+    assert!(commands.contains(&Cmd::Focus));
+    assert!(commands.contains(&Cmd::CursorVisible(true)));
 }
 
 #[test]

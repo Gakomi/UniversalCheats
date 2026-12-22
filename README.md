@@ -159,6 +159,8 @@ Open **Settings** in the top bar. Changes apply immediately, including during a 
 
 - **Keyboard toggle:** Pick `PageUp`, `PageDown`, `Home`, `End`, `Insert`, `Pause`, `Grave` (`` ` ``/`~`) or `F1`–`F12` from the list, or choose **Press Key to Bind…** and press the key. Escape cancels. `Pause` can only be picked from the list.
 - **Controller toggle:** Choose `View + A`, `L1 + R1 + View`, both of those (default), `L3 + R3`, `View + Start` or **Disabled**.
+- **Record a shortcut:** Select **Press Controller Button(s) to Bind…**, release the button used to select it, then hold one, two or three buttons together on one controller. The recorder displays the combination as you press it. After 2.5 seconds it saves the largest simultaneous combination and the top bar shows the new shortcut. Release all buttons before trying it. Click **Cancel** or press Escape to keep the previous binding. An empty recording or more than three buttons also leaves the previous binding unchanged.
+- **Extra buttons:** Settings lists the controllers visible to UniversalCheats. Steam Input may expose a virtual Xbox controller instead of the physical Deck. Guide and rear grips such as L4/R4 can only be recorded if Steam passes them through. Unmapped buttons appear with a numeric code. If Steam consumes a button, assign it a distinct gamepad output in the Steam Input layout or map a grip to the keyboard toggle. Avoid binding **A** alone if you use it to activate overlay controls.
 
 While the overlay is active, the trainer reserves the key system-wide where the platform allows it, so the game may not receive it. Pick a key the game does not use. Under native Wayland the system-wide key is unavailable; use a controller, or press the key in an RPG Maker MV/MZ game window.
 
@@ -249,7 +251,9 @@ cargo build --release --locked
 7. Toggle the overlay anytime with **`View + A`** or **`L1 + R1 + View`**, or the combination chosen in **Settings**.
 8. Use **Resume Game / Hide Overlay** (or press the combo again) to return cleanly to the game.
 
-> **Note:** Inside Gamescope (Steam Deck Gaming Mode), window visibility and global hotkeys are managed by the compositor. If a shortcut does not toggle the window in your configuration, you can switch between **UniversalCheats** and the game via the **`STEAM`** menu.
+**Gaming Mode:** When the game connects, UniversalCheats lowers and minimizes its window so Gamescope can focus the game. The overlay shortcut restores and raises the trainer. The interface switches to compact spacing below 1400 pixels wide, including the Deck's 1280×800 display.
+
+For trackpad navigation, choose a Steam Input layout with gamepad controls, set the right trackpad to **As Mouse** and assign a click to **Left Mouse Click**. A small white dot with a black outline marks the pointer in Gamescope even if the system cursor disappears. If no controller appears in **Settings**, check the layout for the Steam entry you launched and reconnect the controller. Use the **STEAM** menu to switch windows if the compositor intercepts your shortcut.
 
 ## Controller Controls Inside the Overlay
 

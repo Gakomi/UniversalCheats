@@ -7,12 +7,35 @@ mod config;
 mod detector;
 mod fonts;
 #[cfg(not(target_os = "android"))]
+mod gamepad;
+#[cfg(not(target_os = "android"))]
 mod overlay;
 mod state;
 #[cfg(not(target_os = "android"))]
 mod steam;
 mod translator;
 mod ui;
+
+#[cfg(not(target_os = "android"))]
+static GAMESCOPE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    cfg!(target_os = "linux") && gaming_mode(|key| std::env::var(key).ok())
+});
+
+#[cfg(not(target_os = "android"))]
+fn gaming_mode(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+        || ["SteamDeck", "SteamTenfoot"]
+            .iter()
+            .any(|key| get(key).as_deref() == Some("1"))
+}
+
+#[test]
+fn gaming_mode_flags() {
+    assert!(!gaming_mode(|k| (k == "SteamDeck").then(|| "0".into())));
+    for key in ["SteamDeck", "SteamTenfoot", "GAMESCOPE_WAYLAND_DISPLAY"] {
+        assert!(gaming_mode(|k| (k == key).then(|| "1".into())));
+    }
+}
 
 // A stale DISPLAY can coexist with a working Wayland socket. Check before
 // creating winit's event loop: it cannot be recreated after a failed attempt.
@@ -53,7 +76,7 @@ pub fn run(
         android_app: Some(app),
         #[cfg(not(target_os = "android"))]
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_visible(wrapped.is_none())
+            .with_visible(*GAMESCOPE || wrapped.is_none())
             .with_maximized(true)
             .with_transparent(true)
             .with_min_inner_size([480., 420.]),

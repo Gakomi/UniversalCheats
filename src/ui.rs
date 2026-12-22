@@ -127,6 +127,7 @@ fn matches(id: u32, name: &str, english: Option<&str>, needle: &str, hide_unname
 }
 
 pub struct Trainer {
+    compact: bool,
     #[cfg(target_os = "android")]
     mobile: crate::android_ui::Mobile,
     #[cfg(not(target_os = "android"))]
@@ -186,6 +187,7 @@ impl Trainer {
         #[cfg(not(target_os = "android"))]
         let start_hidden = wrapped.is_some();
         let trainer = Self {
+            compact: false,
             #[cfg(target_os = "android")]
             mobile: Default::default(),
             #[cfg(not(target_os = "android"))]
@@ -235,6 +237,8 @@ impl Trainer {
 
     pub fn install_style(&self, ctx: &egui::Context) {
         crate::fonts::install(ctx);
+        #[cfg(not(target_os = "android"))]
+        crate::overlay::show_cursor(ctx);
         apply_theme(ctx, alpha_from_pct(self.opacity_pct));
     }
 
@@ -329,7 +333,8 @@ impl Trainer {
     }
 
     fn game_panel(&mut self, ui: &mut Ui) {
-        if self.session.is_none() && ui.available_width() >= 740. {
+        // Keep enough room for the Proton picker and launch controls on each side.
+        if self.session.is_none() && ui.available_width() >= 1000. {
             ui.columns(2, |cols| {
                 self.picker(&mut cols[0]);
                 self.launch_controls(&mut cols[1]);
@@ -1097,7 +1102,7 @@ fn rows<T>(
 ) {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        let width = (ui.available_width() - 230.).max(140.);
+        let width = (ui.available_width() - 230.).clamp(140., 620.);
         changed |= ui
             .add(
                 egui::TextEdit::singleline(&mut filter.query)
@@ -1128,7 +1133,7 @@ fn rows<T>(
     if changed {
         scroll = scroll.vertical_scroll_offset(0.);
     }
-    let stacked = tab == Tab::Variables && ui.available_width() < 480.;
+    let stacked = tab == Tab::Variables && ui.available_width() < 560.;
     let height = if stacked { 64. } else { 32. };
     scroll.show_rows(ui, height, keys.len(), |ui, range| {
         for &id in &keys[range] {
@@ -1149,7 +1154,7 @@ fn rows<T>(
                     let width = if stacked {
                         ui.available_width()
                     } else {
-                        (ui.available_width() - if tab == Tab::Variables { 300. } else { 160. })
+                        (ui.available_width() - if tab == Tab::Variables { 340. } else { 190. })
                             .max(48.)
                     };
                     ui.add_sized([width, 32.], egui::Label::new(&name).truncate())
@@ -1191,6 +1196,24 @@ impl eframe::App for Trainer {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.render(ctx);
+    }
+}
+
+impl Trainer {
+    fn render(&mut self, ctx: &egui::Context) {
+        // Use physical width so changing the zoom cannot flip the breakpoint.
+        let pixels = ctx.screen_rect().width() * ctx.pixels_per_point();
+        let compact = pixels < 1400.;
+        #[cfg(not(target_os = "android"))]
+        if self.compact != compact && *crate::GAMESCOPE {
+            ctx.set_pixels_per_point(if compact {
+                1.0
+            } else {
+                ctx.native_pixels_per_point().unwrap_or(1.)
+            });
+        }
+        self.compact = compact;
         #[cfg(not(target_os = "android"))]
         if let Some(rx) = &self.scanning {
             match rx.try_recv() {
@@ -1244,11 +1267,19 @@ impl eframe::App for Trainer {
             .frame(
                 egui::Frame::central_panel(&ctx.style())
                     .fill(frame_fill)
-                    .inner_margin(if ctx.screen_rect().width() < 600. { 8 } else { 20 }),
+                    .inner_margin(if self.compact { 8 } else { 20 }),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8., 7.);
-                ui.spacing_mut().button_padding = egui::vec2(10., 6.);
+                if self.compact {
+                    let spacing = ui.spacing_mut();
+                    spacing.item_spacing = egui::vec2(6., 4.);
+                    spacing.button_padding = egui::vec2(8., 5.);
+                    spacing.interact_size.y = 30.;
+                    spacing.slider_width = 86.;
+                } else {
+                    ui.spacing_mut().item_spacing = egui::vec2(8., 7.);
+                    ui.spacing_mut().button_padding = egui::vec2(10., 6.);
+                }
                 egui::Frame::new().fill(Color32::from_rgb(103, 31, 24)).inner_margin(8).corner_radius(6).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(egui::Label::new(RichText::new(WARNING).strong().color(Color32::WHITE)).wrap());
@@ -1274,7 +1305,9 @@ impl eframe::App for Trainer {
                         if ui.add(slider).changed() {
                             apply_theme(ctx, alpha_from_pct(self.opacity_pct));
                         }
-                        ui.toggle_value(&mut self.show_settings, "Settings");
+                        if ui.toggle_value(&mut self.show_settings, "Settings").changed() && !self.show_settings {
+                            self.overlay.cancel_capture();
+                        }
                         ui.weak(format!("Toggle: {shortcuts}"));
                     }
                     ui.colored_label(
@@ -1315,12 +1348,11 @@ impl eframe::App for Trainer {
                         }
                     });
                 }
-                let width = ui.available_width();
                 let mut panel = |ui: &mut Ui| {
-                    ui.set_width(width);
+                    ui.set_width(ui.available_width());
                     egui::Frame::new()
                         .fill(panel_fill)
-                        .inner_margin(16)
+                        .inner_margin(if self.compact { 8 } else { 16 })
                         .corner_radius(10)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -1334,7 +1366,47 @@ impl eframe::App for Trainer {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, panel);
                 }
             });
+        #[cfg(not(target_os = "android"))]
+        if *crate::GAMESCOPE
+            && let Some(pos) = ctx.pointer_hover_pos()
+        {
+            // Gamescope may suppress the hardware cursor even while sending motion.
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                "deck cursor".into(),
+            ));
+            painter.circle_filled(pos, 5., Color32::BLACK);
+            painter.circle_filled(pos, 3.5, Color32::WHITE);
+        }
     }
+}
+
+#[test]
+fn deck_launcher_and_settings_fit() {
+    let ctx = egui::Context::default();
+    let mut trainer = Trainer::new(None);
+    trainer.install_style(&ctx);
+    trainer.show_settings = true;
+    trainer.scanning = None;
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 800.));
+    let input = egui::RawInput {
+        screen_rect: Some(rect),
+        ..Default::default()
+    };
+    let output = ctx.run(input, |ctx| trainer.render(ctx));
+    assert!(trainer.compact);
+    let mut found = false;
+    for shape in output.shapes {
+        if let egui::Shape::Text(text) = shape.shape {
+            found |= text.galley.text().contains("Press Controller Button");
+            assert!(
+                text.pos.x + text.galley.size().x <= rect.right() + 1.,
+                "{}",
+                text.galley.text()
+            );
+        }
+    }
+    assert!(found);
 }
 
 #[test]
