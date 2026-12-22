@@ -144,6 +144,12 @@ impl KeyState {
 
 pub struct Overlay {
     gamescope: bool,
+    #[cfg(target_os = "linux")]
+    windows: Option<crate::gamescope::Windows>,
+    #[cfg(target_os = "linux")]
+    aligned: Option<Instant>,
+    /// Hide as soon as the game has a window to show instead.
+    hide_next: bool,
     pads: Pads,
     pad_error: Option<String>,
     pad: Option<Gilrs>,
@@ -183,6 +189,13 @@ impl Overlay {
         });
         let mut overlay = Self {
             gamescope: *crate::GAMESCOPE,
+            #[cfg(target_os = "linux")]
+            windows: (*crate::GAMESCOPE && *crate::USE_X11)
+                .then(crate::gamescope::Windows::connect)
+                .flatten(),
+            #[cfg(target_os = "linux")]
+            aligned: None,
+            hide_next: false,
             pads: Pads::default(),
             pad_error: None,
             #[cfg(target_os = "linux")]
@@ -290,18 +303,6 @@ impl Overlay {
     }
 
     pub fn input(&mut self, ctx: &egui::Context, raw: &mut RawInput) {
-        // A Steam menu switch can restore the window without a toggle event.
-        if self.gamescope
-            && self.hidden
-            && !self.initial_hide
-            && raw
-                .events
-                .iter()
-                .any(|e| matches!(e, Event::WindowFocused(true)))
-            && raw.viewport().minimized != Some(true)
-        {
-            self.visible(ctx, true);
-        }
         if self.pads.capture.is_some()
             && raw.events.iter().any(|e| {
                 matches!(
@@ -340,6 +341,7 @@ impl Overlay {
         if !self.initial_hide {
             return false;
         }
+        self.align_windows(true);
         self.poll(None);
         if self.hotkey.is_none() && self.settings().toggle_pad == PadCombo::Disabled {
             // Nothing could ever open the window. Show it instead of hanging.
@@ -471,12 +473,15 @@ impl Overlay {
         } else {
             WindowLevel::Normal
         }));
+        self.hide_next = false;
         if !visible {
-            ctx.send_viewport_cmd(background_command(self.gamescope));
+            // Lowering or, in most releases, minimizing a window changes nothing
+            // in Gamescope. It shows the game once this window is unmapped.
+            ctx.send_viewport_cmd(Cmd::Visible(false));
             return;
         }
         ctx.send_viewport_cmd(Cmd::Decorations(!self.active));
-        restore_window(ctx);
+        restore_window(ctx, self.gamescope);
     }
 
     pub fn is_overlay(&self) -> bool {
@@ -519,7 +524,7 @@ impl Overlay {
             if self.active {
                 ctx.send_viewport_cmd(Cmd::WindowLevel(WindowLevel::AlwaysOnTop));
             }
-            ctx.send_viewport_cmd(Cmd::Maximized(true));
+            ctx.send_viewport_cmd(fill_command(self.gamescope));
             ctx.send_viewport_cmd(Cmd::Focus);
         }
         let toggle = (std::mem::take(&mut self.toggle) || bridge_toggle != self.bridge_toggle)
@@ -530,14 +535,17 @@ impl Overlay {
             self.last = None;
             self.sync_hotkey();
             if connected {
-                if self.can_hide() {
-                    self.visible(ctx, false);
-                }
+                self.hide_next = self.can_hide();
             } else {
                 self.visible(ctx, true);
             }
         } else if connected && self.manual {
             self.manual = false;
+        }
+        // Hiding before the game has a window would leave the screen black.
+        let game_ready = self.align_windows(connected);
+        if self.hide_next && game_ready {
+            self.visible(ctx, false);
         }
         if self.active
             && toggle
@@ -558,6 +566,27 @@ impl Overlay {
         }
     }
 
+    /// Returns whether another window can take the trainer's place.
+    #[cfg(target_os = "linux")]
+    fn align_windows(&mut self, connected: bool) -> bool {
+        let Some(windows) = &self.windows else {
+            return true;
+        };
+        if self
+            .aligned
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(150))
+        {
+            return false;
+        }
+        self.aligned = Some(Instant::now());
+        windows.align(connected)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn align_windows(&mut self, _: bool) -> bool {
+        true
+    }
+
     fn register_hotkey(key: ToggleKey) -> Option<(GlobalHotKeyManager, HotKey)> {
         if cfg!(test) {
             return None;
@@ -576,10 +605,6 @@ impl Overlay {
     }
 
     fn can_hide(&self) -> bool {
-        // Gamescope can also restore a minimized trainer from the Steam menu.
-        if self.gamescope {
-            return true;
-        }
         #[cfg(target_os = "linux")]
         if !*crate::USE_X11 {
             return false;
@@ -705,68 +730,68 @@ impl Overlay {
     }
 }
 
-fn background_command(gamescope: bool) -> Cmd {
-    if gamescope {
-        Cmd::Minimized(true)
-    } else {
-        Cmd::Visible(false)
-    }
-}
-
 pub fn show_cursor(ctx: &egui::Context) {
     ctx.set_cursor_icon(egui::CursorIcon::Default);
     ctx.send_viewport_cmd(Cmd::CursorVisible(true));
 }
 
-fn restore_window(ctx: &egui::Context) {
+/// Gamescope ignores maximizing and stretches a smaller window.
+fn fill_command(gamescope: bool) -> Cmd {
+    if gamescope {
+        Cmd::Fullscreen(true)
+    } else {
+        Cmd::Maximized(true)
+    }
+}
+
+fn restore_window(ctx: &egui::Context, gamescope: bool) {
     // Let the compositor choose the usable area, including titlebar and panels.
     ctx.send_viewport_cmd(Cmd::Visible(true));
     ctx.send_viewport_cmd(Cmd::Minimized(false));
-    ctx.send_viewport_cmd(Cmd::Maximized(true));
+    ctx.send_viewport_cmd(fill_command(gamescope));
     ctx.send_viewport_cmd(Cmd::Focus);
     show_cursor(ctx);
     ctx.request_repaint();
 }
 
 #[test]
-fn restore_maximizes_without_forcing_geometry() {
-    let ctx = egui::Context::default();
-    let output = ctx.run(Default::default(), restore_window);
-    let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
-    assert!(matches!(
-        commands.as_slice(),
-        [
-            Cmd::Visible(true),
-            Cmd::Minimized(false),
-            Cmd::Maximized(true),
-            Cmd::Focus,
-            Cmd::CursorVisible(true)
-        ]
-    ));
+fn restore_fills_the_screen_without_forcing_geometry() {
+    for (gamescope, size) in [(false, Cmd::Maximized(true)), (true, Cmd::Fullscreen(true))] {
+        let ctx = egui::Context::default();
+        let output = ctx.run(Default::default(), |ctx| restore_window(ctx, gamescope));
+        assert_eq!(
+            output.viewport_output[&egui::ViewportId::ROOT].commands,
+            [
+                Cmd::Visible(true),
+                Cmd::Minimized(false),
+                size,
+                Cmd::Focus,
+                Cmd::CursorVisible(true),
+            ]
+        );
+    }
 }
 
 #[test]
-fn gamescope_minimizes_instead_of_unmapping() {
-    assert!(matches!(background_command(true), Cmd::Minimized(true)));
-    assert!(matches!(background_command(false), Cmd::Visible(false)));
-}
-
-#[test]
-fn connected_window_handoff_and_restore() {
+fn window_handoff_and_restore() {
     let ctx = egui::Context::default();
     let mut overlay = Overlay::new(false, SharedSettings::default());
-    overlay.gamescope = true;
-    let output = ctx.run(Default::default(), |ctx| overlay.update(ctx, true, false));
-    let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+    let update = |overlay: &mut Overlay| {
+        let mut output = ctx.run(Default::default(), |ctx| overlay.update(ctx, false, false));
+        let root = output.viewport_output.remove(&egui::ViewportId::ROOT);
+        root.unwrap().commands
+    };
+    update(&mut overlay);
+    // Tests have no shortcut. Only the manual overlay may hide without one.
+    (overlay.active, overlay.manual) = (true, true);
+    overlay.hide_next = true;
+    let commands = update(&mut overlay);
     assert!(commands.contains(&Cmd::WindowLevel(WindowLevel::Normal)));
-    assert!(commands.contains(&Cmd::Minimized(true)));
-    assert!(!commands.contains(&Cmd::Visible(false)));
-    assert!(!commands.contains(&Cmd::Focus));
+    assert!(commands.contains(&Cmd::Visible(false)));
+    assert!(!commands.contains(&Cmd::Focus) && !overlay.hide_next);
     overlay.toggle = true;
-    let output = ctx.run(Default::default(), |ctx| overlay.update(ctx, true, false));
-    let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+    let commands = update(&mut overlay);
     assert!(commands.contains(&Cmd::WindowLevel(WindowLevel::AlwaysOnTop)));
-    assert!(commands.contains(&Cmd::Minimized(false)));
     assert!(commands.contains(&Cmd::Visible(true)));
     assert!(commands.contains(&Cmd::Focus));
     assert!(commands.contains(&Cmd::CursorVisible(true)));

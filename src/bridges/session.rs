@@ -153,6 +153,28 @@ pub struct Session {
 }
 
 impl Session {
+    /// A live connection that leads nowhere.
+    #[cfg(all(test, not(target_os = "android")))]
+    pub fn test() -> Self {
+        let (edits, _) = mpsc::channel(1);
+        let (_, status) = watch::channel(Status {
+            connected: true,
+            toggle: false,
+            text: "Connected".into(),
+            edits: Some(edits),
+        });
+        let (stop, stopped) = oneshot::channel();
+        let worker = thread::spawn(|| {
+            let _ = stopped.blocking_recv();
+            Ok(String::new())
+        });
+        Self {
+            launch_details: String::new(),
+            status,
+            stop: Some(stop),
+            worker: Some(worker),
+        }
+    }
     pub fn connected(&self) -> bool {
         self.status.borrow().connected
     }

@@ -251,9 +251,9 @@ cargo build --release --locked
 7. Toggle the overlay anytime with **`View + A`** or **`L1 + R1 + View`**, or the combination chosen in **Settings**.
 8. Use **Resume Game / Hide Overlay** (or press the combo again) to return cleanly to the game.
 
-**Gaming Mode:** When the game connects, UniversalCheats lowers and minimizes its window so Gamescope can focus the game. The overlay shortcut restores and raises the trainer. The interface switches to compact spacing below 1400 pixels wide, including the Deck's 1280×800 display.
+**Gaming Mode:** The trainer stays on screen until the game has opened its window, then hides so that the game takes over. The overlay shortcut switches between them, both for games started directly and for those started through Steam. The interface fills the Deck's 1280×800 display, with larger text and compact spacing. The trainer covers the game while it is open, because Gamescope shows one of them at a time.
 
-For trackpad navigation, choose a Steam Input layout with gamepad controls, set the right trackpad to **As Mouse** and assign a click to **Left Mouse Click**. A small white dot with a black outline marks the pointer in Gamescope even if the system cursor disappears. If no controller appears in **Settings**, check the layout for the Steam entry you launched and reconnect the controller. Use the **STEAM** menu to switch windows if the compositor intercepts your shortcut.
+For trackpad navigation, choose a Steam Input layout with gamepad controls, set the right trackpad to **As Mouse** and assign a click to **Left Mouse Click**. A small white dot with a black outline marks the pointer in Gamescope even if the system cursor disappears. If no controller appears in **Settings**, check the layout for the Steam entry you launched and reconnect the controller. A hidden trainer does not appear in the **STEAM** menu, so check in **Settings** that your shortcut works before you launch a game.
 
 ## Controller Controls Inside the Overlay
 

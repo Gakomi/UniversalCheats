@@ -39,7 +39,7 @@ keyvalues-parser = "0.2"
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["res"] }
 winit = { version = "0.30", default-features = false, features = ["x11"] }
 shlex = "2"
 libc = "0.2"

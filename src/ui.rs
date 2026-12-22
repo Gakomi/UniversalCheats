@@ -11,6 +11,9 @@ mod renpy;
 mod unity;
 mod wolfrpg;
 
+/// Leaves 1066 points of the Steam Deck's 1280 pixels.
+#[cfg(not(target_os = "android"))]
+const DECK_ZOOM: f32 = 1.2;
 const MINT: Color32 = Color32::from_rgb(103, 226, 190);
 const WARNING: &str = "WARNING: For single-player offline games ONLY. Never use UniversalCheats on multiplayer, online, or anti-cheat protected games (VAC, EAC, BattlEye, etc.)—injecting runtime bridges or DLL proxies can trigger permanent account bans.";
 const DETAIL_HEADING: Color32 = Color32::from_rgb(240, 244, 248);
@@ -1207,8 +1210,9 @@ impl Trainer {
         let compact = pixels < 1400.;
         #[cfg(not(target_os = "android"))]
         if self.compact != compact && *crate::GAMESCOPE {
+            // Readable on a 7 inch screen, and larger targets for the trackpad.
             ctx.set_pixels_per_point(if compact {
-                1.0
+                DECK_ZOOM
             } else {
                 ctx.native_pixels_per_point().unwrap_or(1.)
             });
@@ -1381,6 +1385,72 @@ impl Trainer {
     }
 }
 
+/// Draws the trainer on a Steam Deck. Returns every visible text with its
+/// place, after checking that nothing sticks out on the right.
+#[cfg(test)]
+fn deck_frame(
+    ctx: &egui::Context,
+    trainer: &mut Trainer,
+    click: Option<egui::Pos2>,
+) -> Vec<(String, egui::Rect)> {
+    let size = egui::vec2(1280., 800.) / DECK_ZOOM;
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let mut texts = Vec::new();
+    // Press, release, and one frame to show the result.
+    for step in 0..3 {
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        if let Some(pos) = click.filter(|_| step < 2) {
+            input.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: step == 0,
+                    modifiers: Default::default(),
+                },
+            ];
+        }
+        texts.clear();
+        for egui::epaint::ClippedShape { clip_rect, shape } in
+            ctx.run(input, |ctx| trainer.render(ctx)).shapes
+        {
+            let (rect, text) = match shape {
+                egui::Shape::Text(text) => (
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                    text.galley.text().to_owned(),
+                ),
+                egui::Shape::Rect(shape) => (shape.rect, String::new()),
+                _ => continue,
+            };
+            if !clip_rect.intersects(rect) || !rect.is_finite() {
+                continue;
+            }
+            // Text fields scroll their content, so only the field must fit.
+            let field = clip_rect.width() < 400.;
+            let right = if field {
+                clip_rect.right()
+            } else {
+                rect.right()
+            };
+            let limit = if field {
+                screen
+            } else {
+                clip_rect.intersect(screen)
+            }
+            .right()
+                + 1.;
+            assert!(right <= limit, "{text:?} {rect:?} past {limit}");
+            if !text.is_empty() {
+                texts.push((text, rect));
+            }
+        }
+    }
+    texts
+}
+
 #[test]
 fn deck_launcher_and_settings_fit() {
     let ctx = egui::Context::default();
@@ -1388,25 +1458,141 @@ fn deck_launcher_and_settings_fit() {
     trainer.install_style(&ctx);
     trainer.show_settings = true;
     trainer.scanning = None;
-    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 800.));
-    let input = egui::RawInput {
-        screen_rect: Some(rect),
-        ..Default::default()
-    };
-    let output = ctx.run(input, |ctx| trainer.render(ctx));
+    let texts = deck_frame(&ctx, &mut trainer, None);
     assert!(trainer.compact);
-    let mut found = false;
-    for shape in output.shapes {
-        if let egui::Shape::Text(text) = shape.shape {
-            found |= text.galley.text().contains("Press Controller Button");
-            assert!(
-                text.pos.x + text.galley.size().x <= rect.right() + 1.,
-                "{}",
-                text.galley.text()
-            );
+    assert!(
+        texts
+            .iter()
+            .any(|(text, _)| text.contains("Press Controller Button"))
+    );
+}
+
+#[test]
+fn deck_game_panels_fit() {
+    use crate::{
+        detector::UnityBackend,
+        state::{Actor, UnityRow},
+    };
+    let long = "とても長い名前 A very long name that does not fit into one line ".repeat(4);
+    let row = |group: &str, kind: &str, value: &str| UnityRow {
+        id: format!("{group}{kind}"),
+        group: group.into(),
+        owner: if group == "match" { group } else { &long }.into(),
+        class_name: long.clone(),
+        instance: 123_456,
+        name: if group == "match" { "0012F4A8" } else { &long }.into(),
+        kind: kind.into(),
+        value: value.into(),
+    };
+    let rpg = &["Party & Gold", "Items", "Switches", "Variables"][..];
+    let unity = &[
+        "Speed & TimeScale",
+        "PlayerPrefs",
+        "Class & Object Inspector",
+    ][..];
+    for (engine, scripts, tabs) in [
+        (EngineKind::RpgMaker(Engine::MV), Scripts::Unavailable, rpg),
+        (
+            EngineKind::RenPy,
+            Scripts::Unavailable,
+            &["Store Variables", "Flags (Booleans)", "Watchlist"],
+        ),
+        (EngineKind::Unity(UnityBackend::Mono), Scripts::Unity, unity),
+        (
+            EngineKind::Godot {
+                major: 4,
+                csharp: false,
+            },
+            Scripts::Godot,
+            &["Autoloads & Globals", "Search by Value", "Watchlist"],
+        ),
+        (
+            EngineKind::WolfRpg,
+            Scripts::WolfRpg,
+            &["Search by Value", "Watchlist"],
+        ),
+    ] {
+        let ctx = egui::Context::default();
+        let mut trainer = Trainer::new(None);
+        trainer.install_style(&ctx);
+        trainer.scanning = None;
+        trainer.game = Some(Game {
+            root: long.trim().into(),
+            executable: Some(PathBuf::from(long.trim())),
+            engine,
+            has_anticheat: false,
+            scripts,
+        });
+        // The launcher with this game selected, then the connected game.
+        deck_frame(&ctx, &mut trainer, None);
+        trainer.session = Some(Session::test());
+        {
+            let mut state = trainer.state.lock().unwrap();
+            state.gold = 99_999_999;
+            state.unity.scale = 1.;
+            state.unity.matches = 123_456;
+            state.unity.message = long.clone();
+            for group in ["pref", "field", "global", "match"] {
+                for (kind, value) in [
+                    ("Int", "-2147483648"),
+                    ("Bool", "true"),
+                    ("String", long.as_str()),
+                ] {
+                    state.unity.rows.push(row(group, kind, value));
+                }
+            }
+            for id in 1..4 {
+                state.actors.insert(
+                    id,
+                    Actor {
+                        name: long.clone(),
+                        level: 99,
+                        hp: 999_999,
+                        mp: 999_999,
+                        exp: 999_999_999,
+                        stats: [999_999; 8],
+                    },
+                );
+                let name = || long.clone();
+                state.items.insert(
+                    id,
+                    Named {
+                        name: name(),
+                        value: 99,
+                    },
+                );
+                state.switches.insert(
+                    id,
+                    Named {
+                        name: name(),
+                        value: true,
+                    },
+                );
+                let value = serde_json::json!({ "text": long });
+                state.variables.insert(
+                    id,
+                    Named {
+                        name: name(),
+                        value,
+                    },
+                );
+                let value: [serde_json::Value; 3] = [long.as_str().into(), true.into(), 5.into()];
+                let value = value[id as usize - 1].clone();
+                state.store.insert(format!("{id} {long}"), value);
+            }
+        }
+        for tab in tabs {
+            let texts = deck_frame(&ctx, &mut trainer, None);
+            let place = texts.iter().find(|(text, _)| text == tab);
+            let (_, place) = place.unwrap_or_else(|| panic!("no {tab} in {texts:?}"));
+            let texts = deck_frame(&ctx, &mut trainer, Some(place.center()));
+            let rows = texts.iter().any(|(text, _)| text.contains("とても長い"));
+            assert!(rows, "{engine:?} {tab} is empty");
+            if let Some((_, watch)) = texts.iter().find(|(text, _)| text == "Watch") {
+                deck_frame(&ctx, &mut trainer, Some(watch.center()));
+            }
         }
     }
-    assert!(found);
 }
 
 #[test]

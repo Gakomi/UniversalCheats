@@ -8,6 +8,8 @@ mod detector;
 mod fonts;
 #[cfg(not(target_os = "android"))]
 mod gamepad;
+#[cfg(target_os = "linux")]
+mod gamescope;
 #[cfg(not(target_os = "android"))]
 mod overlay;
 mod state;
@@ -23,18 +25,36 @@ static GAMESCOPE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
 
 #[cfg(not(target_os = "android"))]
 fn gaming_mode(get: impl Fn(&str) -> Option<String>) -> bool {
+    // Steam also sets its flags in the Deck's Desktop Mode and in Big Picture.
+    let desktop = get("XDG_CURRENT_DESKTOP").is_some_and(|name| {
+        !name.is_empty() && !name.split(':').any(|s| s.eq_ignore_ascii_case("gamescope"))
+    });
     get("GAMESCOPE_WAYLAND_DISPLAY").is_some()
-        || ["SteamDeck", "SteamTenfoot"]
-            .iter()
-            .any(|key| get(key).as_deref() == Some("1"))
+        || !desktop
+            && ["SteamDeck", "SteamTenfoot"]
+                .iter()
+                .any(|key| get(key).as_deref() == Some("1"))
 }
 
 #[test]
 fn gaming_mode_flags() {
-    assert!(!gaming_mode(|k| (k == "SteamDeck").then(|| "0".into())));
-    for key in ["SteamDeck", "SteamTenfoot", "GAMESCOPE_WAYLAND_DISPLAY"] {
-        assert!(gaming_mode(|k| (k == key).then(|| "1".into())));
+    let mode = |set: &[(&str, &str)]| {
+        gaming_mode(|key| {
+            set.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        })
+    };
+    assert!(!mode(&[]) && !mode(&[("SteamDeck", "0")]));
+    for flag in ["SteamDeck", "SteamTenfoot"] {
+        assert!(mode(&[(flag, "1")]));
+        assert!(mode(&[(flag, "1"), ("XDG_CURRENT_DESKTOP", "gamescope")]));
+        assert!(!mode(&[(flag, "1"), ("XDG_CURRENT_DESKTOP", "KDE")]));
     }
+    assert!(mode(&[
+        ("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-0"),
+        ("XDG_CURRENT_DESKTOP", "KDE")
+    ]));
 }
 
 // A stale DISPLAY can coexist with a working Wayland socket. Check before
@@ -76,8 +96,10 @@ pub fn run(
         android_app: Some(app),
         #[cfg(not(target_os = "android"))]
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_visible(*GAMESCOPE || wrapped.is_none())
+            .with_visible(wrapped.is_none())
             .with_maximized(true)
+            // Gamescope ignores maximizing and would stretch a small window.
+            .with_fullscreen(*GAMESCOPE)
             .with_transparent(true)
             .with_min_inner_size([480., 420.]),
         // winit does not implement hide/show on native Wayland. This only

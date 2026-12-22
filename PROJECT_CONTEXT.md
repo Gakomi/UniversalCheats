@@ -41,7 +41,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 
 ## Settings and value locks
 
-- `src/config.rs` owns `AppSettings` (toggle key and controller preset),
+- `src/config.rs` owns `AppSettings` (toggle key and controller shortcut),
   shared as `Arc<Mutex<_>>`. The overlay compares it every frame, re-registers
   the global key and saves `settings.json` atomically. Invalid files fall back
   to defaults. The JavaScript bridge gets key changes as `hotkey` messages.
@@ -267,6 +267,19 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `universal_cheats --wrap %command%` starts hidden for Steam launch options.
   Linux defers window creation until the first toggle. The configured key
   and controller preset toggle the overlay, subject to compositor restrictions.
+- Steam Deck Gaming Mode (`GAMESCOPE` in `lib.rs`): Steam's UI names the app to
+  show, and covers the screen when that app has no window. Gamescope shows the
+  most recently mapped window with that app's `STEAM_GAME` ID. It ignores
+  maximizing, raising and (up to 3.17.0) minimizing, so the trainer unmaps its
+  window and opens fullscreen. A game started by the trainer belongs to the
+  trainer's shortcut, but Steam's overlay library tags its window with the
+  `SteamGameId` we set. `gamescope.rs` corrects that tag, or tags the trainer
+  if Steam started the game. The trainer hides once the game has a window.
+  Check changes in a real Gamescope (`--backend headless -e`), not only in
+  tests. Steam also sets `SteamDeck=1` in Desktop Mode, where KWin runs.
+- `gamepad.rs` tracks held buttons per controller and records custom shortcuts
+  (`PadCombo::Custom`). Below 1400 pixels the UI is compact. `DECK_ZOOM` in
+  `ui.rs` must keep every panel inside 1280 pixels (`deck_*` tests).
 - Linux supports native, Wine and Proton launches. `UNIVERSALCHEATS_PROTON`
   selects a custom runner. Direct Proton launches use a separate
   `~/.local/share/UniversalCheats/compatdata` directory.
