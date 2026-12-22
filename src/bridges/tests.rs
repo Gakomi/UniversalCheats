@@ -37,13 +37,111 @@ fn protected_games_are_rejected_before_launch_or_install() {
 #[test]
 fn preview_engines_have_no_bridge() {
     use crate::detector::{EngineKind, UnityBackend};
-    for engine in [
-        EngineKind::Unity(UnityBackend::Mono),
-        EngineKind::Unity(UnityBackend::Il2Cpp),
-        EngineKind::Unreal,
-    ] {
+    for engine in [EngineKind::Unity(UnityBackend::Unknown), EngineKind::Unreal] {
         assert!(bridge_for(engine).is_none());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires dotnet build bridges_src/unity and dotnet build tests/unity"]
+fn unity_mock_round_trip() {
+    use crate::state::SharedState;
+    use std::time::{Duration, Instant};
+    let _lock = PORT_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for folder in ["BepInEx/core", "BepInEx/plugins", "Test_Data/Managed"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for file in [
+        "BepInEx/core/BepInEx.dll",
+        "UnityPlayer.so",
+        "Test_Data/Managed/Assembly-CSharp.dll",
+    ] {
+        fs::write(root.join(file), "").unwrap();
+    }
+    fs::write(
+        root.join("prefs"),
+        r#"<prefs><pref name="coins"/><pref name="ratio"/></prefs>"#,
+    )
+    .unwrap();
+    let mut game = detect(root).unwrap();
+    game.executable = Some(
+        PathBuf::from("tests/unity/bin/Debug/net8.0/MockUnity")
+            .canonicalize()
+            .unwrap(),
+    );
+    let state = SharedState::default();
+    let mut session = launch_and_connect(&game, state.clone(), &Default::default()).unwrap();
+    let start = Instant::now();
+    let mut sent = false;
+    let mut lookup = false;
+    let send = |action: &str, id: &str, kind: &str, value: &str| {
+        session
+            .send(Edit::Unity {
+                action: action.into(),
+                id: id.into(),
+                kind: kind.into(),
+                value: value.into(),
+            })
+            .unwrap()
+    };
+    loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(10) && !session.finished(),
+            "{}",
+            session.status()
+        );
+        if session.live() {
+            let snapshot = state.lock().unwrap();
+            let data = &snapshot.unity;
+            assert!(data.message.is_empty(), "{}", data.message);
+            if !lookup {
+                send("lookup", "name", "", "");
+                lookup = true;
+            }
+            if data.rows.len() == 7 {
+                let expected = [
+                    ("hp", "57"),
+                    ("active", "False"),
+                    ("speed", "3.25"),
+                    ("title", "姫"),
+                    ("coins", "6"),
+                    ("ratio", "0.5"),
+                    ("name", "夏"),
+                ];
+                if !sent {
+                    assert!(snapshot.labels().any(|label| label.contains("勇者")));
+                    send("scale", "", "Float", "2");
+                    for (name, value) in expected {
+                        let row = data.rows.iter().find(|r| r.name == name).unwrap();
+                        send(&row.group, &row.id, &row.kind, value);
+                    }
+                    sent = true;
+                } else if data.scale == 2.
+                    && expected.iter().all(|(name, value)| {
+                        data.rows
+                            .iter()
+                            .any(|r| r.name == *name && r.value == *value)
+                    })
+                {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    session.disconnect().unwrap();
+    assert!(
+        !root
+            .join("BepInEx/plugins/UniversalCheatsUnityBridge.dll")
+            .exists()
+    );
+    while !root.join("restored").exists() && start.elapsed() < Duration::from_secs(12) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(root.join("restored").exists());
 }
 
 #[cfg(target_os = "linux")]

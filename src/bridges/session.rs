@@ -1,4 +1,4 @@
-use super::{injector, launcher, mv_mz, renpy, rgss};
+use super::{injector, launcher, mv_mz, renpy, rgss, unity};
 use crate::{
     detector::Game,
     state::{GameState, SharedState},
@@ -14,6 +14,12 @@ use tokio::{
 #[derive(Serialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Edit {
+    Unity {
+        action: String,
+        id: String,
+        kind: String,
+        value: String,
+    },
     Store {
         key: String,
         value: serde_json::Value,
@@ -48,6 +54,7 @@ pub enum Edit {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
+    Unity,
     Overlay,
     Snapshot,
     Error,
@@ -57,6 +64,7 @@ enum Kind {
 // Decode directly through serde_json so numeric map keys use its JSON key parser.
 #[derive(Deserialize)]
 struct Incoming {
+    unity: Option<crate::state::UnityState>,
     #[serde(rename = "type")]
     kind: Kind,
     state: Option<GameState>,
@@ -125,12 +133,14 @@ impl Drop for Session {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
+    Unity,
     Plugins,
     Rgss,
     RenPy,
 }
 
 enum Installation {
+    Unity(unity::Installation),
     RenPy(renpy::Installation),
     Plugins(injector::Installation),
     Ruby(rgss::Installation),
@@ -139,6 +149,7 @@ enum Installation {
 impl Installation {
     fn restore(&mut self) -> io::Result<()> {
         match self {
+            Self::Unity(files) => files.restore(),
             Self::RenPy(files) => files.restore(),
             Self::Plugins(files) => files.restore(),
             Self::Ruby(files) => files.restore(),
@@ -170,7 +181,7 @@ pub(super) fn launch_and_connect(
         .block_on(TcpListener::bind(("127.0.0.1", port)))
         .map_err(|e| io::Error::other(format!("Cannot bind 127.0.0.1:{port}: {e}")))?;
     // Both protocols share this port. Keep it reserved across recovery and injection.
-    if mode != Mode::RenPy {
+    if matches!(mode, Mode::Plugins | Mode::Rgss) {
         super::recovery::recover_if_needed(game, false)?;
     }
     let mut bytes = [0u8; 24];
@@ -180,6 +191,11 @@ pub(super) fn launch_and_connect(
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     );
     let mut installation = match mode {
+        Mode::Unity => {
+            #[cfg(not(target_os = "android"))]
+            command.env("UNIVERSALCHEATS_SESSION", &path);
+            Installation::Unity(unity::Installation::install(game)?)
+        }
         Mode::RenPy => Installation::RenPy(renpy::Installation::install(game, &path)?),
         Mode::Rgss => Installation::Ruby(rgss::Installation::install(game, &path)?),
         Mode::Plugins => {
@@ -272,7 +288,7 @@ async fn serve(
 ) -> io::Result<String> {
     loop {
         let (stream, _) = listener.accept().await?;
-        if mode != Mode::Plugins {
+        if matches!(mode, Mode::RenPy | Mode::Rgss) {
             if let Some(lines) = rgss::authenticate(stream, &path).await {
                 exchange(lines, &state, &status).await;
                 if mode == Mode::RenPy {
@@ -283,6 +299,9 @@ async fn serve(
         }
         if let Some(socket) = mv_mz::authenticate(stream, &path).await {
             exchange(socket, &state, &status).await;
+            if mode == Mode::Unity {
+                return Ok("Unity disconnected.".into());
+            }
         }
     }
 }
@@ -308,6 +327,13 @@ where
                 match frame {
                     Some(Ok(data)) => match serde_json::from_str(&data) {
                         Ok(Incoming {kind: Kind::Overlay,..}) => status.send_modify(|s| s.toggle = !s.toggle),
+                        Ok(Incoming {kind: Kind::Unity, unity: Some(unity), ..}) => {
+                            state.lock().unwrap().unity = unity;
+                            if !live {
+                                status.send_modify(|s| { s.text = "Live".into(); s.edits = Some(edits.clone()); });
+                                live = true;
+                            }
+                        }
                         Ok(Incoming { kind: Kind::Snapshot, state: Some(snapshot), .. }) => {
                             *state.lock().unwrap() = snapshot;
                             if !live {

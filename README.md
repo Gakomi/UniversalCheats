@@ -3,7 +3,7 @@
 
 # UniversalCheats
 
-Live trainer and overlay for RPG Maker and Ren'Py games on Linux, Steam Deck, Windows, and experimentally Android. Includes live search, CJK font rendering, and optional English translation. Desktop builds support Steam library detection, playtime and achievements.
+Live trainer and overlay for RPG Maker, Ren'Py and Unity games on Linux, Steam Deck and Windows. Experimental Android support covers RPG Maker and Ren'Py. Includes live search, CJK fonts and optional English translation.
 
 ## Engine support
 
@@ -12,12 +12,25 @@ Live trainer and overlay for RPG Maker and Ren'Py games on Linux, Steam Deck, Wi
 | RPG Maker XP, VX, VX Ace | Reversible RGSS bridge for accessible scripts |
 | RPG Maker MV, MZ | Reversible JavaScript bridge for unpacked games |
 | Ren'Py | Live store variables, boolean flags and watchlist |
-| Unity | Mono, IL2CPP or unknown backend; preview tabs for scene objects and components |
+| Unity | Experimental Mono and IL2CPP inspector for existing desktop BepInEx installations |
 | Unreal 4/5 | Detection and preview tabs for actors and properties |
 
-Select the game folder or executable, or choose a detected Steam game. RPG Maker and Ren'Py support **Launch & Connect**. Back up your game and saves first. After an interrupted RPG Maker session, close the game before using **Restore Clean Backup**.
+Select the game folder or executable, or choose a detected Steam game. Back up your game and saves first. After an interrupted RPG Maker session, close the game before using **Restore Clean Backup**.
 
 UniversalCheats checks the game directory for anti-cheat markers including EasyAntiCheat, BattlEye, ACE and Vanguard. A match or unreadable directory blocks bridge installation. The scan cannot certify offline play or detect every protection system. It skips linked subdirectories and cannot see system-wide services. If unsure, do not launch.
+
+## Unity (desktop)
+
+Use an offline game that already loads **BepInEx 5 for Mono** or **BepInEx 6 for IL2CPP**. The trainer checks for the matching core and a writable `BepInEx/plugins/` directory. It leaves loader files and Wine settings alone. Unknown backends are detection-only.
+
+Launch directly or use `universal_cheats --wrap %command%` in Steam so the game inherits the session token. Native Linux users can select a configured `run_bepinex.sh`. Windows games running through Wine or Proton must already load BepInEx in that environment.
+
+- **Speed & TimeScale:** Set scaled time from 0× to 10×. Games can override the setting or use unscaled time.
+- **PlayerPrefs:** Scan saved keys or look up an exact key. **Set saves edits to disk immediately.** Back up preferences first.
+- **Class & Object Inspector:** Search active components by class, object, field or value. The inspector supports mutable integer, float, boolean and string fields. IL2CPP requires generated wrappers and available field metadata.
+- **Watchlist:** Follow selected fields and preferences until disconnect. Object watches use instance IDs and may disappear when a scene unloads.
+
+The trainer temporarily adds `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. It refuses to overwrite an existing plugin. If a crash or file lock prevents cleanup, close the game and remove only the trainer's copy. The plugin has been tested with a mock Unity runtime; compatibility with individual games is unverified.
 
 ## Ren'Py
 
@@ -75,7 +88,10 @@ Output: `target/release/apk/universal_cheats.apk`. For updates signed with the s
 
 ### Build or download the binary
 
+For Unity support, install .NET SDK 8 and build the C# plugins before the Rust binary. Cargo embeds the staged DLLs. You can omit the first command for a build without Unity launch support.
+
 ```bash
+dotnet build bridges_src/unity -c Release
 cargo build --release --locked
 ```
 

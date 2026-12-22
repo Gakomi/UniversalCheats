@@ -19,7 +19,7 @@ fn entry(game: &Game) -> Option<&Path> {
     match &game.scripts {
         Scripts::Plugins { registry, .. } => Some(registry),
         Scripts::Html(file) | Scripts::Rgss(file) => Some(file),
-        Scripts::Packed(_) | Scripts::Unavailable | Scripts::RenPy(_) => None,
+        Scripts::Packed(_) | Scripts::Unavailable | Scripts::RenPy(_) | Scripts::Unity => None,
     }
 }
 

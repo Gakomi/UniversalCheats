@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net472;net6.0</TargetFrameworks>
+    <LangVersion>latest</LangVersion>
+    <RestoreSources>https://api.nuget.org/v3/index.json;https://nuget.bepinex.dev/v3/index.json</RestoreSources>
+    <Backend Condition="'$(TargetFramework)' == 'net472'">mono</Backend>
+    <Backend Condition="'$(TargetFramework)' == 'net6.0'">il2cpp</Backend>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net472'">
+    <PackageReference Include="BepInEx.BaseLib" Version="5.4.20" />
+    <PackageReference Include="UnityEngine.Modules" Version="2021.3.0" />
+    <Reference Include="System.Runtime.Serialization" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net6.0'">
+    <PackageReference Include="BepInEx.Unity.IL2CPP" Version="6.0.0-be.733" />
+    <PackageReference Include="Il2CppInterop.ReferenceLibs" Version="1.0.0" IncludeAssets="compile" />
+  </ItemGroup>
+  <Target Name="StagePlugin" AfterTargets="Build" Condition="'$(Backend)' != ''">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="../../target/unity/$(Backend)" />
+  </Target>
+</Project>

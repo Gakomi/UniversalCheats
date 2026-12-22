@@ -6,6 +6,26 @@ use std::{
 
 pub type SharedState = Arc<Mutex<GameState>>;
 
+#[derive(Deserialize, Serialize, Clone)]
+pub struct UnityRow {
+    pub id: String,
+    pub group: String,
+    pub owner: String,
+    #[serde(rename = "className")]
+    pub class_name: String,
+    pub instance: i32,
+    pub name: String,
+    pub kind: String,
+    pub value: String,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct UnityState {
+    pub scale: f32,
+    pub rows: Vec<UnityRow>,
+    pub message: String,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub struct Actor {
     pub name: String,
@@ -25,6 +45,8 @@ pub struct Named<T> {
 #[derive(Default, Deserialize, Serialize)]
 pub struct GameState {
     #[serde(default)]
+    pub unity: UnityState,
+    #[serde(default)]
     pub store: BTreeMap<String, serde_json::Value>,
     pub gold: u64,
     pub actors: BTreeMap<u32, Actor>,
@@ -43,6 +65,13 @@ impl GameState {
             .chain(self.switches.values().map(|v| v.name.as_str()))
             .chain(self.variables.values().map(|v| v.name.as_str()))
             .chain(self.store.keys().map(String::as_str))
+            .chain(self.unity.rows.iter().flat_map(|row| {
+                [
+                    row.name.as_str(),
+                    row.owner.as_str(),
+                    row.class_name.as_str(),
+                ]
+            }))
             .map(str::trim)
             .filter(|name| !name.is_empty())
     }

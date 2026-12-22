@@ -1,4 +1,4 @@
-# UniversalCheats — Session 2
+# UniversalCheats — Session 3
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -35,9 +35,41 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   and `.rpgmcheats.bak` suffixes compatible with the original recovery code.
   Close the game before manual recovery; conflicting edits are preserved
   as `.before-recovery`.
-- Unity (Session 3) and Unreal (Session 4) have detection and preview tabs
-  only. Unity reports Mono, IL2CPP or unknown. Unreal's badge covers both
-  major versions. No bridge is registered for either engine.
+- Unity Mono and IL2CPP have desktop BepInEx plugins. Unknown Unity
+  backends and Unreal (Session 4) remain detection-only.
+
+## Unity
+
+- `bridges_src/unity/UniversalCheatsUnityBridge.csproj` builds a BepInEx 5
+  Mono plugin (`net472`) and a BepInEx 6 IL2CPP plugin (`net6.0`). Use
+  .NET SDK 8 before Cargo. MSBuild stages one DLL per backend under
+  `target/unity/`. `build.rs` embeds available plugins. Desktop release CI
+  runs both builds. A Rust-only checkout builds with Unity launch disabled.
+  Rebuild the C# project after changing its source.
+- `src/bridges/unity.rs` checks for the installed BepInEx core and plugins
+  directory. It only creates `UniversalCheatsUnityBridge.dll`, refuses
+  collisions and removes an unchanged copy on failure, disconnect or exit.
+  No loader installation, proxy DLL, Wine overrides or changes to BepInEx
+  configuration. A crash or Windows file lock may require manual cleanup.
+- The child inherits `UNIVERSALCHEATS_SESSION`, the random path used by
+  the shared loopback WebSocket. Use direct launch or Steam `--wrap`;
+  a running Steam client or external Android container cannot reliably
+  inherit this variable. Native Linux folder selection prefers an executable
+  `run_bepinex.sh`. Wine/Proton setups must already load BepInEx.
+- `Update` applies typed edits and samples values on the Unity thread using
+  unscaled time. A separate task handles WebSocket I/O. Snapshots update
+  about every 350 ms; objects are rediscovered every three seconds.
+  Mono inspects mutable instance fields. IL2CPP resolves generated wrappers
+  via Il2CppInterop and reads properties backed by native field metadata.
+  Stripped types, unavailable wrappers and unsupported fields are skipped.
+- PlayerPrefs discovery uses the game's Windows registry names or Linux
+  `prefs` XML, plus exact-key lookup. Unity getters verify types. A committed
+  edit calls `PlayerPrefs.Save()` and persists after disconnect. Field edits
+  remain subject to game logic. The plugin restores the initial time scale
+  if the game still uses the last trainer setting.
+- `src/ui/unity.rs` contains time controls, PlayerPrefs, class/object search
+  and session-local watches. Only names enter translation. Real Mono and
+  IL2CPP game execution, Windows DLL locking and Proton remain unverified.
 
 ## Ren'Py
 
@@ -85,6 +117,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 ## Verification
 
 ```sh
+dotnet build bridges_src/unity -c Release
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
@@ -92,6 +125,9 @@ cargo test --locked
 cargo test --locked bridges::tests::end_to_end -- --ignored
 # Optional live Ren'Py test (Linux display, verified with SDK 8.3.7):
 RENPY_SDK=/path/to/renpy-sdk cargo test --locked renpy_sdk_round_trip -- --ignored
+# Optional Unity protocol and lifecycle test (Linux, .NET SDK 8, mock engine):
+dotnet build tests/unity
+cargo test --locked unity_mock_round_trip -- --ignored
 ```
 
 Run the suites one at a time. They share port 18492 and

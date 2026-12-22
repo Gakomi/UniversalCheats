@@ -7,6 +7,7 @@ use crate::{
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::{collections::BTreeMap, path::PathBuf};
 mod renpy;
+mod unity;
 
 const MINT: Color32 = Color32::from_rgb(103, 226, 190);
 const WARNING: &str = "WARNING: For single-player offline games ONLY. Never use UniversalCheats on multiplayer, online, or anti-cheat protected games (VAC, EAC, BattlEye, etc.)—injecting runtime bridges or DLL proxies can trigger permanent account bans.";
@@ -107,6 +108,7 @@ pub struct Trainer {
     tab: Tab,
     preview_tab: usize,
     renpy: renpy::Inspector,
+    unity: unity::Inspector,
     message: String,
     session: Option<Session>,
     draft: Option<(u32, String)>,
@@ -154,6 +156,7 @@ impl Trainer {
             tab: Tab::Party,
             preview_tab: 0,
             renpy: Default::default(),
+            unity: Default::default(),
             message: String::new(),
             session: None,
             draft: None,
@@ -220,7 +223,7 @@ impl Trainer {
             Ok(game) => {
                 #[cfg(not(target_os = "android"))]
                 {
-                    let folder = path.is_dir();
+                    let folder = path.is_dir() && !matches!(game.engine, EngineKind::Unity(_));
                     self.options.steam_id = self
                         .steam
                         .iter()
@@ -230,6 +233,12 @@ impl Trainer {
                 self.filters = Default::default();
                 self.preview_tab = 0;
                 self.renpy = Default::default();
+                self.unity = Default::default();
+                if matches!(game.scripts, Scripts::Unity) && !game.has_anticheat {
+                    self.unity.problem = bridges::unity_availability(&game)
+                        .err()
+                        .map(|e| e.to_string());
+                }
                 self.tab = Tab::Party;
                 #[cfg(target_os = "linux")]
                 {
@@ -319,7 +328,7 @@ impl Trainer {
                 self.game.as_ref().is_some_and(|g| {
                     g.root == a.root
                         && !g.has_anticheat
-                        && !matches!(g.scripts, Scripts::Unavailable)
+                        && !matches!(g.scripts, Scripts::Unavailable | Scripts::Unity)
                 })
             }) {
                 let mut enabled = self.options.steam_id.is_some();
@@ -376,6 +385,7 @@ impl Trainer {
                         Scripts::Plugins { .. } | Scripts::Html(_) => true,
                         Scripts::Rgss(path) => path.is_file(),
                         Scripts::RenPy(dir) => dir.is_dir(),
+                        Scripts::Unity => self.unity.problem.is_none(),
                         Scripts::Packed(_) | Scripts::Unavailable => false,
                     }
             });
@@ -463,6 +473,13 @@ impl Trainer {
             }
             match &game.scripts {
                 Scripts::Unavailable => (),
+                Scripts::Unity => {
+                    if let Some(reason) = &self.unity.problem {
+                        status_banner(ui, reason);
+                    } else {
+                        ui.label("Existing BepInEx · Temporary inspector plugin · Direct launch or Steam --wrap");
+                    }
+                }
                 Scripts::RenPy(dir) => {
                     metadata(ui, "Ren'Py scripts", dir.display());
                     ui.label("The temporary script and compiled copy are removed on disconnect.");
@@ -562,6 +579,7 @@ impl Trainer {
         }
         self.draft = None;
         self.renpy.clear_drafts();
+        self.unity.clear_session();
         *self.state.lock().unwrap() = Default::default();
     }
 
@@ -578,7 +596,15 @@ impl Trainer {
                     &mut self.message,
                 );
             }
-            EngineKind::Unity(_) => Some((["Scene objects", "Components"], 3)),
+            EngineKind::Unity(_) => {
+                return self.unity.show(
+                    ui,
+                    self.session.as_ref(),
+                    &self.state,
+                    &self.translator,
+                    &mut self.message,
+                );
+            }
             EngineKind::Unreal => Some((["Actors", "Properties"], 4)),
         };
         if let Some((tabs, session)) = preview {

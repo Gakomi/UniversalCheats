@@ -1,3 +1,7 @@
 /target/
 **/*.rs.bk
 *.pdb
+/bridges_src/unity/bin/
+/bridges_src/unity/obj/
+/tests/unity/bin/
+/tests/unity/obj/

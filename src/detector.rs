@@ -53,6 +53,7 @@ impl EngineKind {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Scripts {
+    Unity,
     RenPy(PathBuf),
     Unavailable,
     Rgss(PathBuf),
@@ -354,6 +355,11 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
         let engine = identify_other(&root).ok_or("No supported engine found.")?;
         let scripts = if engine == EngineKind::RenPy {
             Scripts::RenPy(resolve(&root, "game"))
+        } else if matches!(
+            engine,
+            EngineKind::Unity(UnityBackend::Mono | UnityBackend::Il2Cpp)
+        ) {
+            Scripts::Unity
         } else {
             Scripts::Unavailable
         };
@@ -368,6 +374,27 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
             && scripts.next().is_none()
         {
             executable = Some(script);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(scripts, Scripts::Unity) && executable.is_none() {
+        let runner = root.join("run_bepinex.sh");
+        if executable_file(&runner) {
+            executable = Some(runner);
+        }
+    }
+    if matches!(scripts, Scripts::Unity) && executable.is_none() {
+        let mut candidates = entries(&root).filter(|p| {
+            windows_exe(p)
+                && p.is_file()
+                && p.file_stem().is_some_and(|stem| {
+                    resolve(&root, &format!("{}_Data", stem.to_string_lossy())).is_dir()
+                })
+        });
+        if let Some(exe) = candidates.next()
+            && candidates.next().is_none()
+        {
+            executable = Some(exe);
         }
     }
     executable = executable.or_else(|| find_executable(&root));
@@ -442,6 +469,11 @@ mod tests {
                 assert_eq!(game.engine, engine);
                 if engine == EngineKind::RenPy {
                     assert!(matches!(game.scripts, Scripts::RenPy(ref dir) if dir.is_dir()));
+                } else if matches!(
+                    engine,
+                    EngineKind::Unity(UnityBackend::Mono | UnityBackend::Il2Cpp)
+                ) {
+                    assert_eq!(game.scripts, Scripts::Unity);
                 } else {
                     assert_eq!(game.scripts, Scripts::Unavailable);
                 }

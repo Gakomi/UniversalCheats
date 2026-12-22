@@ -51,6 +51,11 @@ jobs:
         with:
           key: ${{ matrix.name }}
 
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build Unity plugins
+        run: dotnet build bridges_src/unity -c Release
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
