@@ -2,12 +2,16 @@ use crate::{
     bridges::{self, Edit, Session},
     config::SharedSettings,
     detector::{self, Engine, EngineKind, Game, Runtime, Scripts},
-    state::{GameState, Locks, Named, SharedState, toggle_lock},
+    state::{ActorField, GameState, LockKey, Locks, Named, SharedState, toggle_lock},
     translator::Translator,
 };
 use eframe::egui::{self, Color32, RichText, Ui};
-use std::{collections::BTreeMap, path::PathBuf};
+use quick::Quick;
+use serde_json::Value;
+use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
+mod quick;
 mod renpy;
+mod scan;
 mod unity;
 mod wolfrpg;
 
@@ -106,6 +110,7 @@ enum Tab {
     Items,
     Switches,
     Variables,
+    Search,
 }
 
 #[derive(Default)]
@@ -114,19 +119,83 @@ struct Filter {
     hide_unnamed: bool,
 }
 
-fn matches(id: u32, name: &str, english: Option<&str>, needle: &str, hide_unnamed: bool) -> bool {
-    if hide_unnamed && name.trim().is_empty() {
-        return false;
+/// A value in the lists of an RPG Maker game.
+trait Listed {
+    fn json(&self) -> Cow<'_, Value>;
+}
+
+impl Listed for u32 {
+    fn json(&self) -> Cow<'_, Value> {
+        Cow::Owned((*self).into())
     }
+}
+
+impl Listed for bool {
+    fn json(&self) -> Cow<'_, Value> {
+        Cow::Owned((*self).into())
+    }
+}
+
+impl Listed for Value {
+    fn json(&self) -> Cow<'_, Value> {
+        Cow::Borrowed(self)
+    }
+}
+
+/// Whether a value equals what was typed. `only` is false if names are searched
+/// too: then text may contain it, and flags are left out.
+fn holds(value: &Value, typed: &str, only: bool) -> bool {
+    match value {
+        Value::Number(number) => typed.parse().is_ok_and(|n: f64| number.as_f64() == Some(n)),
+        Value::Bool(on) => {
+            let words = if *on {
+                ["true", "on", "1"]
+            } else {
+                ["false", "off", "0"]
+            };
+            only && words.contains(&typed)
+        }
+        Value::String(text) if text != NON_JSON => {
+            let text = text.to_lowercase();
+            text == typed || !only && text.contains(typed)
+        }
+        _ => false,
+    }
+}
+
+/// `#42` is an ID, `=500` a value. Anything else can be an ID, a name or a value.
+fn matches(id: u32, name: &str, english: Option<&str>, value: &Value, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
     if let Some(number) = needle.strip_prefix('#') {
         return number.parse::<u32>() == Ok(id);
     }
+    if let Some(typed) = needle.strip_prefix('=').map(str::trim_start) {
+        return typed.is_empty() || holds(value, typed, true);
+    }
     (needle.as_bytes()[0].is_ascii_digit() && format!("{id:04}").contains(needle))
         || name.to_lowercase().contains(needle)
         || english.is_some_and(|s| s.to_lowercase().contains(needle))
+        || holds(value, needle, false)
+}
+
+/// Names of the eight stats. Empty if the version has no such stat.
+fn stat_labels(version: Option<Engine>) -> [&'static str; 8] {
+    match version {
+        Some(Engine::XP) => [
+            "Max HP ", "Max SP ", "STR ", "DEX ", "INT ", "PDEF ", "AGI ", "ATK ",
+        ],
+        Some(Engine::VX) => ["Max HP ", "Max MP ", "ATK ", "DEF ", "SPI ", "", "AGI ", ""],
+        _ => [
+            "Max HP ", "Max MP ", "ATK ", "DEF ", "MAT ", "MDF ", "AGI ", "LUK ",
+        ],
+    }
+}
+
+/// RPG Maker XP takes two stats from the equipment, and VX has only six.
+fn editable_stat(version: Option<Engine>, index: usize) -> bool {
+    !(matches!(version, Some(Engine::XP | Engine::VX)) && matches!(index, 5 | 7))
 }
 
 pub struct Trainer {
@@ -154,6 +223,8 @@ pub struct Trainer {
     state: SharedState,
     game: Option<Game>,
     tab: Tab,
+    quick: Quick,
+    search: scan::Bar,
     renpy: renpy::Inspector,
     unity: unity::Inspector,
     wolf: wolfrpg::Inspector,
@@ -217,6 +288,8 @@ impl Trainer {
             state,
             game: None,
             tab: Tab::Party,
+            quick: Default::default(),
+            search: Default::default(),
             renpy: Default::default(),
             unity: Default::default(),
             wolf: Default::default(),
@@ -260,6 +333,7 @@ impl Trainer {
             ..Default::default()
         };
         self.wolf = wolfrpg::Inspector::new(&game);
+        self.quick = Quick::new(&game);
         #[cfg(target_os = "linux")]
         {
             self.stray = needs_wrapper(&game.scripts) && !bridges::strays(&game).is_empty();
@@ -269,6 +343,7 @@ impl Trainer {
             bridges::launch_and_connect(game, self.state.clone(), &options)
                 .map_err(|e| e.to_string())?,
         );
+        self.quick.restore_locks(&self.state);
         self.wrapped_game = true;
         Ok(())
     }
@@ -306,6 +381,8 @@ impl Trainer {
                         .map(|app| app.id);
                 }
                 self.filters = Default::default();
+                self.search = Default::default();
+                self.quick = Quick::new(&game);
                 self.renpy = Default::default();
                 self.unity = Default::default();
                 self.wolf = wolfrpg::Inspector::new(&game);
@@ -330,6 +407,7 @@ impl Trainer {
                     self.options.steam_id = None;
                 }
                 self.game = None;
+                self.quick = Default::default();
                 self.message = error;
             }
         }
@@ -530,6 +608,7 @@ impl Trainer {
         self.message = match bridges::launch_and_connect(game, self.state.clone(), &self.options) {
             Ok(session) => {
                 self.session = Some(session);
+                self.quick.restore_locks(&self.state);
                 String::new()
             }
             Err(error) => {
@@ -738,6 +817,9 @@ impl Trainer {
         {
             self.wrapped_game = false;
         }
+        if self.session.is_some() {
+            self.quick.remember_locks(&self.state);
+        }
         if let Some(mut session) = self.session.take() {
             self.message = session.disconnect().unwrap_or_else(|e| e.to_string());
             eprintln!("{}", self.message);
@@ -745,62 +827,77 @@ impl Trainer {
                 .push_str(&format!("\n{}", session.launch_details));
         }
         self.draft = None;
-        self.renpy.clear_drafts();
-        self.unity.clear_session();
-        self.wolf.clear_session();
+        self.quick.end_session();
         *self.state.lock().unwrap() = Default::default();
     }
 
     fn editor(&mut self, ui: &mut Ui) {
         let Some(game) = &self.game else { return };
-        match game.engine {
-            EngineKind::RpgMaker(_) => (),
-            EngineKind::RenPy => {
-                return self.renpy.show(
-                    ui,
-                    self.session.as_ref(),
-                    &self.state,
-                    &self.translator,
-                    &mut self.message,
-                );
-            }
-            EngineKind::WolfRpg => {
-                return self.wolf.show(
-                    ui,
-                    self.session.as_ref(),
-                    &self.state,
-                    &self.translator,
-                    &mut self.message,
-                );
-            }
-            EngineKind::Unity(_) | EngineKind::Unreal | EngineKind::Godot { .. } => {
-                return self.unity.show(
-                    ui,
-                    game.engine,
-                    self.session.as_ref(),
-                    &self.state,
-                    &self.translator,
-                    &mut self.message,
-                );
-            }
-        }
+        let engine = game.engine;
         ui.horizontal_wrapped(|ui| {
-            for (tab, title) in [
-                (Tab::Party, "Party & Gold"),
-                (Tab::Items, "Items"),
-                (Tab::Switches, "Switches"),
-                (Tab::Variables, "Variables"),
-            ] {
-                ui.selectable_value(&mut self.tab, tab, title);
+            let quick = &mut self.quick;
+            quick.tab(ui);
+            match engine {
+                EngineKind::RpgMaker(_) => {
+                    for (tab, title) in [
+                        (Tab::Party, "Party & Gold"),
+                        (Tab::Items, "Items"),
+                        (Tab::Switches, "Switches"),
+                        (Tab::Variables, "Variables"),
+                        (Tab::Search, "Search by Value"),
+                    ] {
+                        quick::tab(ui, quick, &mut self.tab, tab, title);
+                    }
+                }
+                EngineKind::RenPy => self.renpy.tabs(ui, quick),
+                EngineKind::WolfRpg => self.wolf.tabs(ui, quick),
+                _ => self.unity.tabs(ui, quick, engine),
             }
         });
         ui.separator();
-        let Some(session) = self.session.as_ref().filter(|s| s.live()) else {
+        let session = self.session.as_ref();
+        if matches!(
+            engine,
+            EngineKind::Unity(_) | EngineKind::Unreal | EngineKind::Godot { .. }
+        ) {
+            self.unity.request(session, engine, self.quick.open);
+        }
+        let quick = &mut self.quick;
+        let (state, translator, message) = (&self.state, &self.translator, &mut self.message);
+        if quick.open {
+            return quick.show(ui, session, state, translator, message);
+        }
+        match engine {
+            EngineKind::RpgMaker(_) => (),
+            EngineKind::RenPy => {
+                let bar = &mut self.search;
+                return self
+                    .renpy
+                    .show(ui, bar, quick, session, state, translator, message);
+            }
+            EngineKind::WolfRpg => {
+                let bar = &mut self.search;
+                return self
+                    .wolf
+                    .show(ui, bar, quick, session, state, translator, message);
+            }
+            _ => {
+                let bar = &mut self.search;
+                return self
+                    .unity
+                    .show(ui, engine, bar, quick, session, state, translator, message);
+            }
+        }
+        let Some(session) = session.filter(|s| s.live()) else {
             ui.weak("Launch a supported game and load a save to edit live values.");
             return;
         };
-        let mut state = self.state.lock().unwrap();
+        let mut state = state.lock().unwrap();
         let state: &mut GameState = &mut state;
+        if self.tab == Tab::Search {
+            let bar = &mut self.search;
+            return scan::show(ui, bar, quick, engine, session, state, translator, message);
+        }
         let locks = &mut state.locks;
         let mut edited = None;
         match self.tab {
@@ -810,64 +907,46 @@ impl Trainer {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.strong("Gold");
-                            edited = lockable(ui, locks, &mut state.gold, "", |value| Edit::Gold {
-                                value,
-                            })
-                            .or(edited.take());
+                            let gold = &mut state.gold;
+                            edited =
+                                lockable(ui, locks, quick, gold, "", |value| Edit::Gold { value })
+                                    .or(edited.take());
                         });
                         ui.heading("Party");
                         if state.actors.is_empty() {
                             ui.weak("No party data loaded.");
                         }
-                        let engine = game.engine.rpg_version();
-                        let xp = engine == Some(Engine::XP);
-                        let labels = match engine {
-                            Some(Engine::XP) => [
-                                "Max HP ", "Max SP ", "STR ", "DEX ", "INT ", "PDEF ", "AGI ",
-                                "ATK ",
-                            ],
-                            Some(Engine::VX) => {
-                                ["Max HP ", "Max MP ", "ATK ", "DEF ", "SPI ", "", "AGI ", ""]
-                            }
-                            _ => [
-                                "Max HP ", "Max MP ", "ATK ", "DEF ", "MAT ", "MDF ", "AGI ",
-                                "LUK ",
-                            ],
-                        };
+                        let version = engine.rpg_version();
+                        let xp = version == Some(Engine::XP);
+                        let labels = stat_labels(version);
                         for (id, actor) in &mut state.actors {
                             ui.push_id(id, |ui| {
                                 ui.label(format!(
                                     "#{id}  {}",
-                                    self.translator.display_with_original(&actor.name)
+                                    translator.display_with_original(&actor.name)
                                 ))
                                 .on_hover_text(&actor.name);
                                 ui.horizontal_wrapped(|ui| {
-                                    for (field, n) in [
-                                        ("level", &mut actor.level),
-                                        ("hp", &mut actor.hp),
-                                        ("mp", &mut actor.mp),
+                                    let id = *id;
+                                    for (field, label, n) in [
+                                        (ActorField::Level, "LEVEL ", &mut actor.level),
+                                        (ActorField::Hp, "HP ", &mut actor.hp),
+                                        (
+                                            ActorField::Mp,
+                                            if xp { "SP " } else { "MP " },
+                                            &mut actor.mp,
+                                        ),
                                     ] {
-                                        let label = if xp && field == "mp" {
-                                            "SP".into()
-                                        } else {
-                                            field.to_uppercase()
-                                        };
-                                        edited =
-                                            lockable(ui, locks, n, &format!("{label} "), |n| {
-                                                Edit::Actor {
-                                                    id: *id,
-                                                    field,
-                                                    value: n.into(),
-                                                }
-                                            })
-                                            .or(edited.take());
+                                        edited = lockable(ui, locks, quick, n, label, |n| {
+                                            let value = n.into();
+                                            Edit::Actor { id, field, value }
+                                        })
+                                        .or(edited.take());
                                     }
-                                    edited = lockable(ui, locks, &mut actor.exp, "EXP ", |value| {
-                                        Edit::Actor {
-                                            id: *id,
-                                            field: "exp",
-                                            value,
-                                        }
+                                    let exp = &mut actor.exp;
+                                    edited = lockable(ui, locks, quick, exp, "EXP ", |value| {
+                                        let field = ActorField::Exp;
+                                        Edit::Actor { id, field, value }
                                     })
                                     .or(edited.take());
                                 });
@@ -877,17 +956,18 @@ impl Trainer {
                                             continue;
                                         }
                                         let value = &mut actor.stats[index];
-                                        if xp && matches!(index, 5 | 7) {
+                                        if !editable_stat(version, index) {
                                             ui.label(format!("{label}{value}"));
                                             continue;
                                         }
-                                        edited =
-                                            lockable(ui, locks, value, label, |value| Edit::Stat {
+                                        edited = lockable(ui, locks, quick, value, label, |v| {
+                                            Edit::Stat {
                                                 id: *id,
                                                 index,
-                                                value,
-                                            })
-                                            .or(edited.take());
+                                                value: v,
+                                            }
+                                        })
+                                        .or(edited.take());
                                     }
                                 });
                                 ui.separator();
@@ -899,9 +979,11 @@ impl Trainer {
                 ui,
                 self.tab,
                 &mut self.filters[0],
-                &self.translator,
+                translator,
+                quick,
                 &mut state.items,
                 locks,
+                LockKey::Item,
                 |id, n| Some(Edit::Item { id, value: *n }),
                 |ui, id, n| {
                     if number(ui, n, "Quantity ") {
@@ -909,13 +991,16 @@ impl Trainer {
                     }
                 },
             ),
+            Tab::Search => (),
             Tab::Switches => rows(
                 ui,
                 self.tab,
                 &mut self.filters[1],
-                &self.translator,
+                translator,
+                quick,
                 &mut state.switches,
                 locks,
+                LockKey::Switch,
                 |id, on| Some(Edit::Switch { id, value: *on }),
                 |ui, id, on| {
                     if ui.checkbox(on, "Enabled").changed() {
@@ -927,9 +1012,11 @@ impl Trainer {
                 ui,
                 self.tab,
                 &mut self.filters[2],
-                &self.translator,
+                translator,
+                quick,
                 &mut state.variables,
                 locks,
+                LockKey::Variable,
                 |id, value| {
                     lockable_variable(value).then(|| Edit::Variable {
                         id,
@@ -971,7 +1058,7 @@ impl Trainer {
             ),
         }
         if let Some(edit) = edited {
-            self.message = submit(session, locks, edit);
+            *message = submit(session, locks, edit);
         }
     }
 }
@@ -1065,15 +1152,22 @@ fn number(ui: &mut Ui, value: &mut impl egui::emath::Numeric, label: &str) -> bo
     .changed()
 }
 
-/// A number field and its lock. Returns the edit when the number changed.
+/// A number field with its lock and star. Returns the edit when the number
+/// changed.
 fn lockable<N: egui::emath::Numeric>(
     ui: &mut Ui,
     locks: &mut Locks,
+    quick: &mut Quick,
     value: &mut N,
     label: &str,
     edit: impl Fn(N) -> Edit,
 ) -> Option<Edit> {
     let locked = locks.contains_key(&edit(*value).key());
+    // Keep the three together instead of wrapping between them.
+    let digits = value.to_f64().to_string().len();
+    if ui.available_size_before_wrap().x < 110. + 8. * (label.len() + digits) as f32 {
+        ui.end_row();
+    }
     let changed = ui
         .scope(|ui| {
             if locked {
@@ -1083,6 +1177,7 @@ fn lockable<N: egui::emath::Numeric>(
         })
         .inner;
     lock_button(ui, locks, edit(*value));
+    quick.star(ui, edit(*value).key());
     changed.then(|| edit(*value))
 }
 
@@ -1093,13 +1188,15 @@ fn lockable_variable(value: &serde_json::Value) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rows<T>(
+fn rows<T: Listed>(
     ui: &mut Ui,
     tab: Tab,
     filter: &mut Filter,
     translator: &Translator,
+    quick: &mut Quick,
     values: &mut BTreeMap<u32, Named<T>>,
     locks: &mut Locks,
+    key: fn(u32) -> LockKey,
     lock: impl Fn(u32, &T) -> Option<Edit>,
     mut edit: impl FnMut(&mut Ui, u32, &mut T),
 ) {
@@ -1111,8 +1208,9 @@ fn rows<T>(
                 egui::TextEdit::singleline(&mut filter.query)
                     .id_salt(("search", tab))
                     .desired_width(width)
-                    .hint_text("Search by ID, original or English name"),
+                    .hint_text("Search by ID, name, translation or value"),
             )
+            .on_hover_text("500 finds IDs, names and values. #500 finds only this ID, =500 only values, and =on only switches that are on.")
             .changed();
         changed |= ui
             .checkbox(&mut filter.hide_unnamed, "Hide Empty / Unnamed")
@@ -1127,7 +1225,8 @@ fn rows<T>(
         } else {
             translator.english(&entry.name)
         };
-        if matches(id, &entry.name, translated, &needle, filter.hide_unnamed) {
+        let hidden = filter.hide_unnamed && entry.name.trim().is_empty();
+        if !hidden && matches(id, &entry.name, translated, &entry.value.json(), &needle) {
             keys.push(id);
         }
     }
@@ -1152,6 +1251,7 @@ fn rows<T>(
                     if let Some(restore) = restore {
                         lock_button(ui, locks, restore);
                     }
+                    quick.star(ui, key(id));
                     ui.monospace(format!("#{id:04}"));
                     let name = translator.display_with_original(&entry.name);
                     let width = if stacked {
@@ -1245,6 +1345,8 @@ impl Trainer {
             }
             self.disconnect();
         }
+        self.quick.sync(self.session.as_ref(), &self.state);
+        self.quick.save_when_due(ctx);
         #[cfg(target_os = "android")]
         if self.mobile.collapsed(ctx, self.session.as_ref()) {
             return;
@@ -1483,8 +1585,15 @@ fn deck_game_panels_fit() {
         name: if group == "match" { "0012F4A8" } else { &long }.into(),
         kind: kind.into(),
         value: value.into(),
+        previous: (group == "match").then(|| value.into()),
     };
-    let rpg = &["Party & Gold", "Items", "Switches", "Variables"][..];
+    let rpg = &[
+        "Party & Gold",
+        "Items",
+        "Switches",
+        "Variables",
+        "Search by Value",
+    ][..];
     let unity = &[
         "Speed & TimeScale",
         "PlayerPrefs",
@@ -1495,7 +1604,7 @@ fn deck_game_panels_fit() {
         (
             EngineKind::RenPy,
             Scripts::Unavailable,
-            &["Store Variables", "Flags (Booleans)", "Watchlist"],
+            &["Store Variables", "Flags (Booleans)", "Search by Value"],
         ),
         (EngineKind::Unity(UnityBackend::Mono), Scripts::Unity, unity),
         (
@@ -1504,25 +1613,23 @@ fn deck_game_panels_fit() {
                 csharp: false,
             },
             Scripts::Godot,
-            &["Autoloads & Globals", "Search by Value", "Watchlist"],
+            &["Autoloads & Globals", "Search by Value"],
         ),
-        (
-            EngineKind::WolfRpg,
-            Scripts::WolfRpg,
-            &["Search by Value", "Watchlist"],
-        ),
+        (EngineKind::WolfRpg, Scripts::WolfRpg, &["Search by Value"]),
     ] {
         let ctx = egui::Context::default();
         let mut trainer = Trainer::new(None);
         trainer.install_style(&ctx);
         trainer.scanning = None;
-        trainer.game = Some(Game {
+        let game = Game {
             root: long.trim().into(),
             executable: Some(PathBuf::from(long.trim())),
             engine,
             has_anticheat: false,
             scripts,
-        });
+        };
+        trainer.quick = Quick::new(&game);
+        trainer.game = Some(game);
         // The launcher with this game selected, then the connected game.
         deck_frame(&ctx, &mut trainer, None);
         trainer.session = Some(Session::test());
@@ -1581,38 +1688,74 @@ fn deck_game_panels_fit() {
                 state.store.insert(format!("{id} {long}"), value);
             }
         }
+        let click = |trainer: &mut Trainer, title: &str| {
+            let texts = deck_frame(&ctx, trainer, None);
+            let place = texts.iter().find(|(text, _)| text.starts_with(title));
+            let (_, place) = place.unwrap_or_else(|| panic!("no {title} in {texts:?}"));
+            deck_frame(&ctx, trainer, Some(place.center()))
+        };
         for tab in tabs {
-            let texts = deck_frame(&ctx, &mut trainer, None);
-            let place = texts.iter().find(|(text, _)| text == tab);
-            let (_, place) = place.unwrap_or_else(|| panic!("no {tab} in {texts:?}"));
-            let texts = deck_frame(&ctx, &mut trainer, Some(place.center()));
+            let mut texts = click(&mut trainer, tab);
+            let snapshot = !matches!(engine, EngineKind::Unity(_) | EngineKind::Godot { .. })
+                && engine != EngineKind::WolfRpg;
+            if *tab == "Search by Value" && snapshot {
+                texts = click(&mut trainer, "Unknown Initial Value");
+            }
             let rows = texts.iter().any(|(text, _)| text.contains("とても長い"));
             assert!(rows, "{engine:?} {tab} is empty");
-            if let Some((_, watch)) = texts.iter().find(|(text, _)| text == "Watch") {
-                deck_frame(&ctx, &mut trainer, Some(watch.center()));
+            if texts.iter().any(|(text, _)| text == "☆") {
+                click(&mut trainer, "☆");
             }
         }
+        for path in trainer.quick.paths() {
+            // The game now sends the pinned values under their paths.
+            let mut row = row("path", "String", &long);
+            row.id = path;
+            trainer.state.lock().unwrap().unity.rows.push(row);
+        }
+        // One value from each tab, with the longest name and a lock.
+        let texts = click(&mut trainer, "★ Quick (");
+        let rows = texts.iter().filter(|(text, _)| text == "★").count();
+        assert!((1..=tabs.len()).contains(&rows), "{engine:?} {texts:?}");
+        assert!(!texts.iter().any(|(text, _)| text.contains("right now")));
+        click(&mut trainer, "🔒");
+        assert_eq!(trainer.state.lock().unwrap().locks.len(), 1);
+        click(&mut trainer, "Add");
+        trainer.disconnect();
+        let texts = click(&mut trainer, "★ Quick (");
+        assert!(texts.iter().any(|(text, _)| text == "★"));
     }
 }
 
 #[test]
-fn match_ids_names_and_empty_labels() {
-    let hit = |q: &str| {
+fn match_ids_names_and_values() {
+    use serde_json::json;
+    let hit = |value: Value, q: &str| {
         matches(
             42,
             "薬草 Élite",
             Some("Healing Herb"),
+            &value,
             &q.to_lowercase(),
-            false,
         )
     };
-    for q in ["0042", "#42", "薬", "ÉLITE", "hErB"] {
-        assert!(hit(q));
+    for q in [
+        "0042", "#42", "薬", "ÉLITE", "hErB", "500", "=500", "= 500.0", "=",
+    ] {
+        assert!(hit(json!(500), q), "{q}");
     }
-    assert!(!hit("#4"));
-    assert!(!hit("sword"));
-    assert!(!matches(1, " \t", None, "", true));
-    assert!(matches(1, "", None, "1", false));
+    for q in ["#4", "#500", "=42", "50", "5000", "sword"] {
+        assert!(!hit(json!(500), q), "{q}");
+    }
+    assert!(hit(json!(-1.5), "-1.5") && hit(json!("500"), "=500"));
+    assert!(hit(json!("Dark Sword"), "sword") && !hit(json!("Dark Sword"), "=sword"));
+    // Half of all names contain "on".
+    assert!(hit(json!(true), "=on") && hit(json!(false), "=0"));
+    assert!(!hit(json!(true), "on") && !hit(json!(true), "=500"));
+    assert!(!hit(json!([500]), "500") && !hit(json!(NON_JSON), "json"));
+    assert!(matches(1, "", None, &json!(null), "1"));
+    // A name can hold the number as well.
+    assert!(matches(7, "Quest 500", None, &json!(0), "500"));
 }
 
 #[test]
@@ -1628,13 +1771,13 @@ fn only_scalar_variables_can_be_locked() {
 }
 
 #[test]
-fn lock_glyphs_have_a_font() {
+fn glyphs_of_buttons_have_a_font() {
     let ctx = egui::Context::default();
     crate::fonts::install(&ctx);
     let mut found = false;
     let _ = ctx.run(Default::default(), |ctx| {
         let font = egui::TextStyle::Button.resolve(&ctx.style());
-        found = ctx.fonts(|f| f.has_glyphs(&font, "🔒🔓"));
+        found = ctx.fonts(|f| f.has_glyphs(&font, "🔒🔓★☆↑↓≠↺−"));
     });
     assert!(found);
 }

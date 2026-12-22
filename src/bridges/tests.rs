@@ -83,12 +83,12 @@ fn preview_engines_have_no_bridge() {
 }
 
 #[cfg(target_os = "linux")]
-/// Find a value by number, narrow it down, edit and watch it. Returns the edit
-/// that sets it to `locked`.
-fn search_and_watch(
+/// Find a value by number and by its changes, then edit it and pin it by `path`.
+/// Returns the edit that sets it to `locked`.
+fn search_and_pin(
     session: &Session,
     state: &SharedState,
-    name: &str,
+    path: &str,
     value: &str,
     locked: &str,
 ) -> Edit {
@@ -100,39 +100,88 @@ fn search_and_watch(
     let wait = |what: &str, done: &dyn Fn(&UnityState) -> bool| {
         let start = Instant::now();
         while !done(&state.lock().unwrap().unity) {
-            assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+            if start.elapsed() > Duration::from_secs(8) {
+                let data = &state.lock().unwrap().unity;
+                let rows = &data.rows[..data.rows.len().min(5)];
+                let rows = serde_json::to_string(rows).unwrap();
+                panic!(
+                    "{what}: {} matches, {:?}, {rows}",
+                    data.matches, data.message
+                );
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    let hits = |data: &UnityState, value: &str| {
+    let name = path.rsplit('.').next().unwrap();
+    let hits = |data: &UnityState, value: &str, previous: &str| {
         !data.searching
             && data.matches == 1
-            && data
-                .rows
-                .iter()
-                .any(|r| r.group == "match" && r.name == name && r.value == value)
+            && data.rows.iter().any(|r| {
+                r.group == "match"
+                    && r.name == name
+                    && r.value == value
+                    && r.previous.as_deref() == Some(previous)
+            })
     };
+    let nothing = |data: &UnityState| !data.searching && data.matches == 0;
     send("view", "match", "", "");
     send("find", "", "", value);
-    wait("first scan", &|d| hits(d, value));
-    send("filter", "", "", "41");
-    wait("filter without a match", &|d| {
-        !d.searching && d.matches == 0
-    });
+    wait("first scan", &|d| hits(d, value, value));
+    send("filter", "", "exact", "41");
+    wait("filter without a match", &nothing);
     send("find", "", "", value);
-    wait("second scan", &|d| hits(d, value));
+    wait("second scan", &|d| hits(d, value, value));
     let row = state.lock().unwrap().unity.rows[0].clone();
-    send("match", &row.id, &row.kind, "50");
-    wait("edited match", &|d| hits(d, "50"));
-    send("filter", "", "", "50");
-    wait("matching filter", &|d| hits(d, "50"));
-    send("pin", &format!("match {}", row.id), &row.kind, "true");
-    send("clear", "", "", "");
-    send("view", "watch", "", "");
-    wait("watched row", &|d| {
-        d.matches == 0 && d.rows.len() == 1 && d.rows[0].id == row.id
+    let edit = |new: &str| send("match", &row.id, &row.kind, new);
+    edit("50");
+    wait("edited match", &|d| hits(d, "50", value));
+    // Every scan moves the baseline to the current value.
+    send("filter", "", "exact", "50");
+    wait("exact filter", &|d| hits(d, "50", "50"));
+    edit("60");
+    wait("a higher value", &|d| hits(d, "60", "50"));
+    send("filter", "", "increased", "");
+    wait("increased", &|d| hits(d, "60", "60"));
+    edit("55");
+    wait("a lower value", &|d| hits(d, "55", "60"));
+    send("filter", "", "decreased", "");
+    wait("decreased", &|d| hits(d, "55", "55"));
+    send("filter", "", "unchanged", "");
+    std::thread::sleep(Duration::from_millis(700));
+    wait("unchanged", &|d| hits(d, "55", "55"));
+    send("filter", "", "increased", "");
+    wait("the wrong direction", &nothing);
+    // Without a number, the change alone identifies the value.
+    send("find", "", "", "");
+    wait("unknown value", &|d| !d.searching && d.matches > 1);
+    send("track", path, "match", &row.id);
+    send("path", path, &row.kind, "65");
+    wait("an edit by path", &|d| {
+        let mut rows = d.rows.iter().filter(|r| r.group == "path");
+        rows.any(|r| r.id == path && r.value == "65")
     });
-    unity_edit("match", &row.id, &row.kind, locked)
+    send("filter", "", "changed", "");
+    wait("changed", &|d| hits(d, "65", "65"));
+    send("clear", "", "", "");
+    send("view", "none", "", "");
+    let pinned = |d: &UnityState, value: &str| {
+        d.matches == 0
+            && d.rows.len() == 1
+            && (&*d.rows[0].group, &*d.rows[0].id, &*d.rows[0].value) == ("path", path, value)
+            && d.rows[0].name == name
+    };
+    wait("pinned row", &|d| pinned(d, "65"));
+    send("untrack", path, "", "");
+    wait("no pins", &|d| d.rows.is_empty());
+    // As in the next session: only the path is known.
+    send("track", path, "", "");
+    send("track", &format!("{path}x"), "", "");
+    send("track", &format!("{path} [2]"), "", "");
+    wait("a value found by its path", &|d| pinned(d, "65"));
+    send("untrack", path, "", "");
+    wait("no pins", &|d| d.rows.is_empty());
+    // A saved lock can arrive before the path is followed.
+    unity_edit("path", path, &row.kind, locked)
 }
 
 /// Runs against a real game exported by `tests/godot/export.sh`.
@@ -283,7 +332,7 @@ fn godot_round_trip() {
     });
     send("scale", "", "Float", "2");
     wait("speed", &|d| d.scale == 2. && d.message.is_empty());
-    let target = search_and_watch(&session, &state, "gold", "43", "99");
+    let target = search_and_pin(&session, &state, "Global.gold", "43", "99");
     send("class", "", "", "");
     send("view", "global", "", "");
     lock_until(
@@ -398,7 +447,7 @@ fn unreal_mock_round_trip() {
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-    let target = search_and_watch(&session, &state, "金", "42", "99");
+    let target = search_and_pin(&session, &state, "GameInstance.金", "42", "99");
     lock_until(
         &session,
         &state,
@@ -503,7 +552,22 @@ fn unity_mock_round_trip() {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let target = search_and_watch(&session, &state, "hp", "57", "77");
+    let path = "勇者/PlayerStats.hp";
+    let target = search_and_pin(&session, &state, path, "57", "77");
+    // A saved preference is pinned by its key.
+    let coins = |value: &str| {
+        let start = Instant::now();
+        while !(state.lock().unwrap().unity.rows.iter())
+            .any(|r| (&*r.group, &*r.id, &*r.value) == ("path", "PlayerPrefs/coins", value))
+        {
+            assert!(start.elapsed() < Duration::from_secs(5), "coins {value}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    send("track", "PlayerPrefs/coins", "", "");
+    coins("6");
+    send("path", "PlayerPrefs/coins", "Int", "8");
+    coins("8");
     lock_until(
         &session,
         &state,
@@ -923,10 +987,38 @@ fn real_game_smoke() {
     send("find", "", "", "100");
     wait("scan finished", 120, &|d| !d.searching && d.matches > 0);
     show(&state.lock().unwrap().unity);
-    send("filter", "", "", "100");
+    send("filter", "", "exact", "100");
     std::thread::sleep(Duration::from_secs(3));
     wait("filter finished", 60, &|d| !d.searching && d.matches > 0);
     let row = state.lock().unwrap().unity.rows[0].clone();
+    // Follow it by its path, as the Quick tab does in the next session.
+    let path = match game.engine {
+        crate::detector::EngineKind::Unreal => format!("{}.{}", row.class_name, row.name),
+        crate::detector::EngineKind::Godot { .. } => format!("{}.{}", row.owner, row.name),
+        _ => format!("{}/{}.{}", row.owner, row.class_name, row.name),
+    };
+    send("track", &path, "", "");
+    wait(&path, 90, &|d| {
+        d.rows
+            .iter()
+            .any(|r| r.group == "path" && r.name == row.name)
+    });
+    send("untrack", &path, "", "");
+    send("find", "", "", "");
+    std::thread::sleep(Duration::from_secs(1));
+    wait("unknown scan", 180, &|d| !d.searching && d.matches > 0);
+    show(&state.lock().unwrap().unity);
+    for kind in ["unchanged", "changed"] {
+        send("filter", "", kind, "");
+        std::thread::sleep(Duration::from_secs(1));
+        wait(kind, 180, &|d| !d.searching);
+        show(&state.lock().unwrap().unity);
+    }
+    send("find", "", "", "100");
+    std::thread::sleep(Duration::from_secs(1));
+    wait("last scan", 120, &|d| {
+        !d.searching && d.rows.iter().any(|r| r.group == "match" && r.id == row.id)
+    });
     let lock = unity_edit("match", &row.id, &row.kind, "101");
     lock_until(&session, &state, [lock], |s| {
         s.unity
@@ -1022,22 +1114,22 @@ fn end_to_end() {
             Edit::Item { id: 1, value: 12 },
             Edit::Actor {
                 id: 1,
-                field: "hp",
+                field: crate::state::ActorField::Hp,
                 value: 50,
             },
             Edit::Actor {
                 id: 1,
-                field: "mp",
+                field: crate::state::ActorField::Mp,
                 value: 25,
             },
             Edit::Actor {
                 id: 1,
-                field: "exp",
+                field: crate::state::ActorField::Exp,
                 value: 300,
             },
             Edit::Actor {
                 id: 1,
-                field: "level",
+                field: crate::state::ActorField::Level,
                 value: 4,
             },
             Edit::Stat {
@@ -1077,7 +1169,7 @@ fn end_to_end() {
                 Edit::Gold { value: 640 },
                 Edit::Actor {
                     id: 1,
-                    field: "hp",
+                    field: crate::state::ActorField::Hp,
                     value: 64,
                 },
             ],

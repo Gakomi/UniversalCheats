@@ -2,23 +2,39 @@ use crate::bridges::Edit;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
 };
 
 pub type SharedState = Arc<Mutex<GameState>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActorField {
+    Level,
+    Hp,
+    Mp,
+    Exp,
+}
+
+/// Bridge action for values followed by name. See `QuickEntry`.
+pub const PATH: &str = "path";
+/// Bridge action for search results, which are the only WOLF RPG values.
+pub const MATCH: &str = "match";
+
 /// Identifies one editable value, independent of what it is set to.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LockKey {
     Gold,
-    Actor(u32, &'static str),
+    Actor(u32, ActorField),
     Stat(u32, usize),
     Item(u32),
     Switch(u32),
     Variable(u32),
     Store(String),
-    /// Bridge action (scale, pref, field, global) and row ID.
+    /// Bridge action (scale, pref, field, global, match, path) and row ID.
     Unity(String, String),
 }
 
@@ -33,8 +49,8 @@ pub fn toggle_lock(locks: &mut Locks, edit: LockedValue) {
     }
     // Level and EXP derive from each other. Holding both could fight forever.
     match key {
-        LockKey::Actor(id, "level") => locks.remove(&LockKey::Actor(id, "exp")),
-        LockKey::Actor(id, "exp") => locks.remove(&LockKey::Actor(id, "level")),
+        LockKey::Actor(id, ActorField::Level) => locks.remove(&LockKey::Actor(id, ActorField::Exp)),
+        LockKey::Actor(id, ActorField::Exp) => locks.remove(&LockKey::Actor(id, ActorField::Level)),
         _ => None,
     };
     locks.insert(key, edit);
@@ -43,6 +59,118 @@ pub fn toggle_lock(locks: &mut Locks, edit: LockedValue) {
 /// JavaScript has no integer/float distinction, so 5 and 5.0 are equal here.
 fn same(a: &Value, b: &Value) -> bool {
     a == b || matches!((a.as_f64(), b.as_f64()), (Some(a), Some(b)) if a == b)
+}
+
+/// A value pinned to the Quick tab. Unity, Unreal and Godot values are keyed by
+/// a path such as `Player/PlayerStats.hp`, which the bridge looks up again after
+/// a restart. WOLF RPG addresses change every time, so only `kind` is saved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuickEntry {
+    pub key: LockKey,
+    #[serde(default)]
+    pub label: String,
+    /// Type of a WOLF RPG value. Empty for all others.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    /// The locked value, held again in the next session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<Edit>,
+}
+
+impl QuickEntry {
+    pub fn new(key: LockKey) -> Self {
+        Self {
+            key,
+            label: String::new(),
+            kind: String::new(),
+            lock: None,
+        }
+    }
+
+    /// Refers to a memory address, which means nothing in another run.
+    pub fn is_address(&self) -> bool {
+        matches!(&self.key, LockKey::Unity(action, _) if action == MATCH)
+    }
+
+    /// Keeps the label and type of an address until the value is found again.
+    pub fn unbind(&mut self) {
+        if self.is_address() {
+            self.key = LockKey::Unity(MATCH.into(), String::new());
+            self.lock = None;
+        }
+    }
+
+    pub fn is_unbound(&self) -> bool {
+        matches!(&self.key, LockKey::Unity(action, id) if action == MATCH && id.is_empty())
+    }
+}
+
+/// How the next scan compares a value with the one from the previous scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compare {
+    Exact,
+    Increased,
+    Decreased,
+    Changed,
+    Unchanged,
+}
+
+impl Compare {
+    /// With the name used in bridge commands.
+    pub const ALL: [(Self, &'static str); 5] = [
+        (Self::Exact, "exact"),
+        (Self::Increased, "increased"),
+        (Self::Decreased, "decreased"),
+        (Self::Changed, "changed"),
+        (Self::Unchanged, "unchanged"),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(c, _)| *c == self).unwrap().1
+    }
+
+    /// `order` is how the current value compares with the previous one.
+    pub fn accepts(self, order: Ordering) -> bool {
+        match self {
+            // Needs a number instead.
+            Self::Exact => false,
+            Self::Increased => order.is_gt(),
+            Self::Decreased => order.is_lt(),
+            Self::Changed => order.is_ne(),
+            Self::Unchanged => order.is_eq(),
+        }
+    }
+}
+
+/// A number as displayed by a game: 100 finds 99.6 and 25.5 finds 25.52.
+#[derive(Clone, Copy)]
+pub struct Target {
+    value: f64,
+    tolerance: f64,
+}
+
+impl Target {
+    pub fn parse(text: &str) -> Option<Self> {
+        let decimals = text.split_once('.').map_or(0, |(_, d)| d.len().min(15));
+        Some(Self {
+            value: text.parse().ok().filter(|v: &f64| v.is_finite())?,
+            tolerance: 0.5 * 0.1f64.powi(decimals as i32),
+        })
+    }
+
+    pub fn matches(&self, value: f64) -> bool {
+        (value - self.value).abs() <= self.tolerance
+    }
+}
+
+/// Search results of RPG Maker and Ren'Py, whose snapshots hold every value.
+/// Other bridges search inside the game, keep the previous values there and
+/// send them with the results shown (`UnityRow::previous`).
+#[derive(Default)]
+pub struct Scan {
+    /// The value each result had at the previous scan. Flags count as 0 and 1.
+    pub previous: BTreeMap<LockKey, f64>,
+    pub started: bool,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -56,6 +184,9 @@ pub struct UnityRow {
     pub name: String,
     pub kind: String,
     pub value: String,
+    /// Search results only: the value at the previous scan.
+    #[serde(default)]
+    pub previous: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -91,9 +222,11 @@ pub struct GameState {
     /// Trainer-side only. Snapshots from the game never contain locks.
     #[serde(skip)]
     pub locks: Locks,
-    /// Database names on screen, for translation. WOLF RPG only.
+    /// Quick labels or WOLF RPG database names on screen, for translation.
     #[serde(skip)]
     pub names: Vec<String>,
+    #[serde(skip)]
+    pub scan: Scan,
     #[serde(default)]
     pub unity: UnityState,
     #[serde(default)]
@@ -106,60 +239,130 @@ pub struct GameState {
 }
 
 impl GameState {
-    /// Replace the game's values while keeping the user's locks.
+    /// Replace the game's values and keep what belongs to the trainer.
     pub fn replace(&mut self, snapshot: Self) {
-        let locks = std::mem::take(&mut self.locks);
-        *self = Self { locks, ..snapshot };
+        *self = Self {
+            locks: std::mem::take(&mut self.locks),
+            names: std::mem::take(&mut self.names),
+            scan: std::mem::take(&mut self.scan),
+            ..snapshot
+        };
     }
 
     /// Locks whose value is present in this snapshot but no longer holds.
     pub fn drifted(&self) -> impl Iterator<Item = &LockKey> {
         self.locks
             .iter()
-            .filter(|(_, edit)| self.holds(edit) == Some(false))
+            .filter(|(key, edit)| self.current(key).is_some_and(|now| !same_value(&now, edit)))
             .map(|(key, _)| key)
     }
 
-    fn holds(&self, edit: &LockedValue) -> Option<bool> {
-        Some(match edit {
-            Edit::Gold { value } => self.gold == *value,
-            Edit::Actor { id, field, value } => {
+    /// The edit that would set a value to what it is now. `None` if the game
+    /// has no such value.
+    pub fn current(&self, key: &LockKey) -> Option<Edit> {
+        Some(match key {
+            LockKey::Gold => Edit::Gold { value: self.gold },
+            LockKey::Actor(id, field) => {
                 let actor = self.actors.get(id)?;
-                *value
-                    == match *field {
-                        "level" => actor.level.into(),
-                        "hp" => actor.hp.into(),
-                        "mp" => actor.mp.into(),
-                        _ => actor.exp,
-                    }
-            }
-            Edit::Stat { id, index, value } => self.actors.get(id)?.stats.get(*index)? == value,
-            Edit::Item { id, value } => self.items.get(id)?.value == *value,
-            Edit::Switch { id, value } => self.switches.get(id)?.value == *value,
-            Edit::Variable { id, value } => same(&self.variables.get(id)?.value, value),
-            Edit::Store { key, value } => same(self.store.get(key)?, value),
-            Edit::Unity {
-                action,
-                id,
-                kind,
-                value,
-            } => {
-                if action == "scale" {
-                    return Some(value.parse() == Ok(self.unity.scale));
+                Edit::Actor {
+                    id: *id,
+                    field: *field,
+                    value: match field {
+                        ActorField::Level => actor.level.into(),
+                        ActorField::Hp => actor.hp.into(),
+                        ActorField::Mp => actor.mp.into(),
+                        ActorField::Exp => actor.exp,
+                    },
                 }
-                let row = self
-                    .unity
-                    .rows
-                    .iter()
-                    .find(|r| r.id == *id && r.group == *action)?;
-                match kind.as_str() {
-                    "Float" => value.parse::<f32>().ok()? == row.value.parse::<f32>().ok()?,
-                    "Double" => value.parse::<f64>().ok()? == row.value.parse::<f64>().ok()?,
-                    "Bool" => value.eq_ignore_ascii_case(&row.value),
-                    _ => *value == row.value,
+            }
+            LockKey::Stat(id, index) => Edit::Stat {
+                id: *id,
+                index: *index,
+                value: *self.actors.get(id)?.stats.get(*index)?,
+            },
+            LockKey::Item(id) => Edit::Item {
+                id: *id,
+                value: self.items.get(id)?.value,
+            },
+            LockKey::Switch(id) => Edit::Switch {
+                id: *id,
+                value: self.switches.get(id)?.value,
+            },
+            LockKey::Variable(id) => Edit::Variable {
+                id: *id,
+                value: self.variables.get(id)?.value.clone(),
+            },
+            LockKey::Store(key) => Edit::Store {
+                key: key.clone(),
+                value: self.store.get(key)?.clone(),
+            },
+            LockKey::Unity(action, id) => {
+                let (kind, value) = if action == "scale" {
+                    ("Float".into(), self.unity.scale.to_string())
+                } else {
+                    let row = self.unity.row(action, id)?;
+                    (row.kind.clone(), row.value.clone())
+                };
+                Edit::Unity {
+                    action: action.clone(),
+                    id: id.clone(),
+                    kind,
+                    value,
                 }
             }
         })
+    }
+
+    /// Every value of an RPG Maker or Ren'Py game.
+    fn keys(&self) -> impl Iterator<Item = LockKey> {
+        use ActorField::{Exp, Hp, Level, Mp};
+        [LockKey::Gold]
+            .into_iter()
+            .chain(self.actors.keys().flat_map(|&id| {
+                let fields = [Level, Hp, Mp, Exp].map(|field| LockKey::Actor(id, field));
+                let stats = (0..8).map(move |index| LockKey::Stat(id, index));
+                fields.into_iter().chain(stats)
+            }))
+            .chain(self.items.keys().copied().map(LockKey::Item))
+            .chain(self.switches.keys().copied().map(LockKey::Switch))
+            .chain(self.variables.keys().copied().map(LockKey::Variable))
+            .chain(self.store.keys().cloned().map(LockKey::Store))
+    }
+
+    /// Finds a number, or without one records every number and flag.
+    pub fn first_scan(&mut self, target: Option<Target>, editable: impl Fn(&LockKey) -> bool) {
+        self.scan = Scan {
+            previous: self
+                .keys()
+                .filter(editable)
+                .filter_map(|key| {
+                    let (now, flag) = number(&self.current(&key)?)?;
+                    target
+                        .is_none_or(|t| !flag && t.matches(now))
+                        .then_some((key, now))
+                })
+                .collect(),
+            started: true,
+        };
+    }
+
+    /// Narrows the results. Their current values become the new previous ones.
+    pub fn next_scan(&mut self, compare: Compare, target: Option<Target>) {
+        let mut results = std::mem::take(&mut self.scan.previous);
+        results.retain(|key, previous| {
+            let Some((now, flag)) = self.current(key).as_ref().and_then(number) else {
+                return false;
+            };
+            let kept = match target {
+                Some(target) if compare == Compare::Exact => !flag && target.matches(now),
+                _ => now
+                    .partial_cmp(previous)
+                    .is_some_and(|order| compare.accepts(order)),
+            };
+            *previous = now;
+            kept
+        });
+        self.scan.previous = results;
     }
 
     /// Only label text crosses the translation boundary, never game values or IDs.
@@ -181,6 +384,48 @@ impl GameState {
             }))
             .map(str::trim)
             .filter(|name| !name.is_empty())
+    }
+}
+
+impl UnityState {
+    pub fn row(&self, group: &str, id: &str) -> Option<&UnityRow> {
+        self.rows.iter().find(|r| r.id == id && r.group == group)
+    }
+}
+
+/// A numeric value, and whether it is a flag.
+fn number(edit: &Edit) -> Option<(f64, bool)> {
+    Some(match edit {
+        Edit::Gold { value } | Edit::Actor { value, .. } => (*value as f64, false),
+        Edit::Stat { value, .. } => (*value as f64, false),
+        Edit::Item { value, .. } => (f64::from(*value), false),
+        Edit::Switch { value, .. } => (f64::from(*value), true),
+        Edit::Variable { value, .. } | Edit::Store { value, .. } => match value.as_bool() {
+            Some(flag) => (f64::from(flag), true),
+            None => (value.as_f64()?, false),
+        },
+        Edit::Unity { .. } => return None,
+    })
+}
+
+/// Whether two edits of the same value set it to the same amount.
+fn same_value(a: &Edit, b: &Edit) -> bool {
+    match (a, b) {
+        (Edit::Variable { value: a, .. }, Edit::Variable { value: b, .. })
+        | (Edit::Store { value: a, .. }, Edit::Store { value: b, .. }) => same(a, b),
+        (Edit::Unity { value: a, .. }, Edit::Unity { kind, value: b, .. }) => {
+            fn equal<T: std::str::FromStr + PartialEq>(a: &str, b: &str) -> bool {
+                a.parse::<T>()
+                    .is_ok_and(|a| b.parse::<T>().is_ok_and(|b| a == b))
+            }
+            match kind.as_str() {
+                "Float" => equal::<f32>(a, b),
+                "Double" => equal::<f64>(a, b),
+                "Bool" => a.eq_ignore_ascii_case(b),
+                _ => a == b,
+            }
+        }
+        _ => a == b,
     }
 }
 
@@ -221,7 +466,7 @@ fn locks_survive_snapshots_and_report_drift() {
 #[test]
 fn level_and_exp_locks_are_exclusive() {
     let mut locks = Locks::new();
-    for field in ["exp", "level", "hp"] {
+    for field in [ActorField::Exp, ActorField::Level, ActorField::Hp] {
         toggle_lock(
             &mut locks,
             Edit::Actor {
@@ -231,6 +476,68 @@ fn level_and_exp_locks_are_exclusive() {
             },
         );
     }
-    assert!(!locks.contains_key(&LockKey::Actor(1, "exp")));
+    assert!(!locks.contains_key(&LockKey::Actor(1, ActorField::Exp)));
     assert_eq!(locks.len(), 2);
+}
+
+#[test]
+fn scans_narrow_down_by_change() {
+    use serde_json::json;
+    fn named<T>(value: T) -> Named<T> {
+        Named {
+            name: String::new(),
+            value,
+        }
+    }
+    let mut state = GameState {
+        gold: 100,
+        ..Default::default()
+    };
+    state.actors.insert(1, Actor::default());
+    state.items.insert(1, named(100));
+    state.switches.insert(1, named(false));
+    for (id, value) in [json!(100), json!(99.6), json!("100"), json!(true), json!(7)]
+        .into_iter()
+        .enumerate()
+    {
+        state.variables.insert(id as u32, named(value));
+    }
+    let found = |state: &GameState| state.scan.previous.keys().cloned().collect::<Vec<_>>();
+    let variable = LockKey::Variable;
+    state.first_scan(Target::parse("100"), |_| true);
+    assert_eq!(
+        found(&state),
+        [LockKey::Gold, LockKey::Item(1), variable(0), variable(1)]
+    );
+    // Snapshots keep the results. A lost value drops out at the next scan.
+    let mut snapshot = GameState {
+        gold: 90,
+        ..Default::default()
+    };
+    snapshot.items.insert(1, named(110));
+    snapshot.variables.insert(0, named(json!(100)));
+    state.replace(snapshot);
+    assert_eq!(state.scan.previous[&LockKey::Gold], 100.);
+    state.next_scan(Compare::Changed, None);
+    assert_eq!(found(&state), [LockKey::Gold, LockKey::Item(1)]);
+    // The baseline has moved to the current values.
+    assert_eq!(state.scan.previous[&LockKey::Gold], 90.);
+    state.next_scan(Compare::Unchanged, None);
+    assert_eq!(found(&state).len(), 2);
+    state.gold = 80;
+    state.next_scan(Compare::Decreased, None);
+    assert_eq!(found(&state), [LockKey::Gold]);
+
+    // Without a number, flags are searched too.
+    state.switches.insert(1, named(false));
+    state.first_scan(None, |key| *key != LockKey::Gold);
+    assert_eq!(
+        found(&state),
+        [LockKey::Item(1), LockKey::Switch(1), variable(0)]
+    );
+    state.switches.insert(1, named(true));
+    state.next_scan(Compare::Increased, None);
+    assert_eq!(found(&state), [LockKey::Switch(1)]);
+    state.next_scan(Compare::Exact, Target::parse("1"));
+    assert!(found(&state).is_empty() && state.scan.started);
 }

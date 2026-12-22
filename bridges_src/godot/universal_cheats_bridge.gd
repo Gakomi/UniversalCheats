@@ -18,6 +18,8 @@ const MAX_DEPTH = 5
 # Collections which contain themselves many times must not keep a search busy.
 const MAX_VISITED = 20000000
 const MAX_FOUND = 50000
+# Without a number to look for, every value is kept.
+const MAX_UNKNOWN = 200000
 const SHOWN = 500
 const MAX_TEXT = 256
 # Indexed by typeof(). The first types have the same numbers in both versions.
@@ -46,7 +48,14 @@ var layouts = {}
 var globals = []
 var fields = []
 var found = []
-var pins = {}
+# The value each result had at the last scan.
+var previous = []
+# Pinned values by path, such as Global.stats["vit"]. Instance IDs change with
+# every start, so they are found by the name of the node or its script. " [2]"
+# at the end means the second node which fits.
+var tracks = {}
+var binder = null
+var next_bind = 0
 var locks = {}
 var view = ""
 var filter = ""
@@ -103,6 +112,11 @@ func _process(_delta):
 		_start_walk("global", null)
 	while walk != null and _now() < deadline:
 		_step_walk()
+	if binder == null and now >= next_bind and now >= quiet_until:
+		next_bind = now + 3 * SECOND
+		_start_binder()
+	while binder != null and _now() < deadline:
+		_step_binder()
 	if snapshot == null and now >= next_snapshot and sent >= outgoing.size():
 		_start_snapshot(now)
 	while snapshot != null and _now() < deadline:
@@ -154,7 +168,10 @@ func _release():
 	globals = []
 	fields = []
 	found = []
-	pins = {}
+	previous = []
+	tracks = {}
+	binder = null
+	next_bind = 0
 	locks = {}
 	view = ""
 	filter = ""
@@ -212,12 +229,14 @@ func _command(text):
 		view = id
 		stale = true
 		return
-	if action == "pin":
-		if value == "true":
-			var split = id.find(" ")
-			pins[id] = [id.substr(0, split), _slot(id.substr(split + 1, id.length()))]
-		else:
-			pins.erase(id)
+	if action == "track":
+		_track(id)
+		if value != "" and tracks.has(id):
+			# Pinned from a list: this very node, until it is gone.
+			tracks[id].slot = _slot(value)
+		return
+	if action == "untrack":
+		tracks.erase(id)
 		return
 	if cmd.has("op"):
 		var key = action + "\n" + id
@@ -234,16 +253,23 @@ func _command(text):
 		stale = true
 	elif action == "find":
 		found = []
-		_start_walk("match", _goal(value))
+		previous = []
+		_start_walk("match", _goal("any" if value == "" else "exact", value))
 	elif action == "filter":
-		_start_walk("match", _goal(value))
+		if walk != null and walk.goal != null:
+			message = "The previous scan is still running"
+			return
+		_start_walk("match", _goal(str(cmd.get("kind")), value))
 		walk.kept = found
 	elif action == "clear":
 		found = []
+		previous = []
 		if walk != null and walk.goal != null:
 			walk = null
 	elif action == "scale":
 		_set_scale(_parse("Double", value))
+	elif action == "path":
+		_write(tracks[id].slot if tracks.has(id) else null, _parse(cmd.get("kind"), value))
 	else:
 		_write(_slot(id), _parse(cmd.get("kind"), value))
 
@@ -270,8 +296,11 @@ func _set_scale(value):
 
 func _lock(key, group, id, value):
 	# "stored" is what the game kept of our value, in case it limits it.
-	locks[key] = {"group": group, "value": value, "stored": value,
-		"slot": null if group == "scale" else _slot(id)}
+	locks[key] = {"group": group, "id": id, "value": value, "stored": value,
+		"slot": null if group == "scale" or group == "path" else _slot(id)}
+	# A saved lock can come before its node exists.
+	if group == "path" and not tracks.has(id):
+		_track(id)
 
 
 func _hold():
@@ -280,11 +309,14 @@ func _hold():
 			if Engine.time_scale != item.value:
 				_set_scale(item.value)
 			continue
-		var current = _read(item.slot)
+		var slot = item.slot
+		if item.group == "path":
+			slot = tracks[item.id].slot if tracks.has(item.id) else null
+		var current = _read(slot)
 		if typeof(current) != typeof(item.value) or current == item.value or current == item.stored:
 			continue
-		_assign(item.slot, item.value)
-		item.stored = _read(item.slot)
+		_assign(slot, item.value)
+		item.stored = _read(slot)
 
 
 # --- Values -------------------------------------------------------------------
@@ -394,6 +426,8 @@ func _child(holder, key):
 
 # Null unless the value is a scalar.
 func _read(slot):
+	if slot == null:
+		return null
 	var value = _node(slot[0])
 	if value == null:
 		return null
@@ -446,8 +480,9 @@ func _class_of(object):
 
 # --- Listing and searching ----------------------------------------------------
 
-# Matches what a game displays: 100 finds 99.6 and 25.5 finds 25.52.
-func _goal(text):
+# What a scan keeps. A number matches what a game displays: 100 finds 99.6 and
+# 25.5 finds 25.52.
+func _goal(mode, text):
 	var dot = text.find(".")
 	var digits = 0 if dot < 0 else text.length() - dot - 1
 	var number = float(text)
@@ -456,20 +491,34 @@ func _goal(text):
 		whole = int(text)
 	elif number == floor(number):
 		whole = int(number)
-	return {"number": number, "whole": whole, "tolerance": 0.5 * pow(10, -digits)}
+	return {"mode": mode, "number": number, "whole": whole, "tolerance": 0.5 * pow(10, -digits)}
 
 
-func _hits(goal, value):
-	if typeof(value) == 2:
-		return goal.whole != null and value == goal.whole
-	return typeof(value) == 3 and abs(value - goal.number) <= goal.tolerance
+# "last" is the value at the last scan. Only numbers and flags are searched.
+func _hits(goal, value, last):
+	var type = typeof(value)
+	if type < 1 or type > 3 or value != value:
+		return false
+	if goal.mode == "any":
+		return true
+	if goal.mode == "exact":
+		if type == 2:
+			return goal.whole != null and value == goal.whole
+		return type == 3 and abs(value - goal.number) <= goal.tolerance
+	if typeof(last) != type:
+		return false
+	if goal.mode == "increased":
+		return float(value) > float(last) if type == 1 else value > last
+	if goal.mode == "decreased":
+		return float(value) < float(last) if type == 1 else value < last
+	return (value == last) == (goal.mode == "unchanged")
 
 
 # Without a goal, list the values that match the filter.
 func _start_walk(kind, goal):
 	# "queue" has the collections and objects still to visit, "holder" the
 	# current one. "seen" has the objects, which may refer to each other.
-	walk = {"kind": kind, "goal": goal, "nodes": [], "kept": null, "at": 0, "out": [],
+	walk = {"kind": kind, "goal": goal, "nodes": [], "kept": null, "at": 0, "out": [], "values": [],
 		"queue": [], "next": 0, "current": null, "keys": null, "count": 0, "visited": 0, "seen": {}}
 	for node in get_tree().root.get_children():
 		if node == self:
@@ -488,9 +537,11 @@ func _step_walk():
 	if walk.kept != null:
 		if walk.at < walk.kept.size():
 			var slot = walk.kept[walk.at]
-			walk.at += 1
-			if _hits(walk.goal, _read(slot)):
+			var now = _read(slot)
+			if _hits(walk.goal, now, previous[walk.at]):
 				walk.out.append(slot)
+				walk.values.append(now)
+			walk.at += 1
 			return
 	elif walk.current != null:
 		_visit()
@@ -519,6 +570,7 @@ func _step_walk():
 		fields = walk.out
 	else:
 		found = walk.out
+		previous = walk.values
 	walk = null
 	next_snapshot = 0
 
@@ -577,8 +629,14 @@ func _visit():
 				if not _list(entry, key):
 					done = true
 					break
-			elif _hits(goal, value) and walk.out.size() < MAX_FOUND and (list or _usable(key)):
+			elif _hits(goal, value, null) and (list or _usable(key)):
+				var limit = MAX_UNKNOWN if goal.mode == "any" else MAX_FOUND
+				if walk.out.size() >= limit:
+					message = "Stopped after %d values, so the right one may be missing." % limit
+					_end_walk()
+					return
 				walk.out.append([entry[0], entry[1] + [key]])
+				walk.values.append(value)
 		elif entry[1].size() + 1 < MAX_DEPTH and (type == TYPE_OBJECT or _is_collection(type)) \
 				and (list or _usable(key)):
 			_enqueue(entry, key, value)
@@ -638,23 +696,104 @@ func _list(entry, key):
 	return true
 
 
+# --- Pinned values ------------------------------------------------------------
+
+func _track(path):
+	var rest = path
+	var index = 1
+	var at = path.rfind(" [")
+	if at > 0:
+		var number = path.substr(at + 2, path.length() - at - 3)
+		if path == path.substr(0, at) + " [" + str(int(number)) + "]":
+			rest = path.substr(0, at)
+			index = int(number)
+	var dot = rest.find(".")
+	if dot < 1:
+		message = "Enter a path such as Global.gold"
+		return
+	tracks[path] = {"node": rest.substr(0, dot), "rest": rest.substr(dot, rest.length()),
+		"index": index, "left": 0, "slot": null}
+	next_bind = 0
+
+
+func _start_binder():
+	var todo = []
+	for track in tracks.values():
+		if _read(track.slot) == null:
+			track.left = track.index
+			todo.append(track)
+	if todo.size() > 0:
+		binder = {"nodes": [get_tree().root.get_instance_id()], "todo": todo}
+
+
+func _step_binder():
+	if binder.nodes.size() == 0 or binder.todo.size() == 0:
+		binder = null
+		next_snapshot = 0
+		return
+	var node = _node(binder.nodes.pop_back())
+	if node == null or node == self:
+		return
+	for i in range(node.get_child_count() - 1, -1, -1):
+		binder.nodes.append(node.get_child(i).get_instance_id())
+	for track in binder.todo.duplicate():
+		if str(node.name) != track.node and _class_of(node) != track.node:
+			continue
+		var path = _follow(node, track.rest)
+		if path == null:
+			continue
+		track.left -= 1
+		if track.left == 0:
+			track.slot = [node.get_instance_id(), path]
+			binder.todo.erase(track)
+
+
+# Turns text such as .stats["vit"] into keys. Null if there is no such value.
+func _follow(holder, text):
+	var path = []
+	while text != "":
+		var keys = []
+		if typeof(holder) == TYPE_OBJECT:
+			keys = _layout(holder)
+		elif typeof(holder) == TYPE_DICTIONARY:
+			keys = holder.keys()
+		elif _is_collection(typeof(holder)):
+			keys = [int(text.substr(1, text.length()))]
+		var known = false
+		for key in keys:
+			if not _usable(key):
+				continue
+			var part = _suffix(holder, key)
+			var rest = text.substr(part.length(), text.length())
+			if text.begins_with(part) and (rest == "" or rest.begins_with(".") or rest.begins_with("[")):
+				holder = _child(holder, key)
+				path.append(key)
+				text = rest
+				known = true
+				break
+		if not known or holder == null:
+			return null
+	return path
+
+
 # --- Snapshots ----------------------------------------------------------------
 
 func _start_snapshot(now):
 	next_snapshot = now + 350000
 	var parts = []
-	# Watched and locked values are sent whichever tab is open.
-	for pin in pins.values():
-		parts.append([pin[0], [pin[1]], 1])
-	for item in locks.values():
-		if item.slot != null:
-			parts.append([item.group, [item.slot], 1])
+	# Pinned and locked values are sent whichever tab is open.
+	for path in tracks:
+		if tracks[path].slot != null:
+			parts.append(["path", [tracks[path].slot], 1, path])
 	if view == "" or view == "global":
 		parts.append(["global", globals, globals.size()])
 	if view == "field":
 		parts.append(["field", fields, fields.size()])
 	if view == "match":
-		parts.append(["match", found, int(min(found.size(), SHOWN))])
+		parts.append(["match", found, int(min(found.size(), SHOWN)), null, previous])
+	for item in locks.values():
+		if item.slot != null:
+			parts.append([item.group, [item.slot], 1])
 	snapshot = {"parts": parts, "part": 0, "at": 0, "rows": [], "seen": {}, "owners": {}}
 
 
@@ -675,13 +814,15 @@ func _step_snapshot():
 		snapshot.at = 0
 		return
 	var slot = part[1][snapshot.at]
+	var last = part[4][snapshot.at] if part.size() > 4 else null
 	snapshot.at += 1
 	var value = _read(slot)
 	if value == null or typeof(value) == TYPE_STRING and not _printable(value):
 		return
 	if slot.size() == 2:
 		_describe(slot)
-	var key = part[0] + slot[2]
+	var id = part[3] if part.size() == 4 else slot[2]
+	var key = part[0] + id
 	if snapshot.seen.has(key):
 		return
 	snapshot.seen[key] = true
@@ -689,8 +830,9 @@ func _step_snapshot():
 		var node = _node(slot[0])
 		snapshot.owners[slot[0]] = [str(node.name), _class_of(node)]
 	var owner_names = snapshot.owners[slot[0]]
-	var row = {"id": slot[2], "group": part[0], "owner": owner_names[0], "className": owner_names[1],
-		"instance": slot[0], "name": slot[3], "kind": KINDS[typeof(value)], "value": _text(value)}
+	var row = {"id": id, "group": part[0], "owner": owner_names[0], "className": owner_names[1],
+		"instance": slot[0], "name": slot[3], "kind": KINDS[typeof(value)], "value": _text(value),
+		"previous": null if last == null else _text(last)}
 	snapshot.rows.append(JSON.print(row)) #3
 	snapshot.rows.append(JSON.stringify(row)) #4
 

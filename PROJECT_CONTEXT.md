@@ -28,7 +28,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - `EngineKind::RpgMaker` carries XP, VX, VX Ace, MV or MZ. `bridges/rpgm.rs`
   selects the RGSS or JavaScript protocol. Packed RGSS archives require
   an unpacked project. The editor supports party, gold, items, switches
-  and variables.
+  and variables. `matches` in `ui.rs` filters by ID, name, translation and value.
 - `bridges/session.rs` owns the session lifecycle. Both protocols reserve
   `127.0.0.1:18492` and use a random per-session path. `injector.rs` and
   `rgss.rs` handle reversible file changes. Keep `RpgmCheatsBridge` names
@@ -59,6 +59,8 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `Graphics.update`, Ren'Py periodic callbacks (about 20 Hz), Unity `Update`
   and the 40 ms UE4SS loop. JavaScript, RGSS and Lua remember the value stored
   after writing, so an engine-clamped value is not rewritten every frame.
+- RPG Maker and Ren'Py snapshots hold every value, so `Freeze` sends a lock only
+  once its value exists. A saved lock can name an actor who joins later.
 - RPG Maker locks accept scalar variables only. Arrays and engine objects are
   copies in the snapshot and must not overwrite the originals.
 
@@ -157,7 +159,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   remain subject to game logic. The plugin restores the initial time scale
   if the game still uses the last trainer setting.
 - `src/ui/unity.rs` contains time controls, PlayerPrefs, class/object search,
-  value search and session-local watches. Only names enter translation. Real
+  and value search. Only names enter translation. Real
   Mono games and Windows DLL locking remain unverified.
 - IL2CPP strips engine methods a game never calls, such as
   `PlayerPrefs.HasKey`, and the restored version can fail. Guard such calls.
@@ -230,13 +232,47 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - In 3.739 a database record is a row of plain `i32`: level, level limit, HP,
   maximum HP, SP and so on, in field order without the text fields.
 
-## Value search and views (Unity, Unreal and Godot)
+## Value search
 
-- The UI sends `view` with the open tab. Bridges only sample rows for that
-  tab, plus `pin` (watched) and locked rows.
-- `find` scans active objects, `filter` narrows the kept slots and `clear`
-  drops them. Work is sliced to 3 to 4 ms per step. Snapshots report
-  `matches` and `searching` and carry the first 500 results as group `match`.
+- `src/ui/scan.rs` draws the controls for every engine. `Compare` in `state.rs`
+  lists the kinds of a next scan. Every scan moves the baseline to the values
+  of that moment, also for results found by an exact number.
+- RPG Maker and Ren'Py are searched in the trainer. `GameState::scan` holds the
+  previous value per `LockKey` and survives `replace`.
+- All others search inside the game, as millions of candidates do not fit in a
+  snapshot. They keep the previous values too and send them as `previous` with
+  the first 500 results (group `match`), next to `matches` and `searching`.
+  `find` with an empty value starts without a number; `filter` carries the kind
+  of comparison in `kind` and a number in `value`; `clear` drops the results.
+  Work is sliced to 3 to 4 ms per step.
+- WOLF RPG copies the writable memory for an unknown value (`Block`: bytes and
+  one bit per address) and turns to a list once at most 5,000,000 remain.
+- The UI sends `view` with the open tab, or `none`. Bridges only sample rows for
+  that tab, plus pinned and locked rows.
+
+## Quick tab
+
+- `src/ui/quick.rs` holds the list, its tab, the ★ button and the one value
+  editor of all panels. `QuickList` in `config.rs` saves it as
+  `quick_lists/<hash>.json`, where the hash covers the engine label and the
+  Steam AppID or root folder. Writes are atomic and follow a change after half
+  a second. An unreadable file is renamed to `.json.damaged`. Tests never use
+  the real folder: `folder()` returns `None` in them.
+- An entry is a `LockKey`, a label and the locked `Edit`. `restore_locks` puts
+  the locks into `GameState::locks` right after a launch, and `sync` copies
+  changes back every frame. Changing the serialized form of `LockKey` or `Edit`
+  breaks saved lists.
+- Row IDs of Unity, Unreal and Godot change with every start. Pinned values use
+  the action `path` with a readable path: `[Object/]Class.field` or
+  `PlayerPrefs/key`, `Class.Property`, and `Node.expression`. ` [n]` selects
+  the n-th match. `track` follows a path; its `kind` and `value` can name the
+  row it was picked from, so that the exact object is used. `untrack` ends it.
+  A bridge looks for missing objects a few seconds after a scene change and
+  then at growing intervals. A lock with action `path` follows it by itself.
+- While a value is pinned, every tab edits and locks it under its path
+  (`Quick::address`), or it could be locked twice.
+- WOLF RPG keeps `pin`. Its entries lose address and lock at the end of the
+  session (`QuickEntry::unbind`) and get a new address through **Bind…**.
 
 ## Ren'Py
 
@@ -257,9 +293,9 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   256 characters. `Edit::Store` queues a main-thread callback which checks
   the name and current type again before assignment. No expression evaluation,
   nested objects, persistent data, skip or rollback changes are provided.
-- `ui/renpy.rs` implements Store Variables, Flags (Booleans) and Watchlist.
-  Only keys enter the translation pipeline. Drafts clear on disconnect;
-  selecting a game clears watches, searches and drafts.
+- `ui/renpy.rs` implements Store Variables and Flags (Booleans). Only keys
+  enter the translation pipeline. Drafts clear on disconnect; selecting a game
+  clears searches.
 
 ## Platform notes
 

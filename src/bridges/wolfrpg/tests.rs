@@ -44,6 +44,16 @@ impl Client {
     }
 }
 
+impl Client {
+    /// Runs a scan and waits for its end, whatever it finds.
+    async fn scan(&mut self, action: &str, kind: &str, value: &str) {
+        self.send(None, action, "", kind, value).await;
+        // Every command is answered before its scan begins.
+        self.until("command", |s| s["searching"] == true).await;
+        self.until("scan", |s| s["searching"] == false).await;
+    }
+}
+
 fn row<'a>(state: &'a Value, id: &str) -> Option<&'a Value> {
     state["rows"].as_array()?.iter().find(|r| r["id"] == id)
 }
@@ -85,19 +95,39 @@ async fn scans_edits_and_locks_every_type() {
             .until("rejected", |s| !s["message"].as_str().unwrap().is_empty())
             .await;
         set(first);
-        client.send(None, "find", "", kind, first).await;
-        client
-            .until("first scan", |s| {
-                s["searching"] == false && row(s, &id).is_some()
-            })
-            .await;
+        client.scan("find", kind, first).await;
+        assert!(row(&client.state, &id).is_some());
         set(second);
-        client.send(None, "filter", "", "", second).await;
+        // Bigger or smaller, depending on the type.
+        let up = second.parse::<f64>().unwrap() > first.parse::<f64>().unwrap();
+        let (moved, other) = if up {
+            ("increased", "decreased")
+        } else {
+            ("decreased", "increased")
+        };
+        for (compare, text) in [(moved, ""), ("exact", second), ("unchanged", "")] {
+            client.scan("filter", compare, text).await;
+            let row = row(&client.state, &id).unwrap();
+            assert_eq!([&row["value"], &row["previous"]], [second; 2], "{compare}");
+        }
+        set(first);
         client
-            .until("next scan", |s| {
-                s["searching"] == false && row(s, &id).is_some_and(|r| r["value"] == second)
+            .until("live value", |s| {
+                row(s, &id).is_some_and(|r| r["value"] == first && r["previous"] == second)
             })
             .await;
+        client.scan("filter", moved, "").await;
+        assert_eq!(row(&client.state, &id), None);
+
+        // Without a number. Other tests decide how much memory there is to copy.
+        client.scan("find", kind, "").await;
+        assert!(client.state["matches"].as_u64().unwrap() > 1000);
+        set(second);
+        client.scan("filter", moved, "").await;
+        client.scan("filter", "exact", second).await;
+        assert_eq!(row(&client.state, &id).unwrap()["value"], second);
+        client.scan("filter", other, "").await;
+        assert_eq!(row(&client.state, &id), None);
 
         client.send(None, "pin", &id, kind, "true").await;
         client.send(None, "clear", "", "", "").await;
@@ -165,14 +195,41 @@ fn values_across_chunks_are_found_once() {
         let found = matches.iter().filter(|a| (start..end).contains(*a));
         found.copied().collect()
     };
-    for first in [true, false] {
-        engine.start(Kind::Long, &value.to_string(), first).unwrap();
+    let finish = |engine: &mut Engine| {
         while engine.scan.is_some() {
             engine.step();
         }
-        assert_eq!(inside(&engine.matches), expected);
+    };
+    engine.first(Kind::Long, &value.to_string()).unwrap();
+    finish(&mut engine);
+    assert_eq!(inside(&engine.matches.addresses), expected);
+    engine.next("exact", &value.to_string());
+    finish(&mut engine);
+    assert_eq!(inside(&engine.matches.addresses), expected);
+
+    // The same from a copy, where `Unchanged` keeps too much for a list.
+    let ballast = vec![1u32; MAX_MATCHES + MAX_MATCHES / 4];
+    engine.first(Kind::Long, "").unwrap();
+    finish(&mut engine);
+    engine.next("unchanged", "");
+    finish(&mut engine);
+    assert!(!engine.blocks.is_empty() && engine.matches.addresses.is_empty());
+    for three in memory.as_chunks_mut::<3>().0 {
+        // SAFETY: plain write that the compiler must not drop.
+        unsafe { (&raw mut three[0]).write_volatile(value as u32 + 1) };
     }
-    std::hint::black_box(&memory);
+    engine.next("increased", "");
+    finish(&mut engine);
+    let changed = inside(&engine.matches.addresses);
+    assert!(expected.iter().all(|a| changed.binary_search(a).is_ok()));
+    let position = engine
+        .matches
+        .addresses
+        .binary_search(&expected[7])
+        .unwrap();
+    let now = &engine.matches.bytes[position * 8..][..8];
+    assert_eq!(now, (value + 1).to_le_bytes());
+    std::hint::black_box((&memory, &ballast));
 }
 
 #[test]
@@ -185,7 +242,7 @@ fn decimals_match_what_games_display() {
     ] {
         let target = Kind::Double.target(text).unwrap();
         let bytes = f64::to_le_bytes(value);
-        assert_eq!(Kind::Double.matches(&bytes, &target), found, "{text}");
+        assert_eq!(Kind::Double.passes(&bytes, &[], &target), found, "{text}");
     }
     // An even number is not a tagged integer.
     assert_eq!(Kind::Tagged.show(&200i32.to_le_bytes()), None);
@@ -211,17 +268,34 @@ fn real_wolf_game() {
         }
     };
     wait("connection", 90, &|| session.live());
-    let edit = Edit::Unity {
-        action: "find".into(),
-        id: String::new(),
-        kind: "Int".into(),
-        value: "100".into(),
-    };
-    session.send(edit).unwrap();
-    wait("matches", 30, &|| {
+    for (action, kind, value) in [
+        ("find", "Int", "100"),
+        ("filter", "unchanged", ""),
+        ("find", "Int", ""),
+        ("filter", "changed", ""),
+        ("filter", "increased", ""),
+        ("filter", "unchanged", ""),
+    ] {
+        let start = Instant::now();
+        let edit = Edit::Unity {
+            action: action.into(),
+            id: String::new(),
+            kind: kind.into(),
+            value: value.into(),
+        };
+        session.send(edit).unwrap();
+        // The next state comes within this time.
+        std::thread::sleep(FREEZE * 2);
+        wait("scan", 60, &|| !state.lock().unwrap().unity.searching);
         let data = &state.lock().unwrap().unity;
-        !data.searching && data.matches > 0
-    });
+        eprintln!(
+            "{action} {kind} {value}: {} matches after {:.1?} {}",
+            data.matches,
+            start.elapsed(),
+            data.message
+        );
+        assert!(data.matches > 0 || action == "filter");
+    }
     // A game that vanishes right after connecting is taken for a restart.
     std::thread::sleep(Duration::from_secs(3));
     let mut processes = System::new();

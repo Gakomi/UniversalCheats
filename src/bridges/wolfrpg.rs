@@ -3,11 +3,12 @@
 use super::{Bridge, LaunchOptions, Session, session};
 use crate::{
     detector::Game,
-    state::{SharedState, UnityRow},
+    state::{Compare, SharedState, Target, UnityRow},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::{
+    cmp::Ordering,
     collections::{BTreeSet, HashMap},
     io,
     ops::Range,
@@ -88,6 +89,8 @@ const SLICE: Duration = Duration::from_millis(15);
 const CHUNK: usize = 1024 * 1024;
 const SHOWN: usize = 500;
 const MAX_MATCHES: usize = 5_000_000;
+/// Largest copy of a game's memory made to search for an unknown value.
+const MAX_COPY: u64 = 1024 * 1024 * 1024;
 
 /// The running game, once it exists. Several processes can match, for example
 /// a launcher stub. The game is the one using the most memory.
@@ -143,9 +146,13 @@ enum Kind {
     Tagged,
 }
 
-enum Target {
-    Exact([u8; 8]),
-    Near { value: f64, tolerance: f64 },
+/// What a scan keeps.
+enum Test {
+    /// Whatever the type can hold.
+    Any,
+    Bytes([u8; 8]),
+    Near(Target),
+    Against(Compare),
 }
 
 impl Kind {
@@ -214,23 +221,38 @@ impl Kind {
         })
     }
 
-    fn target(self, text: &str) -> Option<Target> {
+    fn target(self, text: &str) -> Option<Test> {
         let exact = self.encode(text)?;
-        if !matches!(self, Self::Float | Self::Double) {
-            return Some(Target::Exact(exact));
-        }
-        // Games round for display, so 25.5 has to find 25.52.
-        let decimals = text.split_once('.').map_or(0, |(_, d)| d.len().min(15));
-        Some(Target::Near {
-            value: text.parse().ok()?,
-            tolerance: 0.5 * 0.1f64.powi(decimals as i32),
+        Some(match self {
+            Self::Float | Self::Double => Test::Near(Target::parse(text)?),
+            _ => Test::Bytes(exact),
         })
     }
 
-    fn matches(self, bytes: &[u8], target: &Target) -> bool {
-        match target {
-            Target::Exact(exact) => bytes[..self.size()] == exact[..self.size()],
-            Target::Near { value, tolerance } => (self.float(bytes) - value).abs() <= *tolerance,
+    fn compare(self, now: &[u8], previous: &[u8]) -> Option<Ordering> {
+        let small = |b: &[u8]| i32::from_le_bytes(b[..4].try_into().unwrap());
+        let large = |b: &[u8]| i64::from_le_bytes(b[..8].try_into().unwrap());
+        match self {
+            Self::Int => Some(small(now).cmp(&small(previous))),
+            Self::Tagged if small(now) & 1 == 0 => None,
+            Self::Tagged => Some(small(now).cmp(&small(previous))),
+            Self::Long => Some(large(now).cmp(&large(previous))),
+            Self::Float | Self::Double => self.float(now).partial_cmp(&self.float(previous)),
+        }
+    }
+
+    fn passes(self, now: &[u8], previous: &[u8], test: &Test) -> bool {
+        match test {
+            Test::Any => match self {
+                Self::Float | Self::Double => self.float(now).is_finite(),
+                Self::Tagged => now[0] & 1 == 1,
+                _ => true,
+            },
+            Test::Bytes(exact) => now[..self.size()] == exact[..self.size()],
+            Test::Near(target) => target.matches(self.float(now)),
+            Test::Against(compare) => self
+                .compare(now, previous)
+                .is_some_and(|order| compare.accepts(order)),
         }
     }
 }
@@ -259,17 +281,65 @@ impl Slot {
     }
 }
 
+/// Sorted addresses with the bytes they held at the last scan.
+#[derive(Default)]
+struct List {
+    addresses: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+impl List {
+    fn push(&mut self, address: u64, value: &[u8]) {
+        self.addresses.push(address);
+        self.bytes.extend_from_slice(value);
+    }
+}
+
+/// A copy of up to one megabyte of the game's memory. Searching for an unknown
+/// value starts with nearly every address, too many for a list.
+struct Block {
+    start: u64,
+    /// Can end with the first half of an eight-byte value.
+    bytes: Vec<u8>,
+    /// One bit for each multiple of four bytes that is still a result.
+    kept: Vec<u64>,
+}
+
+impl Block {
+    /// Offsets of the results.
+    fn offsets(&self) -> impl Iterator<Item = usize> {
+        self.kept.iter().enumerate().flat_map(|(word, &bits)| {
+            let mut bits = bits;
+            std::iter::from_fn(move || {
+                let bit = (bits != 0).then(|| bits.trailing_zeros() as usize)?;
+                bits &= bits - 1;
+                Some((word * 64 + bit) * 4)
+            })
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.kept
+            .iter()
+            .map(|bits| bits.count_ones() as usize)
+            .sum()
+    }
+}
+
 enum Source {
     /// First scan: everything the game can write to.
     Regions(Vec<Range<u64>>),
-    /// Next scan: sorted addresses and how many were checked.
-    Matches(Vec<u64>, usize),
+    /// Next scan, and how many addresses were checked.
+    List(List, usize),
+    /// Next scan while the results are still a copy, in reverse order.
+    Blocks(Vec<Block>),
 }
 
 struct Scan {
-    target: Target,
+    test: Test,
     source: Source,
-    found: Vec<u64>,
+    found: List,
+    blocks: Vec<Block>,
 }
 
 #[derive(Deserialize)]
@@ -285,7 +355,9 @@ struct Engine {
     process: Process,
     buffer: Vec<u8>,
     kind: Kind,
-    matches: Vec<u64>,
+    matches: List,
+    /// Results instead of `matches` while there are too many.
+    blocks: Vec<Block>,
     scan: Option<Scan>,
     pins: BTreeSet<Slot>,
     locks: HashMap<Slot, [u8; 8]>,
@@ -298,7 +370,8 @@ impl Engine {
             process,
             buffer: vec![0; CHUNK + 8],
             kind: Kind::Int,
-            matches: Vec::new(),
+            matches: List::default(),
+            blocks: Vec::new(),
             scan: None,
             pins: BTreeSet::new(),
             locks: HashMap::new(),
@@ -321,40 +394,74 @@ impl Engine {
         }) && self.process.write(slot.address, &value[..slot.kind.size()])
     }
 
-    fn start(&mut self, kind: Kind, text: &str, first: bool) -> io::Result<()> {
-        let Some(target) = kind.target(text.trim()) else {
+    /// Finds a number, or without one copies the memory to compare it later.
+    fn first(&mut self, kind: Kind, text: &str) -> io::Result<()> {
+        let test = if text.is_empty() {
+            Test::Any
+        } else if let Some(test) = kind.target(text) {
+            test
+        } else {
             self.message = "This number does not fit the selected type.".into();
             return Ok(());
         };
-        let source = if first {
-            // Freed before the scan, as a common number can fill 40 MB.
-            self.matches = Vec::new();
-            let mut regions = self.process.regions()?;
-            regions.reverse();
-            Source::Regions(regions)
-        } else {
-            Source::Matches(std::mem::take(&mut self.matches), 0)
-        };
+        // Freed before the scan, as a common number can fill 60 MB.
+        self.matches = List::default();
+        self.blocks = Vec::new();
+        let mut regions = self.process.regions()?;
+        let size: u64 = regions.iter().map(|r| r.end - r.start).sum();
+        if matches!(test, Test::Any) && size > MAX_COPY {
+            self.message = "This game uses too much memory for a search without a number. Enter the number shown in the game.".into();
+            return Ok(());
+        }
+        regions.reverse();
         self.kind = kind;
         self.scan = Some(Scan {
-            target,
-            source,
-            found: Vec::new(),
+            test,
+            source: Source::Regions(regions),
+            found: List::default(),
+            blocks: Vec::new(),
         });
         Ok(())
+    }
+
+    fn next(&mut self, compare: &str, text: &str) {
+        let compare = Compare::ALL.iter().find(|(_, name)| *name == compare);
+        let test = match compare {
+            Some((Compare::Exact, _)) => self.kind.target(text),
+            Some((compare, _)) => Some(Test::Against(*compare)),
+            None => None,
+        };
+        let Some(test) = test else {
+            self.message = "This number does not fit the type of the first scan.".into();
+            return;
+        };
+        let source = if self.blocks.is_empty() {
+            Source::List(std::mem::take(&mut self.matches), 0)
+        } else {
+            let mut blocks = std::mem::take(&mut self.blocks);
+            blocks.reverse();
+            Source::Blocks(blocks)
+        };
+        self.scan = Some(Scan {
+            test,
+            source,
+            found: List::default(),
+            blocks: Vec::new(),
+        });
     }
 
     fn command(&mut self, command: Command) -> io::Result<()> {
         self.message.clear();
         match command.action.as_str() {
             "find" => match Kind::named(&command.kind) {
-                Some(kind) => self.start(kind, &command.value, true)?,
+                Some(kind) => self.first(kind, command.value.trim())?,
                 None => self.message = "Unknown value type.".into(),
             },
-            "filter" if self.scan.is_none() => self.start(self.kind, &command.value, false)?,
+            "filter" if self.scan.is_none() => self.next(&command.kind, command.value.trim()),
             "clear" => {
                 self.scan = None;
-                self.matches = Vec::new();
+                self.matches = List::default();
+                self.blocks = Vec::new();
             }
             "pin" => {
                 if let Some(slot) = Slot::parse(&command.id) {
@@ -409,33 +516,80 @@ impl Engine {
                     let extra = (region.end - region.start - length).min(size as u64 - 4);
                     let buffer = &mut self.buffer[..(length + extra) as usize];
                     let read = self.process.read(region.start, buffer);
+                    let any = matches!(scan.test, Test::Any);
+                    let mut kept = vec![0u64; if any { length as usize / 256 + 1 } else { 0 }];
                     for at in (0..length as usize).step_by(4) {
                         if at + size > read {
                             break;
                         }
-                        if kind.matches(&buffer[at..], &scan.target) {
-                            scan.found.push(region.start + at as u64);
+                        let now = &buffer[at..at + size];
+                        if !kind.passes(now, &[], &scan.test) {
+                            continue;
                         }
+                        if any {
+                            kept[at / 256] |= 1 << (at / 4 % 64);
+                        } else {
+                            scan.found.push(region.start + at as u64, now);
+                        }
+                    }
+                    if any && read > 0 {
+                        scan.blocks.push(Block {
+                            start: region.start,
+                            bytes: buffer[..read].to_vec(),
+                            kept,
+                        });
                     }
                     region.start += length;
                     if region.start >= region.end {
                         regions.pop();
                     }
-                    if scan.found.len() >= MAX_MATCHES {
-                        scan.found.truncate(MAX_MATCHES);
+                    if scan.found.addresses.len() >= MAX_MATCHES {
+                        scan.found.addresses.truncate(MAX_MATCHES);
+                        scan.found.bytes.truncate(MAX_MATCHES * size);
                         self.message = format!(
                             "Stopped after {MAX_MATCHES} matches, so the right one may be missing. Scan again when the game shows a less common number."
                         );
                         done = true;
                     }
                 }
-                Source::Matches(addresses, checked) => {
-                    let Some(&start) = addresses.get(*checked) else {
+                Source::Blocks(blocks) => {
+                    let Some(mut block) = blocks.pop() else {
+                        done = true;
+                        break;
+                    };
+                    let buffer = &mut self.buffer[..block.bytes.len()];
+                    let read = self.process.read(block.start, buffer);
+                    // Most of a game's memory never changes.
+                    let same = read == buffer.len() && *buffer == *block.bytes;
+                    if same && let Test::Against(compare) = scan.test {
+                        if compare.accepts(Ordering::Equal) {
+                            scan.blocks.push(block);
+                        }
+                        continue;
+                    }
+                    let mut kept = vec![0u64; block.kept.len()];
+                    for at in block.offsets() {
+                        if at + size > read {
+                            break;
+                        }
+                        let previous = &block.bytes[at..at + size];
+                        if kind.passes(&buffer[at..at + size], previous, &scan.test) {
+                            kept[at / 256] |= 1 << (at / 4 % 64);
+                        }
+                    }
+                    if kept.iter().any(|bits| *bits != 0) {
+                        block.bytes[..read].copy_from_slice(&buffer[..read]);
+                        block.kept = kept;
+                        scan.blocks.push(block);
+                    }
+                }
+                Source::List(list, checked) => {
+                    let Some(&start) = list.addresses.get(*checked) else {
                         done = true;
                         break;
                     };
                     // Read neighbors together, but do not cross larger gaps.
-                    let rest = &addresses[*checked..];
+                    let rest = &list.addresses[*checked..];
                     let count = rest
                         .windows(2)
                         .take_while(|w| {
@@ -445,7 +599,8 @@ impl Engine {
                         + 1;
                     let length = (rest[count - 1] - start) as usize + size;
                     let mut read = self.process.read(start, &mut self.buffer[..length]);
-                    for &address in &rest[..count] {
+                    let previous = list.bytes[*checked * size..].chunks_exact(size);
+                    for (&address, previous) in rest[..count].iter().zip(previous) {
                         let at = (address - start) as usize;
                         if at + size > read {
                             // Part of the block was released. Try this one alone.
@@ -455,8 +610,9 @@ impl Engine {
                             }
                             read = read.max(at + size);
                         }
-                        if kind.matches(&self.buffer[at..], &scan.target) {
-                            scan.found.push(address);
+                        let now = &self.buffer[at..at + size];
+                        if kind.passes(now, previous, &scan.test) {
+                            scan.found.push(address, now);
                         }
                     }
                     *checked += count;
@@ -464,9 +620,20 @@ impl Engine {
             }
         }
         if done {
-            self.matches = self.scan.take().unwrap().found;
+            let scan = self.scan.take().unwrap();
+            self.matches = scan.found;
+            self.blocks = scan.blocks;
+            let left: usize = self.blocks.iter().map(Block::count).sum();
+            if left <= MAX_MATCHES {
+                for block in std::mem::take(&mut self.blocks) {
+                    for at in block.offsets() {
+                        let value = &block.bytes[at..at + size];
+                        self.matches.push(block.start + at as u64, value);
+                    }
+                }
+            }
             // Regions were scanned from the lowest address, chunk by chunk.
-            debug_assert!(self.matches.is_sorted());
+            debug_assert!(self.matches.addresses.is_sorted());
         }
     }
 
@@ -486,6 +653,7 @@ impl Engine {
     fn snapshot(&self) -> String {
         let matches: Vec<_> = self
             .matches
+            .addresses
             .iter()
             .take(SHOWN)
             .map(|&address| Slot {
@@ -501,26 +669,30 @@ impl Engine {
             .collect::<BTreeSet<_>>();
         let rows: Vec<_> = matches
             .iter()
-            .map(|slot| (slot, "match"))
-            .chain(others.into_iter().map(|slot| (slot, "")))
-            .filter_map(|(slot, owner)| {
+            .zip(self.matches.bytes.chunks_exact(self.kind.size()))
+            .map(|(slot, previous)| (slot, Some(previous)))
+            .chain(others.into_iter().map(|slot| (slot, None)))
+            .filter_map(|(slot, previous)| {
                 Some(UnityRow {
                     id: slot.id(),
                     group: "match".into(),
-                    owner: owner.into(),
+                    // Tells results from values that are only pinned or locked.
+                    owner: previous.map_or("", |_| "match").into(),
                     class_name: String::new(),
                     instance: slot.address as i64,
                     name: format!("{:08X}", slot.address),
                     kind: slot.kind.name().into(),
                     value: slot.kind.show(&self.read(*slot)?)?,
+                    previous: previous.and_then(|bytes| slot.kind.show(bytes)),
                 })
             })
             .collect();
+        let copied: usize = self.blocks.iter().map(Block::count).sum();
         serde_json::json!({"type": "unity", "unity": {
             "scale": 1,
             "rows": rows,
             "message": self.message,
-            "matches": self.matches.len(),
+            "matches": self.matches.addresses.len() + copied,
             "searching": self.scan.is_some(),
         }})
         .to_string()

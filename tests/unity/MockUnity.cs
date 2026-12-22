@@ -87,7 +87,7 @@ class Program
         plugin.Awake();
         bool edited = false;
         int held = 0;
-        while (Timer.Elapsed.TotalSeconds < 20)
+        while (Timer.Elapsed.TotalSeconds < 40)
         {
             plugin.Update();
             // Fight the locks every frame. Resends alone could not keep up.

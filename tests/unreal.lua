@@ -27,7 +27,10 @@ local objects = {
     WorldSettings=object("WorldSettings", 4, "TimeDilation", "FloatProperty", 1)
 }
 function FindFirstOf(class) return objects[class] end
-function FindAllOf(class) return objects[class] and {objects[class]} end
+function FindAllOf(class)
+    if class == "Actor" then class = "Pawn" end
+    return objects[class] and {objects[class]}
+end
 local callback
 function LoopInGameThreadWithDelay(_, f) callback = f; return 1 end
 function CancelDelayedAction(handle) assert(handle == 1); callback = nil end
@@ -45,7 +48,7 @@ while callback do
         if held < 8 then world.TimeDilation = 1.5
         else assert(io.open(arg[2] .. ".held", "w")):close() end
     end
-    assert(os.time() - start < 20)
+    assert(os.time() - start < 40)
     os.execute("sleep 0.04")
 end
 assert(objects.WorldSettings.TimeDilation == 1)

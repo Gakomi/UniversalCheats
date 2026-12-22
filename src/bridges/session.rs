@@ -2,7 +2,7 @@ use super::{godot, injector, launcher, mailbox, mv_mz, provision, renpy, rgss, u
 use crate::{
     config::SharedSettings,
     detector::Game,
-    state::{GameState, LockKey, Locks, SharedState},
+    state::{ActorField, GameState, LockKey, Locks, SharedState},
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-#[derive(Serialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Edit {
     Unity {
@@ -30,7 +30,7 @@ pub enum Edit {
     },
     Actor {
         id: u32,
-        field: &'static str,
+        field: ActorField,
         value: u64,
     },
     Stat {
@@ -58,7 +58,7 @@ impl Edit {
             Self::Unity { action, id, .. } => LockKey::Unity(action.clone(), id.clone()),
             Self::Store { key, .. } => LockKey::Store(key.clone()),
             Self::Gold { .. } => LockKey::Gold,
-            Self::Actor { id, field, .. } => LockKey::Actor(*id, field),
+            Self::Actor { id, field, .. } => LockKey::Actor(*id, *field),
             Self::Stat { id, index, .. } => LockKey::Stat(*id, *index),
             Self::Item { id, .. } => LockKey::Item(*id),
             Self::Switch { id, .. } => LockKey::Switch(*id),
@@ -100,6 +100,11 @@ impl Freeze {
         for (key, edit) in &state.locks {
             if out.len() >= LOCK_BATCH {
                 break;
+            }
+            // A saved lock can name an actor who has not joined yet. Snapshots of
+            // these engines hold every value, so wait until this one appears.
+            if !matches!(key, LockKey::Unity(..)) && state.current(key).is_none() {
+                continue;
             }
             if self.drifted.remove(key) || self.sent.get(key) != Some(edit) {
                 out.extend(encode("lock", edit));

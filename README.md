@@ -3,14 +3,14 @@
 
 # UniversalCheats
 
-Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Experimental Android support covers RPG Maker and Ren'Py. Includes live search, CJK fonts and optional English translation.
+Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Experimental Android support covers RPG Maker and Ren'Py. Includes live search, a saved list of favorite values per game, CJK fonts and optional English translation.
 
 ## Engine support
 
 | Engine | Compatibility |
 | --- | --- |
 | RPG Maker | XP/VX/VX Ace with accessible RGSS scripts; MV/MZ with unpacked JavaScript |
-| Ren'Py | Live store variables, boolean flags and watchlist |
+| Ren'Py | Live store variables and boolean flags |
 | Unity | Experimental Mono and IL2CPP inspector on desktop; BepInEx is installed temporarily if missing |
 | Unreal Engine 4/5 | Experimental Win64 shipping builds; UE4SS is installed temporarily if missing |
 | Godot (3.x / 4.x) | GDScript and C# games on desktop; no loader needed |
@@ -55,7 +55,7 @@ Select the game root or `Project/Binaries/Win64/Project-Win64-Shipping.exe`. Sel
 - **Speed & TimeScale** edits `WorldSettings.TimeDilation` from 0.05× to 10×. On disconnect the mod restores the original value if the game still uses the trainer setting.
 - **Globals** lists the game instance, game mode, game state, player state, player controller and controlled pawn. It is read again every few seconds and after a level change. **Object & Property Inspector** scans all player controllers, player states and pawns. Enter a short class name and choose **Find class** to add another class. Integer, float and boolean properties can be edited, including those in simple structs. Network and input settings that every actor has are left out. Scans are limited to 128 objects and snapshots to 4,096 properties.
 - **Search by Value** finds a number anywhere in the game. See [Search by Value](#search-by-value).
-- **Watchlist** follows selected properties during the session. Scene changes can invalidate objects. Disconnecting leaves property edits in place; games may save those changes.
+- **☆** pins a property to the [★ Quick tab](#-quick-tab). Disconnecting leaves property edits in place; games may save those changes.
 
 The temporary mod is `Mods/UniversalCheatsUEBridge/`. A temporary UE4SS is installed without its bundled mods, with its console, hot reload and unneeded hooks off. It has been tested with one Unreal Engine 5.8 game under Proton, up to its opening screens. Other games may differ.
 
@@ -67,7 +67,7 @@ Select an offline game. An existing **BepInEx 5 (Mono)** or **BepInEx 6 (IL2CPP)
 - **PlayerPrefs:** Scan saved keys or look up an exact key. **Set saves edits to disk immediately.** Back up preferences first.
 - **Class & Object Inspector:** Search active components by class, object, field or value. Large games show the first 4,096 fields; use **Find in game** with part of a class or object name to list others. Engine and interface classes appear only this way. The list is updated when you press **Rescan** and a few seconds after a scene change. The inspector supports mutable integer, float, boolean and string fields.
 - **Search by Value:** Find a number in any active component. See [Search by Value](#search-by-value).
-- **Watchlist:** Follow selected fields and preferences until disconnect. Object watches use instance IDs and may disappear when a scene unloads.
+- **☆** pins a field or preference to the [★ Quick tab](#-quick-tab).
 
 The temporary plugin is `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. IL2CPP games also get `BepInEx/patchers/UniversalCheatsUnityPatcher.dll`, which turns off a faulty BepInEx hook that crashes some Unity 6 games. During a session the BepInEx console window is turned off in `BepInEx/config/BepInEx.cfg`; your own file is put back afterwards. The plugin keeps trying to connect while the game loads. It has been tested with a mock Mono runtime and one Unity 6 IL2CPP game under Proton. Other games may differ.
 
@@ -81,7 +81,7 @@ Select the game's executable (`.exe`, `.x86_64`) or its folder. Games are recogn
 - **Autoloads & Globals** lists the variables of the game's autoloads, the singletons where many games keep money and progress. It updates every few seconds.
 - **Node & Property Inspector** lists the script variables of all nodes, the current scene first. **Rescan** updates the list.
 - **Search by Value** finds a number in any node. See [Search by Value](#search-by-value).
-- **Watchlist** follows selected values until disconnect.
+- **☆** pins a value to the [★ Quick tab](#-quick-tab).
 
 Whole numbers, decimals, flags and text can be edited and locked, also inside dictionaries, arrays, resources and other script objects, up to four levels deep. Names look as in the game's scripts: `PlayerData.stats.vit`, `Global.flags["affection"]` or `Party.members[0].hp`. Both lists show up to 4,096 values and 512 per variable. Enter part of a script, node or value name and choose **Find in game** to see the rest.
 
@@ -97,9 +97,9 @@ Select `Game.exe` or its folder. Games are recognized by `Data.wolf`, `.wolf` fi
 
 These games cannot load scripts, so UniversalCheats reads and edits numbers in the memory of the running game. It adds no files, and it only touches the game's own writable memory, not libraries or other programs.
 
-- **Search by Value** finds a number by type. Start with **i32**, which WOLF uses for its variables, money and HP. **i64**, **f32**, **f64** and **i32 · 2n+1** (RPG Maker's way of storing whole numbers) are there for unusual games. **Next Scan (Filter)** keeps the type of the first scan. A first scan keeps up to 5,000,000 matches; numbers such as 0 or 1 exceed that, so scan when the game shows a less common one.
-- **Watchlist** follows chosen addresses. Give each a label. Addresses change every time the game starts, so the list is cleared on disconnect.
-- **Database Labels** lists the names in the game's database when `Data/BasicData/` is unpacked, with optional English translation. Choose **Use for…** to label a watched value. The names do not tell where a value is stored.
+- **Search by Value** finds a number by type. Start with **i32**, which WOLF uses for its variables, money and HP. **i64**, **f32**, **f64** and **i32 · 2n+1** (RPG Maker's way of storing whole numbers) are there for unusual games. A next scan keeps the type of the first one. An exact first scan keeps up to 5,000,000 matches; numbers such as 0 or 1 exceed that, so scan when the game shows a less common one. **Unknown Initial Value** has no such limit, but needs about as much memory as the game uses, at most 1 GB. Its results are listed once 5,000,000 or fewer remain.
+- **☆** pins an address to the [★ Quick tab](#-quick-tab). **Addresses change every time the game starts**, so only the name and type are saved. In the next session, scan for the value again and choose **Bind…** beside the result.
+- **Database Labels** lists the names in the game's database when `Data/BasicData/` is unpacked, with optional English translation. Choose **Use for…** to name a pinned value. The names do not tell where a value is stored.
 
 A small number can have thousands of matches. Always narrow them down first: changing the wrong address can crash the game. Save before you edit. A menu that is already open may show the old number until you reopen it.
 
@@ -113,16 +113,63 @@ On Windows, a game that runs as administrator needs UniversalCheats to run as ad
 
 Tested with the sample game of WOLF RPG Editor 3.739 under Proton, with the Linux and Windows builds. Version 2 games, Pro edition games and encrypted games have not been tested. Android is not supported.
 
+## RPG Maker
+
+**Party & Gold**, **Items**, **Switches** and **Variables** list the values of the loaded save. The search field of the last three understands:
+
+| Input | Finds |
+| --- | --- |
+| `500` | Values equal to 500, names containing 500, and IDs containing 500 |
+| `=500` | Only values equal to 500 |
+| `#500` | Only the entry with ID 500 |
+| `quest` | Original or translated names, and text variables containing it |
+| `=on`, `=off` | Switches that are on or off |
+
+**☆** pins any of these values to the [★ Quick tab](#-quick-tab). **Search by Value** finds a number by how it changes.
+
 ## Search by Value
 
-For Unity, Unreal, Godot and WOLF RPG Editor, when you know a number but not its name:
+On all six engines, when you know a number but not its name:
 
-1. Open **Search by Value**, enter the number shown in the game, such as `100` or `25.5`, and choose **First Scan**.
-2. Change the number in the game, for example by spending money.
-3. Enter the new number and choose **Next Scan (Filter)**. Repeat until few results remain.
-4. Edit a result, hold it with **🔒**, or add it to the **Watchlist**.
+1. Open **Search by Value**, enter the number shown in the game, such as `100` or `25.5`, and choose **First Scan**. If the game shows no number, as with a health bar, choose **Unknown Initial Value** to record everything instead.
+2. Change the value in the game, for example by spending money.
+3. Choose a **Next Scan**. Repeat until few results remain.
 
-Decimal values match what a game would display: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Unreal and Godot, up to 50,000 matches are kept and the first 500 are shown. In Unity and Unreal, values inside lists, or in objects that are not active components, are not found. Some games show a copy of the real value, so an edit may have no effect.
+   | Next Scan | Keeps values that are |
+   | --- | --- |
+   | **Exact Value** | equal to the number in the field |
+   | **↑ Increased** | higher than at the last scan |
+   | **↓ Decreased** | lower than at the last scan |
+   | **≠ Changed** | different from the last scan |
+   | **= Unchanged** | the same as at the last scan |
+
+4. Edit a result, hold it with **🔒**, or pin it with **☆**.
+
+Each result shows its current value and its **Previous** value, the one at the last scan. Every scan moves this comparison point, so the next scan compares with the values of that moment. Flags count as 0 and 1, and only a search that starts with **Unknown Initial Value** includes them.
+
+Decimal values match what a game would display: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Unreal, Godot and WOLF RPG the first 500 results are shown. Unity, Unreal and Godot keep up to 50,000 exact matches. An unknown search records up to 500,000 values in Unity and 200,000 in Unreal and Godot. In Unity and Unreal, values inside lists, or in objects that are not active components, are not found. Unknown searches in Unreal skip properties of the engine itself. Some games show a copy of the real value, so an edit may have no effect.
+
+## ★ Quick tab
+
+The first tab of every game holds the values you use most. Choose **☆** beside any value in another tab to pin it. In the Quick tab you can edit it, lock it, give it a name of your own, or remove it with **★**.
+
+To pin a value without searching for it, use **Add**:
+
+| Engine | Enter |
+| --- | --- |
+| RPG Maker | Variable, switch or item ID, such as `42`, or choose Gold |
+| Ren'Py | Variable name, such as `money` |
+| Unity | `Class.field` or `Object/Class.field`, such as `PlayerStats.hp` or `Player/PlayerStats.hp`, or a PlayerPrefs key |
+| Unreal | `Class.Property`, such as `BP_Hero_C.Health` |
+| Godot | `Node.variable`, such as `Global.gold` or `Player.stats["vit"]` |
+| WOLF RPG Editor | A name and a type. Choose **Bind…** beside a search result to connect it |
+
+The list is saved for each game with names and locks in `~/.config/UniversalCheats/quick_lists/` (`%APPDATA%\UniversalCheats\quick_lists\` on Windows). At the next launch the tab opens by itself, and **locked values are held again as soon as they exist in the game**. This also applies to a new game, so remove locks you no longer want.
+
+- Unity, Unreal and Godot values are found again by their path, also after a scene change. Values whose object does not exist yet show **Not in the game right now**. If several objects have the same path, add ` [2]` for the second one, and so on. Their order can differ between sessions.
+- After a game update, a renamed value is no longer found. Remove it and pin the new one.
+- For WOLF RPG Editor, only names and types are saved, never addresses or locks.
+- A Steam game is recognized by its AppID, any other game by its folder. Moving such a folder starts a new list.
 
 ## Ren'Py
 
@@ -130,7 +177,8 @@ Choose a game with a writable `game/` directory and loose `.rpy` or `.rpyc` scri
 
 - **Store Variables:** Search by name, translated label or value. Use **− / +** to step numbers, or type a value and press **Set** or Enter. Strings are limited to 256 characters.
 - **Flags (Booleans):** Toggle a flag with its checkbox. Game logic and rollback can change edited values again.
-- **Watchlist:** Choose **Watch** beside a variable or flag to follow and edit it. Selecting a game resets the list.
+- **Search by Value:** Find a number by how it changes. See [Search by Value](#search-by-value).
+- **☆** pins a variable or flag to the [★ Quick tab](#-quick-tab).
 
 On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.rpy` and its `.rpyc` and restores any originals. If the trainer crashes, close the game and check `.universalcheats-renpy-backup/` in the game root. Save copies of both locations before recovery. Remove only the generated bridge and its compiled copy, move any originals from the backup directory back into `game/`, then remove the empty backup directory.
 
@@ -142,10 +190,12 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
 - **Toggleable overlay & controller support:**
   - Automatically hides the trainer window when the game connects so the game keeps fullscreen focus.
   - Toggle the overlay with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers. These are defaults; see [Custom overlay shortcuts](#custom-overlay-shortcuts).
-- **Value Lock (`🔒`):** Hold any editable value in place on all six engines. See [Value Lock](#value-lock-).
   - Navigate the UI with a controller (D-pad Up/Down to cycle controls, Left/Right to adjust values, A/Start to activate, B to cancel, Y for backspace, X for the built-in on-screen keyboard, triggers for Arrow Up/Down, bumpers to scroll).
+- **★ Quick tab:** Pin, name and lock favorite values on all six engines. The list is saved for each game. See [★ Quick tab](#-quick-tab).
+- **Value Lock (`🔒`):** Hold any editable value in place on all six engines. See [Value Lock](#value-lock-).
+- **Search by Value:** Exact, increased, decreased, changed and unchanged scans on all six engines, also without a starting number. See [Search by Value](#search-by-value).
 - **Search, CJK fonts & offline translation:**
-  - Per-tab case-insensitive search (including `#42` exact ID match and **Hide Empty / Unnamed**).
+  - Per-tab case-insensitive search by name, translation or value (including `#42` exact ID match, `=500` exact value match and **Hide Empty / Unnamed**).
   - Automatic system/bundled CJK font rendering (GNU Unifont fallback).
   - Self-contained two-layer offline English translation engine with zero external APIs or rate limits:
     1. **Built-in compressed RPG glossary** (Japanese, Simplified/Traditional Chinese, and Korean) embedded directly inside the binary for instant offline translation of common items, weapons, armor, stats, elements, statuses, and switches.
@@ -173,18 +223,18 @@ Choose **🔒** beside a value to hold it at its current amount. Locked rows are
 | Engine | Lockable values |
 | --- | --- |
 | RPG Maker | Gold, actor level/HP/MP/EXP and stats, items, switches, and number, text or true/false variables |
-| Ren'Py | Store variables and flags, including watched ones |
-| Unity | Time scale, PlayerPrefs, inspected fields, search results and watched values |
-| Unreal | Time dilation, globals, inspected properties, search results and watched values |
-| Godot | Time scale, autoload values, node properties, values inside them, search results and watched values |
-| WOLF RPG Editor | Search results and watched values |
+| Ren'Py | Store variables and flags |
+| Unity | Time scale, PlayerPrefs, inspected fields, search results and pinned values |
+| Unreal | Time dilation, globals, inspected properties, search results and pinned values |
+| Godot | Time scale, autoload values, node properties, values inside them, search results and pinned values |
+| WOLF RPG Editor | Search results and pinned values |
 
 The bridge restores locked values inside the game's own loop. For WOLF RPG Editor the trainer does it from outside: it checks four times per second and writes only if a value has changed. The trainer also checks each snapshot and sends the lock again if a value has changed. The game can still use a different value briefly between checks.
 
-- Locks clear when you disconnect, the game exits or you select another game. The last value stays in the game and may be saved.
+- Locks clear when you disconnect, the game exits or you select another game. The last value stays in the game and may be saved. Locks of values in the [★ Quick tab](#-quick-tab) return at the next launch, except in WOLF RPG Editor.
 - An actor's level and EXP depend on each other, so locking one releases the other.
 - The game's own limits still apply. HP locked above the maximum stays at the maximum.
-- Unity, Unreal and Godot locks belong to one object. If a scene change destroys it, lock the new object instead.
+- Unity, Unreal and Godot locks belong to one object. If a scene change destroys it, lock the new object instead. Pinned values are found again by their path.
 - WOLF RPG Editor locks belong to a memory address. Remove them before loading a save or returning to the title screen, because the game may then use that memory for something else.
 - Locking story flags or switches can block progress. Unlock them if an event stops advancing.
 

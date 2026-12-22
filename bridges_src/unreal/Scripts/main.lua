@@ -54,12 +54,12 @@ local RANGES = {
 -- Classes searched by value. Assets and other engine objects are left out.
 local SEARCHED = {"GameInstance", "Actor", "ActorComponent", "Subsystem", "SaveGame",
     "UserWidget", "AttributeSet"}
-local MAX_OBJECTS, MAX_ROWS, MAX_FOUND, SHOWN = 128, 4096, 50000, 500
+local MAX_OBJECTS, MAX_ROWS, MAX_FOUND, MAX_UNKNOWN, SHOWN = 128, 4096, 50000, 200000, 500
 local BUDGET = 0.004 -- Seconds of search work per step
 
 local extraClass
 local slots, objects, serial = {}, {}, 0
-local locks, pinned = {}, {}
+local locks, tracks = {}, {}
 local found, job = {}, nil
 local view = ""
 local original, applied, changedWorld
@@ -94,7 +94,7 @@ local function layoutOf(class)
             if kind then
                 -- Engine switches would bury the values of the game.
                 if not (engine and kind == "Bool") and (not actor or name == "CustomTimeDilation") then
-                    list[#list+1] = {path=full, kind=kind, name=table.concat(full, ".")}
+                    list[#list+1] = {path=full, kind=kind, name=table.concat(full, "."), engine=engine, index=#list+1}
                 end
             elseif type == "StructProperty" and depth < 2 and not engine then
                 pcall(function() add(prop:GetStruct(), full, depth + 1) end)
@@ -109,6 +109,15 @@ local function layoutOf(class)
     layouts[key] = list
     return list
 end
+
+-- A slot is one property (`item`) of an object (`at`). A search can hold many
+-- of them, so they share both and make their ID when it is needed.
+local SLOT = {__index=function(slot, key)
+    if key == "id" then return ("%06d:%04d"):format(slot.at.instance, slot.item.index) end
+    local value = rawget(slot, "item")[key]
+    if value == nil then value = rawget(slot, "at")[key] end
+    return value
+end}
 
 local function read(slot)
     local value = slot.obj
@@ -137,17 +146,12 @@ local function slotsOf(obj, group, visit)
     local full, class = obj:GetFullName(), obj:GetClass()
     local layout = layoutOf(class)
     if #layout == 0 then return end
-    local owner, className = obj:GetFName():ToString(), class:GetFName():ToString()
-    local number
-    for index, item in ipairs(layout) do
-        local slot = {obj=obj, path=item.path, kind=item.kind, name=item.name, group=group,
-            owner=owner, className=className,
-            -- These outlive a level change.
-            persistent=full:find("/Engine/Transient", 1, true) ~= nil}
-        if visit(slot) then
-            number = number or identify(obj, full)
-            slot.instance = number
-            slot.id = ("%06d:%04d"):format(number, index)
+    local at = {obj=obj, group=group, owner=obj:GetFName():ToString(), className=class:GetFName():ToString(),
+        -- These outlive a level change.
+        persistent=full:find("/Engine/Transient", 1, true) ~= nil}
+    for _, item in ipairs(layout) do
+        if visit(setmetatable({at=at, item=item}, SLOT)) then
+            at.instance = at.instance or identify(obj, full)
         end
     end
 end
@@ -216,39 +220,63 @@ local function target(text)
     return number, 0.5 * 10 ^ -(decimals and #decimals or 0)
 end
 
-local function matches(slot, number, tolerance)
-    if slot.kind == "Bool" or not valid(slot.obj) then return false end
-    local ok, value = pcall(read, slot)
-    if not ok or type(value) ~= "number" then return false end
-    return RANGES[slot.kind] and value == number
-        or not RANGES[slot.kind] and math.abs(value - number) <= tolerance
+-- What a scan keeps: "any" value, an "exact" number or a change since the last
+-- scan. Results remember their value in `last`. Flags count as 0 and 1.
+local COMPARE = {
+    any=function() return true end,
+    increased=function(now, last) return now > last end,
+    decreased=function(now, last) return now < last end,
+    changed=function(now, last) return now ~= last end,
+    unchanged=function(now, last) return now == last end,
+}
+local function goal(mode, text)
+    local compare = COMPARE[mode]
+    local number, tolerance
+    if not compare then
+        assert(mode == "exact", "Invalid command")
+        number, tolerance = target(text)
+    end
+    return function(slot)
+        if not compare and slot.kind == "Bool" or not valid(slot.obj) then return false end
+        local ok, now = pcall(read, slot)
+        if not ok then return false end
+        if type(now) == "boolean" then now = now and 1 or 0 end
+        if type(now) ~= "number" or now ~= now then return false end
+        local last = rawget(slot, "last")
+        slot.last = now
+        if compare then return compare(now, last) end
+        return RANGES[slot.kind] and now == number
+            or not RANGES[slot.kind] and math.abs(now - number) <= tolerance
+    end
 end
 
 local function search(text)
-    local number, tolerance = target(text)
+    local any = text == ""
+    local hit, limit = goal(any and "any" or "exact", text), any and MAX_UNKNOWN or MAX_FOUND
     local list, seen = {}, {}
     for _, class in ipairs(SEARCHED) do
         for _, obj in ipairs(FindAllOf(class) or {}) do list[#list+1] = obj end
     end
     found = {}
-    job = {list=list, at=0, kept={}, visit=function(obj, kept)
-        if not valid(obj) then return end
+    job = {list=list, at=0, kept={}, limit=limit, visit=function(obj, kept)
+        if #kept >= limit or not valid(obj) then return end
         local full = obj:GetFullName()
         if seen[full] then return end
         seen[full] = true
         slotsOf(obj, "match", function(slot)
-            if #kept >= MAX_FOUND or not matches(slot, number, tolerance) then return false end
+            -- Positions and timers of the engine change all the time.
+            if #kept >= limit or any and slot.item.engine or not hit(slot) then return false end
             kept[#kept+1] = slot
             return true
         end)
     end}
 end
 
-local function filter(text)
+local function filter(mode, text)
     assert(not job, "The previous scan is still running")
-    local number, tolerance = target(text)
-    job = {list=found, at=0, kept={}, visit=function(slot, kept)
-        if matches(slot, number, tolerance) then kept[#kept+1] = slot end
+    local hit = goal(mode, text)
+    job = {list=found, at=0, kept={}, limit=math.huge, visit=function(slot, kept)
+        if hit(slot) then kept[#kept+1] = slot end
     end}
 end
 
@@ -259,8 +287,13 @@ local function work()
         job.at = job.at + 1
         local item = job.list[job.at]
         if item == nil then
+            local full = #job.kept >= job.limit
+            if full and job.limit == MAX_UNKNOWN then
+                message = "Only the first 200000 values were recorded, so the right one may be missing."
+            elseif full then
+                message = "Too many matches. Change the value in game and scan again."
+            end
             found, job = job.kept, nil
-            if #found >= MAX_FOUND then message = "Too many matches. Change the value in game and scan again." end
             return true
         end
         pcall(job.visit, item, job.kept)
@@ -303,20 +336,97 @@ end
 
 local function find(action, id, kind)
     local held = locks[action .. ":" .. id]
-    local slot = pinned[action .. id] or slots[action .. id] or held and held.slot
+    local slot = slots[action .. id] or held and held.slot
+    if action == "path" then slot = tracks[id] and tracks[id].slot end
     if not slot and action == "match" then
-        for _, item in ipairs(found) do
-            if item.id == id then slot = item; break end
+        for i = 1, math.min(#found, SHOWN) do
+            if found[i].id == id then slot = found[i]; break end
         end
     end
     assert(slot and valid(slot.obj) and slot.kind == kind, "This value disappeared. Scan again.")
     return slot
 end
 
+-- Pinned values. Object names and numbers change with every start, so they are
+-- found by names: [Object/]Class.Property. " [2]" at the end means the second
+-- object of this class.
+-- Times are counted in 40 ms steps. os.clock is not wall time on every platform.
+local TICKS, SCAN, FRAME, BEAT = 0, 75, 9, 25
+local nextBind, bindDelay, round = 0, SCAN, 0
+
+local function bindSoon()
+    nextBind, bindDelay, round = 0, SCAN, round + 1
+end
+
+local function track(path, group, id)
+    local rest, index = path:match("^(.*) %[(%d+)%]$")
+    local owner, plain = (rest or path):match("^(.*)/([^/]+)$")
+    local class, name = (plain or rest or path):match("^([^%.]+)%.(.+)$")
+    assert(class, "Enter a path such as BP_Hero_C.Health")
+    local entry = {owner=owner, class=class, name=name:lower(), index=tonumber(index) or 1}
+    tracks[path] = entry
+    if id and id ~= "" then
+        -- Pinned from a list: this very object, until it is gone.
+        for _, list in ipairs({slots, found}) do
+            local slot = list == slots and slots[group .. id]
+            for i = 1, list == found and group == "match" and math.min(#found, SHOWN) or 0 do
+                if found[i].id == id then slot = found[i]; break end
+            end
+            if slot then entry.slot = slot; return end
+        end
+    end
+    bindSoon()
+end
+
+local function missing(entry)
+    return not (entry.slot and valid(entry.slot.obj))
+end
+
+-- Listing the objects of a class is slow, so look for one class per step.
+local function bind()
+    if TICKS < nextBind then return end
+    local open = false
+    for _, entry in pairs(tracks) do
+        if missing(entry) then
+            open = true
+            if entry.round ~= round then
+                local objs = FindAllOf(entry.class) or {}
+                for _, other in pairs(tracks) do
+                    if other.class == entry.class and missing(other) then
+                        other.round, other.slot = round, nil
+                        local left = other.index
+                        for _, obj in ipairs(objs) do
+                            if left == 0 then break end
+                            local owner = valid(obj) and obj:GetFName():ToString()
+                            if owner and not owner:find("^Default__") and (other.owner or owner) == owner then
+                                slotsOf(obj, "path", function(slot)
+                                    if left == 0 or slot.name:lower() ~= other.name then return false end
+                                    left = left - 1
+                                    if left == 0 then other.slot = slot end
+                                    return true
+                                end)
+                            end
+                        end
+                    end
+                end
+                return true
+            end
+        end
+    end
+    round = round + 1
+    nextBind = TICKS + bindDelay
+    bindDelay = open and math.min(bindDelay * 2, 1500) or SCAN
+end
+
 -- `held` is the stored value: the engine narrows floats to 32 bits.
 local function hold()
     for _, lock in pairs(locks) do
         pcall(function()
+            if lock.path then
+                local slot = tracks[lock.path] and tracks[lock.path].slot
+                if slot ~= lock.slot then lock.slot, lock.held = slot, nil end
+                if not slot or slot.kind ~= lock.kind then return end
+            end
             if not lock.slot then
                 local world = FindFirstOf("WorldSettings")
                 if valid(world) and (lock.held == nil or world.TimeDilation ~= lock.held) then
@@ -338,7 +448,7 @@ local function apply(line)
     local op, rest = line:match('^{"op":"(%a+)",(.*)$')
     if op then line = "{" .. rest end
     local action, id, kind, value = line:match(
-        '^{"type":"unity","action":"(%a+)","id":"([^"\\]*)","kind":"(%a*)","value":"([%w%.%+%-]*)"}$')
+        '^{"type":"unity","action":"(%a+)","id":"([^"\\]*)","kind":"(%a*)","value":"([%w%.%+%-:]*)"}$')
     assert(action, "Invalid command")
     if op then
         local key = action .. ":" .. id
@@ -346,6 +456,10 @@ local function apply(line)
             locks[key] = nil
         elseif action == "scale" then
             locks[key] = {value=parseScale(value)}
+        elseif action == "path" then
+            -- A saved lock can come before its object exists.
+            if not tracks[id] then track(id) end
+            locks[key] = {path=id, kind=kind, value=parse(kind, value)}
         else
             locks[key] = {slot=find(action, id, kind), value=parse(kind, value)}
         end
@@ -354,11 +468,12 @@ local function apply(line)
     if action == "view" then
         if view ~= id then view = id; scan() end
         return
-    elseif action == "pin" then
-        -- Watched rows are sent whichever tab is open.
-        local group, row = id:match("^(%a+) (.+)$")
-        assert(group, "Invalid command")
-        pinned[group .. row] = value == "true" and find(group, row, kind) or nil
+    elseif action == "track" then
+        -- Pinned rows are sent whichever tab is open.
+        track(id, kind, value)
+        return
+    elseif action == "untrack" then
+        tracks[id] = nil
         return
     end
     message = ""
@@ -371,7 +486,7 @@ local function apply(line)
     elseif action == "find" then
         search(value)
     elseif action == "filter" then
-        filter(value)
+        filter(kind, value)
     elseif action == "clear" then
         found, job = {}, nil
     elseif action == "scale" then
@@ -395,20 +510,29 @@ end
 
 local function snapshot()
     local rows, sent, count = {}, {}, 0
-    local function emit(slot)
-        local key = slot.group .. slot.id
+    local function emit(slot, path)
+        if not valid(slot.obj) then return end
+        local group, id = path and "path" or slot.group, path or slot.id
+        local key = group .. id
         if sent[key] or count >= MAX_ROWS or not valid(slot.obj) then return end
         local ok, value = pcall(read, slot)
         if not ok or type(value) ~= "boolean" and type(value) ~= "number" then return end
         sent[key] = true
         count = count + 1
-        rows[count] = ('{"id":%s,"group":%s,"owner":%s,"className":%s,"instance":%d,"name":%s,"kind":%s,"value":%s}')
-            :format(quote(slot.id), quote(slot.group), quote(slot.owner), quote(slot.className),
-                slot.instance, quote(slot.name), quote(slot.kind), quote(show(slot.kind, value)))
+        local last, previous = rawget(slot, "last"), "null"
+        if group == "match" and last then
+            if slot.kind == "Bool" then last = last == 1 end
+            previous = quote(show(slot.kind, last))
+        end
+        rows[count] = ('{"id":%s,"group":%s,"owner":%s,"className":%s,"instance":%d,"name":%s,"kind":%s,"value":%s,"previous":%s}')
+            :format(quote(id), quote(group), quote(slot.owner), quote(slot.className),
+                slot.instance, quote(slot.name), quote(slot.kind), quote(show(slot.kind, value)), previous)
     end
-    for _, slot in pairs(pinned) do emit(slot) end
+    for path, entry in pairs(tracks) do
+        if entry.slot then emit(entry.slot, path) end
+    end
     for _, lock in pairs(locks) do
-        if lock.slot then emit(lock.slot) end
+        if lock.slot and not lock.path then emit(lock.slot) end
     end
     if view == "" or view == "match" then
         for i = 1, math.min(#found, SHOWN) do emit(found[i]) end
@@ -428,13 +552,14 @@ end
 local nextScan = 0
 if RegisterLoadMapPreHook then
     pcall(RegisterLoadMapPreHook, function()
-        local function keep(list)
-            for key, item in pairs(list) do
-                local slot = item.slot or item
-                if slot.obj and not slot.persistent then list[key] = nil end
-            end
+        for key, lock in pairs(locks) do
+            if lock.path then lock.slot, lock.held = nil, nil
+            elseif lock.slot and not lock.slot.persistent then locks[key] = nil end
         end
-        keep(locks); keep(pinned)
+        for _, entry in pairs(tracks) do
+            if entry.slot and not entry.slot.persistent then entry.slot = nil end
+        end
+        bindSoon()
         local kept = {}
         for _, slot in ipairs(found) do
             if slot.persistent then kept[#kept+1] = slot end
@@ -444,8 +569,6 @@ if RegisterLoadMapPreHook then
     end)
 end
 
--- Times are counted in 40 ms steps. os.clock is not wall time on every platform.
-local TICKS, SCAN, FRAME, BEAT = 0, 75, 9, 25
 local pending, closed
 local nextFrame, lastSent = 0, 0
 local delivered = os.time()
@@ -498,7 +621,7 @@ local function step()
             nextScan = TICKS + SCAN
             scan()
         end
-        if work() then due = true end
+        if work() or bind() then due = true end
         message = problem or message
         hold()
         if due and not pending then

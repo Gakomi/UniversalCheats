@@ -65,7 +65,7 @@ namespace UniversalCheats
     // and commands, never UnityEngine.Object references.
     public sealed class Row
     {
-        public string id, group, owner, name, kind, value;
+        public string id, group, owner, name, kind, value, previous;
         public string className = "";
         public int instance;
     }
@@ -96,17 +96,17 @@ namespace UniversalCheats
         private static readonly string PathToken = ReadToken();
         public static bool Enabled => PathToken != null;
         private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
-        private const int MaxFields = 4096, MaxFound = 50000, Shown = 500;
+        private const int MaxFields = 4096, MaxFound = 50000, MaxUnknown = 500000, Shown = 500;
         private readonly CancellationTokenSource stop = new CancellationTokenSource();
         private readonly ConcurrentQueue<Command> commands = new ConcurrentQueue<Command>();
         private readonly HashSet<string> keys = new HashSet<string>();
         private readonly Dictionary<string, Lock> locks = new Dictionary<string, Lock>();
-        private readonly Dictionary<string, Pin> pins = new Dictionary<string, Pin>();
+        private readonly Dictionary<string, Track> tracks = new Dictionary<string, Track>();
         private Dictionary<string, Slot> slots = new Dictionary<string, Slot>();
         private List<Slot> found = new List<Slot>();
-        private IEnumerator<bool> scan, search;
+        private IEnumerator<bool> scan, search, bind;
         private Frame latest;
-        private float quietUntil, nextSnapshot, nextPrefs, nextWindow;
+        private float quietUntil, nextSnapshot, nextPrefs, nextWindow, nextBind, bindDelay = FirstBind;
         private int scene;
         private float? originalScale, appliedScale;
         private string message = "", view = "", filter = "";
@@ -186,7 +186,8 @@ namespace UniversalCheats
                     if (result.MessageType != WebSocketMessageType.Text) return;
                     used += result.Count;
                 } while (!result.EndOfMessage);
-                if (commands.Count >= 128) return;
+                // The trainer sends every pinned and locked value at once.
+                if (commands.Count >= 2048) return;
                 using (var bytes = new MemoryStream(buffer, 0, used))
                     commands.Enqueue((Command)reader.ReadObject(bytes));
             }
@@ -209,9 +210,10 @@ namespace UniversalCheats
             while (commands.TryDequeue(out _)) { }
             slots.Clear();
             locks.Clear();
-            pins.Clear();
-            found.Clear();
-            scan = search = null;
+            tracks.Clear();
+            found = new List<Slot>();
+            scan = search = bind = null;
+            BindSoon();
             scanned = false;
             view = filter = message = "";
             stale = true;
@@ -220,8 +222,7 @@ namespace UniversalCheats
         // Work in small slices so a large scene does not stall the game.
         private static bool Finished(IEnumerator<bool> work, System.Diagnostics.Stopwatch clock)
         {
-            for (int i = 0; i < 500 && clock.ElapsedMilliseconds < 3; i++)
-                if (!work.MoveNext()) return true;
+            do { if (!work.MoveNext()) return true; } while (clock.ElapsedMilliseconds < 3);
             return false;
         }
 
@@ -240,8 +241,9 @@ namespace UniversalCheats
                     {
                         scene = key;
                         quietUntil = now + 2.5f;
-                        scan = null;
+                        scan = bind = null;
                         stale = true;
+                        BindSoon();
                     }
                 }
                 catch (Exception) { scenes = false; }
@@ -289,7 +291,8 @@ namespace UniversalCheats
                 try {
                     if (cmd.op != null) { SetLock(cmd); continue; }
                     if (cmd.action == "view") { view = cmd.id; stale = true; }
-                    else if (cmd.action == "pin") SetPin(cmd);
+                    else if (cmd.action == "track") SetTrack(cmd);
+                    else if (cmd.action == "untrack") tracks.Remove(cmd.id);
                     else { message = ""; Apply(cmd); }
                 }
                 catch (Exception e) { message = e.Message; }
@@ -310,6 +313,20 @@ namespace UniversalCheats
                     if (Finished(scan, clock)) scan = null;
                 } catch (Exception e) { scan = null; message = "Scan: " + e.Message; }
             }
+            else if (bind != null || now >= nextBind)
+            {
+                try {
+                    if (bind == null && !AnyMissing()) { nextBind = now + 1; bindDelay = FirstBind; }
+                    else if (Finished(bind = bind ?? Bind(), clock))
+                    {
+                        bind = null;
+                        nextBind = now + bindDelay;
+                        // Listing all objects can take a few milliseconds.
+                        bindDelay = Math.Min(bindDelay * 2, 60);
+                        nextSnapshot = 0;
+                    }
+                } catch (Exception e) { bind = null; nextBind = now + 60; message = "Quick list: " + e.Message; }
+            }
             Hold(now);
             if (now < nextSnapshot) return;
             nextSnapshot = now + 0.35f;
@@ -322,60 +339,135 @@ namespace UniversalCheats
         {
             var rows = new List<Row>();
             var sent = new HashSet<string>();
-            void Pref(string key)
+            void Pref(string group, string id, string key)
             {
-                if (!sent.Add("pref\n" + key)) return;
+                if (!sent.Add(group + "\n" + id)) return;
                 try {
-                    if (ReadPref(key, out var value))
-                        rows.Add(MakeRow(key, "pref", "", key, value));
+                    if (!ReadPref(key, out var value)) return;
+                    keys.Add(key);
+                    rows.Add(MakeRow(id, group, "", key, value));
                 } catch (Exception e) { message = "PlayerPrefs: " + e.Message; }
             }
-            void Field(string group, Slot slot)
+            void Field(string group, string id, Slot slot)
             {
-                if (!slot.Alive || !sent.Add(group + "\n" + slot.Id)) return;
+                if (!slot.Alive || !sent.Add(group + "\n" + id)) return;
                 try {
                     var value = slot.Read();
                     if (value == null) return;
-                    var row = MakeRow(slot.Id, group, slot.Owner, slot.Member.Name, value);
-                    row.className = slot.ClassName;
+                    var row = MakeRow(id, group, slot.Owner, slot.Member.Name, value);
+                    row.className = slot.Layout.Name;
                     row.instance = slot.Instance;
+                    if (group == "match") row.previous = slot.Previous;
                     rows.Add(row);
                 } catch (Exception) { /* Scene unloaded or stripped member. */ }
             }
-            // Watched and locked values are sent whichever tab is open.
-            foreach (var pin in pins.Values)
-                if (pin.Slot == null) Pref(pin.Id); else Field(pin.Group, pin.Slot);
+            // Pinned and locked values are sent whichever tab is open.
+            foreach (var track in tracks.Values)
+                if (track.Pref != null) Pref("path", track.Path, track.Pref);
+                else if (track.Slot != null) Field("path", track.Path, track.Slot);
             foreach (var held in locks.Values)
-                if (held.Action == "pref") Pref(held.Id);
-                else if (held.Slot != null) Field(held.Action, held.Slot);
-            if (view == "" || view == "pref") foreach (string key in keys) Pref(key);
-            if (view == "" || view == "field") foreach (var slot in slots.Values) Field("field", slot);
+                if (held.Action == "pref") Pref("pref", held.Id, held.Id);
+                else if (held.Slot != null) Field(held.Action, held.Id, held.Slot);
+            if (view == "" || view == "pref") foreach (string key in new List<string>(keys)) Pref("pref", key, key);
+            if (view == "" || view == "field") foreach (var slot in slots.Values) Field("field", slot.Id, slot);
             if (view == "" || view == "match")
-                for (int i = 0; i < found.Count && i < Shown; i++) Field("match", found[i]);
+                for (int i = 0; i < found.Count && i < Shown; i++) Field("match", found[i].Id, found[i]);
             return rows.ToArray();
         }
 
-        private sealed class Pin
+        // A pinned value. Object IDs change with every start and scene, so it is
+        // found by names: [Object/]Class.field or PlayerPrefs/key. " [2]" at the
+        // end means the second object which fits.
+        private sealed class Track
         {
-            public string Group, Id;
+            public readonly string Path, Pref;
+            private readonly string owner, type, name;
+            public readonly int Index = 1;
             public Slot Slot;
+            public int Left;
+
+            public Track(string path)
+            {
+                Path = path;
+                const string prefs = "PlayerPrefs/";
+                if (path.StartsWith(prefs, StringComparison.Ordinal)) { Pref = path.Substring(prefs.Length); return; }
+                var parts = System.Text.RegularExpressions.Regex.Match(path, @"^(?:(.*)/)?([^/]+)\.([^./]+?)(?: \[([0-9]{1,4})\])?\z",
+                    System.Text.RegularExpressions.RegexOptions.Singleline);
+                if (!parts.Success) throw new ArgumentException("Enter a path such as PlayerStats.hp");
+                if (parts.Groups[1].Success) owner = parts.Groups[1].Value;
+                type = parts.Groups[2].Value;
+                name = parts.Groups[3].Value;
+                if (parts.Groups[4].Success) Index = int.Parse(parts.Groups[4].Value, Inv);
+            }
+
+            public bool Missing => Pref == null && (Slot == null || !Slot.Alive);
+
+            private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+            // The namespace may be left out.
+            private bool IsType(string full) => Same(full, type) || full.EndsWith("." + type, StringComparison.OrdinalIgnoreCase)
+                || full.EndsWith("+" + type, StringComparison.OrdinalIgnoreCase);
+
+            public Member Find(Slot item)
+            {
+                if (owner != null && !Same(owner, item.Owner)) return null;
+                bool fits = IsType(item.Layout.Name);
+                foreach (var member in item.Layout.Members)
+                    if ((fits || IsType(member.Declaring)) && (Same(member.Name, name) || Same(member.Name, "<" + name + ">k__BackingField")))
+                        return member;
+                return null;
+            }
         }
 
-        private void SetPin(Command cmd)
+        private const float FirstBind = 5;
+        private void BindSoon() { nextBind = 0; bindDelay = FirstBind; }
+
+        private void SetTrack(Command cmd)
         {
-            int split = cmd.id.IndexOf(' ');
-            string group = cmd.id.Substring(0, split), id = cmd.id.Substring(split + 1);
-            if (cmd.value != "true") { pins.Remove(cmd.id); return; }
-            pins[cmd.id] = new Pin { Group = group, Id = id, Slot = group == "pref" ? null : FindSlot(group, id) };
+            var track = tracks[cmd.id] = new Track(cmd.id);
+            // Pinned from a list: this very object, until it is gone.
+            if (track.Pref == null && !string.IsNullOrEmpty(cmd.value))
+                try { track.Slot = FindSlot(cmd.kind, cmd.value); } catch (ArgumentException) { }
+            if (track.Missing) BindSoon();
         }
+
+        private bool AnyMissing()
+        {
+            foreach (var track in tracks.Values) if (track.Missing) return true;
+            return false;
+        }
+
+        private IEnumerator<bool> Bind()
+        {
+            var open = new List<Track>();
+            foreach (var track in tracks.Values)
+                if (track.Missing) { track.Slot = null; track.Left = track.Index; open.Add(track); }
+            foreach (var item in Objects("", true))
+            {
+                yield return true;
+                if (item == null) continue;
+                foreach (var track in open)
+                {
+                    if (track.Left == 0) continue;
+                    var member = track.Find(item);
+                    if (member != null && --track.Left == 0) track.Slot = new Slot(item, member);
+                }
+            }
+        }
+
+        // The preference an edit refers to, or null.
+        private string PrefKey(string action, string id) => action == "pref" ? id
+            : action == "path" && tracks.TryGetValue(id, out var track) ? track.Pref : null;
 
         private Slot FindSlot(string group, string id)
         {
-            if (pins.TryGetValue(group + " " + id, out var pin) && pin.Slot != null && pin.Slot.Alive) return pin.Slot;
             Slot slot = null;
-            if (group == "field") slots.TryGetValue(id, out slot);
-            else if (group == "match") slot = found.Find(s => s.Id == id);
-            if (slot == null && locks.TryGetValue(group + ":" + id, out var held)) slot = held.Slot;
+            if (group == "path") slot = tracks.TryGetValue(id, out var track) ? track.Slot : null;
+            else if (group == "field") slots.TryGetValue(id, out slot);
+            else if (group == "match")
+                for (int i = 0; i < found.Count && i < Shown && slot == null; i++)
+                    if (found[i].Id == id) slot = found[i];
+            if (slot == null && locks.TryGetValue(group + "\n" + id, out var held)) slot = held.Slot;
             if (slot == null || !slot.Alive) throw new ArgumentException("This value disappeared. Scan again.");
             return slot;
         }
@@ -394,6 +486,8 @@ namespace UniversalCheats
             var value = Parse(cmd.kind, cmd.value);
             if (cmd.action == "scale") CheckScale((float)value);
             Slot slot = null;
+            // A saved lock can come before its value exists.
+            if (cmd.action == "path" && !tracks.ContainsKey(cmd.id)) SetTrack(new Command { id = cmd.id });
             if (cmd.action == "field" || cmd.action == "match")
             {
                 // Keep the slot so the lock outlives another scan.
@@ -415,14 +509,20 @@ namespace UniversalCheats
                 try {
                     if (item.Action == "scale") {
                         if (!Time.timeScale.Equals(item.Value)) SetScale((float)item.Value);
-                    } else if (item.Action == "pref") {
-                        // Unity writes preferences to disk itself on exit.
-                        if (prefs && keys.Contains(item.Id)
-                            && ReadPref(item.Id, out var current) && current.GetType() == item.Value.GetType()
-                            && !current.Equals(item.Value)) WritePref(item.Id, item.Value);
-                    } else if (item.Slot != null && item.Slot.Alive && !item.Value.Equals(item.Slot.Read())) {
-                        item.Slot.Write(item.Value);
+                        continue;
                     }
+                    string pref = PrefKey(item.Action, item.Id);
+                    if (pref != null) {
+                        // Unity writes preferences to disk itself on exit.
+                        if (prefs && keys.Contains(pref)
+                            && ReadPref(pref, out var current) && current.GetType() == item.Value.GetType()
+                            && !current.Equals(item.Value)) WritePref(pref, item.Value);
+                        continue;
+                    }
+                    var slot = item.Slot;
+                    if (item.Action == "path" && tracks.TryGetValue(item.Id, out var track)) slot = track.Slot;
+                    if (slot != null && slot.Alive && slot.Member.Type == item.Value.GetType()
+                        && !item.Value.Equals(slot.Read())) slot.Write(item.Value);
                 } catch (Exception e) { message = "Lock: " + e.Message; }
             }
         }
@@ -454,9 +554,11 @@ namespace UniversalCheats
 
         private static Row MakeRow(string id, string group, string owner, string name, object value)
         {
-            return new Row { id = id, group = group, owner = owner, name = name, kind = Kinds[value.GetType()],
-                value = value is float f ? f.ToString("R", Inv) : value is double d ? d.ToString("R", Inv) : Convert.ToString(value, Inv) };
+            return new Row { id = id, group = group, owner = owner, name = name, kind = Kinds[value.GetType()], value = Show(value) };
         }
+
+        private static string Show(object value) => value is float f ? f.ToString("R", Inv)
+            : value is double d ? d.ToString("R", Inv) : Convert.ToString(value, Inv);
 
         private static object Parse(string kind, string text)
         {
@@ -489,13 +591,13 @@ namespace UniversalCheats
             if (cmd.type != "unity") return;
             if (cmd.action == "scan") { DiscoverKeys(); scan = null; stale = true; return; }
             if (cmd.action == "class") { filter = cmd.id.Trim(); scan = null; stale = true; return; }
-            if (cmd.action == "find") { search = Find(new Goal(cmd.value)); return; }
+            if (cmd.action == "find") { search = Find(new Goal(cmd.value == "" ? "any" : "exact", cmd.value)); return; }
             if (cmd.action == "filter") {
                 if (search != null) throw new ArgumentException("The previous scan is still running");
-                search = Narrow(new Goal(cmd.value));
+                search = Narrow(new Goal(cmd.kind, cmd.value));
                 return;
             }
-            if (cmd.action == "clear") { search = null; found.Clear(); return; }
+            if (cmd.action == "clear") { search = null; found = new List<Slot>(); return; }
             if (cmd.action == "scale") {
                 float scale = (float)Parse("Float", cmd.value);
                 CheckScale(scale);
@@ -508,13 +610,14 @@ namespace UniversalCheats
                 return;
             }
             object value = Parse(cmd.kind, cmd.value);
-            if (cmd.action == "pref" && keys.Contains(cmd.id)
-                && ReadPref(cmd.id, out var current) && current.GetType() == value.GetType()) {
-                WritePref(cmd.id, value);
+            string pref = PrefKey(cmd.action, cmd.id);
+            if (pref != null && keys.Contains(pref)
+                && ReadPref(pref, out var current) && current.GetType() == value.GetType()) {
+                WritePref(pref, value);
                 PlayerPrefs.Save();
                 return;
             }
-            if (cmd.action == "field" || cmd.action == "match") {
+            if (pref == null && (cmd.action == "field" || cmd.action == "match" || cmd.action == "path")) {
                 var slot = FindSlot(cmd.action, cmd.id);
                 if (slot.Member.Type == value.GetType()) { slot.Write(value); return; }
             }
@@ -633,13 +736,47 @@ namespace UniversalCheats
 
         private sealed class Slot
         {
-            public MonoBehaviour Target;
-            public Member Member;
-            public string Id, Owner, ClassName;
-            public int Instance;
+            public readonly MonoBehaviour Target;
+            public readonly Layout Layout;
+            public readonly Member Member;
+            public readonly string Owner;
+            public readonly int Instance;
+            private string id;
+            // The value at the last scan. Decimal numbers are stored as bits.
+            private long last;
+
+            // An object without a field, as listed by Objects.
+            public Slot(MonoBehaviour target, Layout layout, string owner, int instance)
+            {
+                Target = target; Layout = layout; Owner = owner; Instance = instance;
+            }
+
+            public Slot(Slot item, Member member) : this(item.Target, item.Layout, item.Owner, item.Instance) { Member = member; }
+
+            // A search without a number keeps many slots, most of which never need it.
+            public string Id => id ?? (id = Instance + ":" + Member.Declaring + ":" + Member.Name);
             public bool Alive => IsAlive(Target);
             public object Read() => Member.Read(Target);
             public void Write(object value) => Member.Write(Target, value);
+
+            private bool Real => Member.Type == typeof(float) || Member.Type == typeof(double);
+            public string Previous => Show(Member.Type == typeof(float) ? (float)Number
+                : Member.Type == typeof(double) ? Number : Member.Type == typeof(bool) ? last != 0 : (object)last);
+            public double Number => BitConverter.Int64BitsToDouble(last);
+            public long Whole => last;
+
+            // Remembers the current number or flag. The result compares it with the
+            // one before, and is null if there is none.
+            public int? Sample()
+            {
+                var value = Read();
+                if (value == null || value is string) return null;
+                long before = last;
+                double number = value is float f ? f : value is double d ? d : 0;
+                if (double.IsNaN(number) || double.IsInfinity(number)) return null;
+                last = Real ? BitConverter.DoubleToInt64Bits(number) : Convert.ToInt64(value, Inv);
+                return Real ? number.CompareTo(BitConverter.Int64BitsToDouble(before)) : last.CompareTo(before);
+            }
         }
 
         // Neither collected by the garbage collector nor destroyed by Unity.
@@ -655,15 +792,20 @@ namespace UniversalCheats
             catch (Exception) { return false; }
         }
 
-        // Matches what a game displays: 100 finds 99.6 and 25.5 finds 25.52.
+        // What a scan keeps. A number matches what a game displays: 100 finds 99.6
+        // and 25.5 finds 25.52.
         private sealed class Goal
         {
+            private readonly string mode;
             private readonly decimal whole;
             private readonly double number, tolerance;
             private readonly bool exact;
+            public bool Any => mode == "any";
 
-            public Goal(string text)
+            public Goal(string mode, string text)
             {
+                this.mode = mode;
+                if (mode != "exact") return;
                 if (!double.TryParse(text, NumberStyles.Float, Inv, out number)) throw new ArgumentException("Enter a number");
                 exact = decimal.TryParse(text, NumberStyles.Float, Inv, out whole);
                 int dot = text.IndexOf('.');
@@ -672,15 +814,24 @@ namespace UniversalCheats
 
             public bool Matches(Slot slot)
             {
-                if (slot.Member.Type == typeof(bool) || slot.Member.Type == typeof(string) || !slot.Alive) return false;
+                var type = slot.Member.Type;
+                if (type == typeof(string) || type == typeof(bool) && mode == "exact" || !slot.Alive) return false;
                 try
                 {
-                    var value = slot.Read();
-                    if (value is float f) return Math.Abs(f - number) <= tolerance;
-                    if (value is double d) return Math.Abs(d - number) <= tolerance;
-                    return value != null && exact && Convert.ToDecimal(value, Inv) == whole;
+                    if (!(slot.Sample() is int order)) return false;
+                    switch (mode)
+                    {
+                        case "any": return true;
+                        case "exact": return type == typeof(float) || type == typeof(double)
+                            ? Math.Abs(slot.Number - number) <= tolerance : exact && slot.Whole == whole;
+                        case "increased": return order > 0;
+                        case "decreased": return order < 0;
+                        case "changed": return order != 0;
+                        case "unchanged": return order == 0;
+                    }
                 }
-                catch (Exception) { return false; }
+                catch (Exception) { }
+                return false;
             }
         }
 
@@ -688,13 +839,16 @@ namespace UniversalCheats
         {
             found = new List<Slot>();
             var kept = new List<Slot>();
+            int limit = goal.Any ? MaxUnknown : MaxFound;
             foreach (var slot in Fields(""))
             {
-                if (slot != null && kept.Count < MaxFound && goal.Matches(slot)) kept.Add(slot);
+                if (slot != null && goal.Matches(slot)) kept.Add(slot);
                 yield return true;
+                if (kept.Count == limit) break;
             }
             found = kept;
-            if (kept.Count == MaxFound) message = "Too many matches. Change the value in game and scan again.";
+            if (kept.Count == limit) message = goal.Any ? "Only the first " + limit + " values were recorded, so the right one may be missing."
+                : "Too many matches. Change the value in game and scan again.";
         }
 
         private IEnumerator<bool> Narrow(Goal goal)
@@ -804,8 +958,19 @@ namespace UniversalCheats
         }
 #endif
 
-        // Yields null between objects so the caller can stop for this frame.
         private static IEnumerable<Slot> Fields(string filter)
+        {
+            foreach (var item in Objects(filter, false))
+            {
+                yield return null;
+                if (item == null) continue;
+                foreach (var member in item.Layout.Members)
+                    if (filter != "" || !member.Engine) yield return new Slot(item, member);
+            }
+        }
+
+        // Yields null between objects so the caller can stop for this frame.
+        private static IEnumerable<Slot> Objects(string filter, bool engine)
         {
 #if NET6_0
             var objects = UnityEngine.Object.FindObjectsOfType(Il2CppType.Of<MonoBehaviour>());
@@ -832,17 +997,14 @@ namespace UniversalCheats
                     if (!IsAlive(target) || !target.isActiveAndEnabled) continue;
                     layout = LayoutOf(target);
                     if (layout.Members.Count == 0 || layout.Name.StartsWith("UniversalCheats.", StringComparison.Ordinal)) continue;
-                    if (filter == "" && IsEngine(layout.Name)) continue;
+                    if (filter == "" && !engine && IsEngine(layout.Name)) continue;
                     instance = target.GetInstanceID();
                     owner = target.gameObject.name;
                     if (filter != "" && layout.Name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0
                         && owner.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0) continue;
                 }
                 catch (Exception) { continue; /* Destroyed object. */ }
-                foreach (var member in layout.Members)
-                    if (filter != "" || !member.Engine)
-                        yield return new Slot { Target = target, Member = member, Owner = owner, Instance = instance,
-                            ClassName = layout.Name, Id = instance + ":" + member.Declaring + ":" + member.Name };
+                yield return new Slot(target, layout, owner, instance);
             }
         }
     }
