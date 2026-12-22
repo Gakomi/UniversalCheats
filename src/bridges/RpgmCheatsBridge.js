@@ -5,7 +5,7 @@
 (function () {
     "use strict";
     var socket = new WebSocket("__BRIDGE_URL__");
-    var timer, last = "";
+    var timer, last = "", locks = {}, toggleCode = 33;
 
     function ready() {
         return window.$gameParty && window.$gameActors && window.$gameSwitches &&
@@ -103,6 +103,39 @@
         }
     }
 
+    function read(c) {
+        var a = $gameActors._data[c.id];
+        switch (c.type) {
+        case "gold": return $gameParty._gold;
+        case "item": return $gameParty._items[c.id] || 0;
+        case "switch": return !!$gameSwitches._data[c.id];
+        case "variable": return $gameVariables._data[c.id];
+        case "stat": return a && a.param(c.index);
+        case "actor": return a && (c.field === "exp" ? a.currentExp() : a[c.field]);
+        }
+    }
+
+    // `held` is what the game stored for the locked value, which can differ
+    // when the engine clamps it. Only write when the game moves away from it.
+    function hold() {
+        if (!ready()) return;
+        Object.keys(locks).forEach(function (key) {
+            var lock = locks[key];
+            if (lock.failed) return;
+            try {
+                if (read(lock.edit) === lock.held) return;
+                apply(lock.edit);
+                lock.held = read(lock.edit);
+            } catch (error) { lock.failed = true; report(error); }
+        });
+    }
+    function frame() {
+        if (socket.readyState > 1) return;
+        hold();
+        requestAnimationFrame(frame);
+    }
+    if (window.requestAnimationFrame) requestAnimationFrame(frame);
+
     function report(error) {
         if (socket.readyState === 1) socket.send(JSON.stringify({ type: "error", message: String(error) }));
     }
@@ -119,22 +152,34 @@
         timer = setInterval(function () { publish(false); }, 350);
     };
     socket.onmessage = function (event) {
-        try { apply(JSON.parse(event.data)); }
+        try {
+            var c = JSON.parse(event.data);
+            if (c.type === "hotkey") { toggleCode = c.code; return; }
+            if (c.op) {
+                var key = [c.type, c.id, c.field, c.index].join(":");
+                if (c.op === "lock") locks[key] = { edit: c, held: c.value };
+                else delete locks[key];
+                hold();
+                return;
+            }
+            apply(c);
+        }
         catch (error) { report(error); }
         last = "";
         publish(true);
     };
-    // Native Wayland windows may never deliver PageUp to an X11 hotkey.
+    // Native Wayland windows may never deliver the overlay key to an X11 hotkey.
     // Leave the game's normal keyboard and pointer handling untouched.
-    function pageUp(event) {
-        if (event.keyCode === 33 && !event.repeat && !event.ctrlKey && !event.altKey &&
+    function toggleKey(event) {
+        if (event.keyCode === toggleCode && !event.repeat && !event.ctrlKey && !event.altKey &&
             !event.shiftKey && !event.metaKey && socket.readyState === 1) {
             socket.send('{"type":"overlay"}');
         }
     }
-    if (window.addEventListener) window.addEventListener("keydown", pageUp, false);
+    if (window.addEventListener) window.addEventListener("keydown", toggleKey, false);
     socket.onclose = function () {
         clearInterval(timer);
-        if (window.removeEventListener) window.removeEventListener("keydown", pageUp, false);
+        locks = {};
+        if (window.removeEventListener) window.removeEventListener("keydown", toggleKey, false);
     };
 }());

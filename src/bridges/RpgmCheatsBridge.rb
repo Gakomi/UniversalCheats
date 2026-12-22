@@ -200,6 +200,52 @@ module RpgmCheatsBridge
       $game_map.need_refresh = true if $game_map
     end
 
+    def read(c)
+      id = c["id"]
+      case c["type"]
+      when "gold" then $game_party.gold
+      when "item" then quantity(id)
+      when "switch" then !!$game_switches[id]
+      when "variable" then $game_variables[id]
+      when "stat" then param(actors[id], c["index"])
+      when "actor"
+        a = actors[id]
+        c["field"] == "mp" ? (VERSION == 1 ? a.sp : a.mp) : a.send(c["field"])
+      end
+    end
+
+    # :held is what the game stored for the locked value, which can differ
+    # when the engine clamps it. Only write when the game moves away from it.
+    def hold
+      return if @locks.empty? || !ready?
+      @locks.each_value do |lock|
+        next if lock[:failed]
+        begin
+          next if read(lock[:edit]) == lock[:held]
+          apply(lock[:edit])
+          lock[:held] = read(lock[:edit])
+        rescue StandardError => e
+          lock[:failed] = true
+          @output << Json.dump({"type"=>"error","message"=>e.to_s}) + "\n"
+        end
+      end
+    end
+
+    # Returns true when an edit should be followed by a fresh snapshot.
+    def command(c)
+      unless c["op"]
+        apply(c)
+        return true
+      end
+      key = [c["type"], c["id"], c["field"], c["index"]]
+      if c["op"] == "lock"
+        @locks[key] = {:edit=>c, :held=>c["value"]}
+      else
+        @locks.delete(key)
+      end
+      false
+    end
+
     # Stock RGSS runs as a 32-bit Windows process, including under Wine/Proton.
     def api(name, args)
       Win32API.new("ws2_32", name, args, "l")
@@ -207,6 +253,7 @@ module RpgmCheatsBridge
 
     def connect
       close if @started
+      @locks = {}
       @close = api("closesocket","l")
       @cleanup = api("WSACleanup","")
       @send = api("send","lpll")
@@ -238,6 +285,7 @@ module RpgmCheatsBridge
       @close.call(@sock) if @sock && !failed(@sock)
       @cleanup.call if @started
       @sock, @started = nil, false
+      @locks = {}
     end
 
     def receive
@@ -248,18 +296,20 @@ module RpgmCheatsBridge
       raise "oversized command" if @input.size > 1048576
       while (i = @input.index("\n"))
         line = @input.slice!(0,i+1).chomp
+        fresh = true
         begin
-          apply(Json::Parser.new(line).parse)
+          fresh = command(Json::Parser.new(line).parse)
         rescue StandardError => e
           @output << Json.dump({"type"=>"error","message"=>e.to_s}) + "\n"
         end
-        @last, @next = nil, 0
+        @last, @next = nil, 0 if fresh
       end
     end
 
     def tick
       return unless @sock
       receive
+      hold
       now = Time.now.to_f
       if now >= @next && @output.empty?
         @next = now + 0.35

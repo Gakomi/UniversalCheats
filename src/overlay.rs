@@ -1,9 +1,7 @@
+use crate::config::{AppSettings, PadCombo, SharedSettings, ToggleKey};
 use eframe::egui::{self, Event, Key, Modifiers, RawInput, ViewportCommand as Cmd, WindowLevel};
 use gilrs::{Button, EventType, Gilrs};
-use global_hotkey::{
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-    hotkey::{Code, HotKey},
-};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use std::time::{Duration, Instant};
 
 const KEYS: [&str; 5] = [
@@ -90,16 +88,36 @@ impl Keyboard {
     }
 }
 
-fn chord(pressed: impl Fn(Button) -> bool) -> bool {
+fn combos(combo: PadCombo) -> &'static [&'static [Button]] {
     use Button::*;
-    pressed(Select) && (pressed(South) || (pressed(LeftTrigger) && pressed(RightTrigger)))
+    match combo {
+        PadCombo::ViewAOrBumpersView => &[&[Select, South], &[LeftTrigger, RightTrigger, Select]],
+        PadCombo::ViewA => &[&[Select, South]],
+        PadCombo::BumpersView => &[&[LeftTrigger, RightTrigger, Select]],
+        PadCombo::Sticks => &[&[LeftThumb, RightThumb]],
+        PadCombo::ViewStart => &[&[Select, Start]],
+        PadCombo::Disabled => &[],
+    }
+}
+
+/// True when `button` completes one of the preset's combinations.
+fn chord(combo: PadCombo, button: Button, pressed: impl Fn(Button) -> bool) -> bool {
+    combos(combo)
+        .iter()
+        .any(|set| set.contains(&button) && set.iter().all(|b| pressed(*b)))
 }
 
 pub struct Overlay {
     pad: Option<Gilrs>,
     #[cfg(target_os = "linux")]
     pad_init: std::sync::mpsc::Receiver<Gilrs>,
-    hotkey: Option<GlobalHotKeyManager>,
+    settings: SharedSettings,
+    saved: AppSettings,
+    save_error: Option<String>,
+    hotkey: Option<(GlobalHotKeyManager, HotKey)>,
+    /// Key last passed to the system, even if registration failed.
+    requested: Option<ToggleKey>,
+    capturing: bool,
     keyboard: Option<Keyboard>,
     active: bool,
     manual: bool,
@@ -112,7 +130,8 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn new(start_hidden: bool) -> Self {
+    pub fn new(start_hidden: bool, settings: SharedSettings) -> Self {
+        let saved = *settings.lock().unwrap();
         #[cfg(target_os = "linux")]
         let (tx, pad_init) = std::sync::mpsc::channel();
         #[cfg(target_os = "linux")]
@@ -122,14 +141,19 @@ impl Overlay {
             }
             Err(e) => eprintln!("Controller support unavailable: {e}"),
         });
-        Self {
+        let mut overlay = Self {
             #[cfg(target_os = "linux")]
             pad_init,
             #[cfg(target_os = "linux")]
             pad: None,
             #[cfg(not(target_os = "linux"))]
             pad: Gilrs::new().ok(),
-            hotkey: start_hidden.then(Self::register_hotkey).flatten(),
+            settings,
+            saved,
+            save_error: None,
+            hotkey: None,
+            requested: None,
+            capturing: false,
             keyboard: None,
             active: start_hidden,
             manual: start_hidden,
@@ -140,19 +164,71 @@ impl Overlay {
             // Some X11 window managers ignore maximization before the first map.
             focus_next: !start_hidden,
             initial_hide: start_hidden,
+        };
+        overlay.sync_hotkey();
+        overlay
+    }
+
+    fn settings(&self) -> AppSettings {
+        *self.settings.lock().unwrap()
+    }
+
+    /// Reserve the configured key while the overlay is active. Cheap when
+    /// nothing changed, so it can follow the settings every frame.
+    fn sync_hotkey(&mut self) {
+        let wanted = self.active.then(|| self.settings().toggle_key);
+        if wanted == self.requested {
+            return;
+        }
+        self.requested = wanted;
+        if let Some((manager, key)) = self.hotkey.take() {
+            let _ = manager.unregister(key);
+        }
+        self.hotkey = wanted.and_then(Self::register_hotkey);
+    }
+
+    /// Consume keyboard input until a supported key or Escape is pressed.
+    fn capture(&mut self, raw: &mut RawInput) {
+        let mut chosen = None;
+        let mut done = false;
+        raw.events.retain(|event| match event {
+            Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                ..
+            } => {
+                if !done {
+                    chosen = ToggleKey::from_egui(*key);
+                    done = chosen.is_some() || *key == Key::Escape;
+                }
+                false
+            }
+            Event::Key { .. } | Event::Text(_) => false,
+            _ => true,
+        });
+        self.capturing = !done;
+        if let Some(key) = chosen {
+            self.settings.lock().unwrap().toggle_key = key;
+            // Ignore the tail of this key press once it becomes the shortcut.
+            self.last = Some(Instant::now());
         }
     }
 
     pub fn input(&mut self, ctx: &egui::Context, raw: &mut RawInput) {
+        if self.capturing {
+            self.capture(raw);
+        }
+        let toggle_key = self.settings().toggle_key.egui();
         let local = raw.events.iter().any(|e| {
             matches!(
                 e,
                 Event::Key {
-                    key: Key::PageUp,
+                    key,
                     pressed: true,
                     repeat: false,
                     ..
-                }
+                } if Some(*key) == toggle_key
             )
         });
         self.toggle |= local;
@@ -165,6 +241,10 @@ impl Overlay {
             return false;
         }
         self.poll(None);
+        if self.hotkey.is_none() && self.settings().toggle_pad == PadCombo::Disabled {
+            // Nothing could ever open the window. Show it instead of hanging.
+            self.toggle = true;
+        }
         if !self.toggle && !bridge_toggle {
             return true;
         }
@@ -175,9 +255,20 @@ impl Overlay {
 
     fn poll(&mut self, mut input: Option<(&egui::Context, &mut RawInput)>) {
         use Button::*;
-        self.toggle |= GlobalHotKeyEvent::receiver()
+        let combo = self.settings().toggle_pad;
+        let id = self.hotkey.as_ref().map(|(_, key)| key.id());
+        // Drain every event; one may belong to a shortcut that was just replaced.
+        let pressed = GlobalHotKeyEvent::receiver()
             .try_iter()
-            .any(|e| e.state == HotKeyState::Pressed);
+            .filter(|e| e.state == HotKeyState::Pressed && Some(e.id) == id)
+            .count()
+            > 0;
+        if pressed && self.capturing {
+            // The system swallowed the key that is already bound. Keep it.
+            self.capturing = false;
+        } else {
+            self.toggle |= pressed;
+        }
         #[cfg(target_os = "linux")]
         if self.pad.is_none() {
             self.pad = self.pad_init.try_recv().ok();
@@ -188,9 +279,7 @@ impl Overlay {
                 continue;
             };
             let gamepad = pad.gamepad(event.id);
-            if matches!(button, Select | South | LeftTrigger | RightTrigger)
-                && chord(|b| gamepad.is_pressed(b))
-            {
+            if chord(combo, button, |b| gamepad.is_pressed(b)) {
                 self.toggle = true;
                 continue;
             }
@@ -234,6 +323,7 @@ impl Overlay {
 
     fn visible(&mut self, ctx: &egui::Context, visible: bool) {
         self.hidden = !visible;
+        self.capturing = false;
         self.keyboard = None;
         self.focus_next = visible;
         ctx.send_viewport_cmd(Cmd::WindowLevel(if visible && self.active {
@@ -261,16 +351,18 @@ impl Overlay {
         } else {
             self.manual = !self.manual;
             self.active = self.manual;
-            self.hotkey = if self.manual {
-                Self::register_hotkey()
-            } else {
-                None
-            };
+            self.sync_hotkey();
             self.visible(ctx, true);
         }
     }
 
     pub fn update(&mut self, ctx: &egui::Context, connected: bool, bridge_toggle: bool) {
+        let settings = self.settings();
+        if settings != self.saved {
+            self.saved = settings;
+            self.save_error = settings.save().err().map(|e| e.to_string());
+        }
+        self.sync_hotkey();
         ctx.request_repaint_after(Duration::from_millis(if self.pad.is_some() {
             33
         } else {
@@ -294,13 +386,12 @@ impl Overlay {
         if connected != self.active && !self.manual {
             self.active = connected;
             self.last = None;
+            self.sync_hotkey();
             if connected {
-                self.hotkey = Self::register_hotkey();
                 if self.can_hide() {
                     self.visible(ctx, false);
                 }
             } else {
-                self.hotkey = None;
                 self.visible(ctx, true);
             }
         } else if connected && self.manual {
@@ -325,14 +416,18 @@ impl Overlay {
         }
     }
 
-    fn register_hotkey() -> Option<GlobalHotKeyManager> {
+    fn register_hotkey(key: ToggleKey) -> Option<(GlobalHotKeyManager, HotKey)> {
         #[cfg(target_os = "linux")]
         if !*crate::USE_X11 {
             return None;
         }
-        GlobalHotKeyManager::new()
-            .ok()
-            .filter(|m| m.register(HotKey::new(None, Code::PageUp)).is_ok())
+        let key = HotKey::new(None, key.code()?);
+        let manager = GlobalHotKeyManager::new().ok()?;
+        manager
+            .register(key)
+            .inspect_err(|e| eprintln!("Global shortcut unavailable: {e}"))
+            .ok()?;
+        Some((manager, key))
     }
 
     fn can_hide(&self) -> bool {
@@ -341,10 +436,11 @@ impl Overlay {
             return false;
         }
         self.hotkey.is_some()
-            || self
-                .pad
-                .as_ref()
-                .is_some_and(|p| p.gamepads().next().is_some())
+            || (self.settings().toggle_pad != PadCombo::Disabled
+                && self
+                    .pad
+                    .as_ref()
+                    .is_some_and(|p| p.gamepads().next().is_some()))
     }
 
     pub fn controls(&mut self, ui: &mut egui::Ui) {
@@ -358,10 +454,59 @@ impl Overlay {
         } else {
             ui.weak("Overlay unavailable · switch windows manually");
         }
-        if self.hotkey.is_some() {
-            ui.weak("PageUp");
+    }
+
+    pub fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        let mut next = self.settings();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Keyboard toggle");
+            egui::ComboBox::from_id_salt("toggle-key")
+                .selected_text(next.toggle_key.label())
+                .show_ui(ui, |ui| {
+                    for key in ToggleKey::ALL {
+                        ui.selectable_value(&mut next.toggle_key, key, key.label());
+                    }
+                });
+            let label = if self.capturing {
+                "Press a key… (Esc cancels)"
+            } else {
+                "Press Key to Bind…"
+            };
+            if ui
+                .selectable_label(self.capturing, label)
+                .on_hover_text(
+                    "PageUp/Down, Home, End, Insert, Grave or F1–F12. Choose Pause from the list.",
+                )
+                .clicked()
+            {
+                self.capturing = !self.capturing;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Controller toggle");
+            egui::ComboBox::from_id_salt("toggle-pad")
+                .width(230.)
+                .selected_text(next.toggle_pad.label())
+                .show_ui(ui, |ui| {
+                    for combo in PadCombo::ALL {
+                        ui.selectable_value(&mut next.toggle_pad, combo, combo.label());
+                    }
+                });
+        });
+        ui.weak("While the overlay is active, this key is reserved and may not reach the game.");
+        if self.active && self.hotkey.is_none() {
+            ui.colored_label(
+                egui::Color32::LIGHT_YELLOW,
+                "This key could not be reserved system-wide. Try another key or use a controller.",
+            );
         }
-        ui.weak("View + A");
+        if let Some(error) = &self.save_error {
+            ui.colored_label(
+                egui::Color32::LIGHT_YELLOW,
+                format!("Settings not saved: {error}"),
+            );
+        }
+        *self.settings.lock().unwrap() = next;
     }
 }
 
@@ -393,14 +538,48 @@ fn restore_maximizes_without_forcing_geometry() {
 #[test]
 fn pad_controls() {
     use Button::*;
-    for buttons in [vec![Select, South], vec![Select, LeftTrigger, RightTrigger]] {
-        assert!(chord(|b| buttons.contains(&b)));
-    }
-    assert!(!chord(|b| b == South));
+    let hit = |combo, button, held: &[Button]| chord(combo, button, |b| held.contains(&b));
+    let bumpers = [LeftTrigger, RightTrigger, Select];
+    let both = PadCombo::default();
+    assert!(hit(both, South, &[Select, South]) && hit(both, Select, &bumpers));
+    assert!(!hit(both, South, &[South]));
+    assert!(!hit(PadCombo::ViewA, Select, &bumpers));
+    assert!(!hit(PadCombo::BumpersView, South, &[Select, South]));
+    assert!(hit(PadCombo::Sticks, LeftThumb, &[LeftThumb, RightThumb]));
+    assert!(hit(PadCombo::ViewStart, Start, &[Select, Start]));
+    // Holding the combination while pressing something else must not toggle.
+    assert!(!hit(PadCombo::ViewA, North, &[Select, South, North]));
+    assert!(!hit(PadCombo::Disabled, South, &[Select, South]));
     let mut kb = Keyboard::default();
     let mut raw = RawInput::default();
     kb.input(DPadLeft, &mut raw);
     kb.input(DPadUp, &mut raw);
     kb.input(South, &mut raw);
     assert_eq!(raw.events, vec![Event::Text("*".into())]);
+}
+
+#[test]
+fn capture_rebinds_live_and_swallows_the_key() {
+    let settings = SharedSettings::default();
+    let mut overlay = Overlay::new(false, settings.clone());
+    let ctx = egui::Context::default();
+    let press = |overlay: &mut Overlay, pressed: Key| {
+        let mut raw = RawInput::default();
+        key(&mut raw, pressed, false);
+        overlay.input(&ctx, &mut raw);
+        (std::mem::take(&mut overlay.toggle), raw.events.len())
+    };
+    assert_eq!(press(&mut overlay, Key::PageUp), (true, 2));
+    overlay.capturing = true;
+    assert_eq!(press(&mut overlay, Key::A), (false, 0));
+    assert!(overlay.capturing);
+    assert_eq!(press(&mut overlay, Key::F8), (false, 0));
+    assert!(!overlay.capturing);
+    assert_eq!(settings.lock().unwrap().toggle_key, ToggleKey::F8);
+    assert!(!press(&mut overlay, Key::PageUp).0);
+    assert!(press(&mut overlay, Key::F8).0);
+    overlay.capturing = true;
+    press(&mut overlay, Key::Escape);
+    assert!(!overlay.capturing);
+    assert_eq!(settings.lock().unwrap().toggle_key, ToggleKey::F8);
 }

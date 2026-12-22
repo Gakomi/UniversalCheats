@@ -1,6 +1,7 @@
+use super::{highlight, lock_button, submit};
 use crate::{
     bridges::{Edit, Session},
-    state::{SharedState, UnityRow},
+    state::{GameState, Locks, SharedState, UnityRow},
     translator::Translator,
 };
 use eframe::egui::{self, Ui};
@@ -75,31 +76,38 @@ impl Inspector {
             });
             return;
         };
-        let mut send = |edit| *message = session.send(edit).err().unwrap_or_default();
-        let snapshot = state.lock().unwrap();
-        let data = &snapshot.unity;
+        let mut state = state.lock().unwrap();
+        let GameState {
+            unity: data, locks, ..
+        } = &mut *state;
+        let mut send = |locks: &mut Locks, edit| *message = submit(session, locks, edit);
         if !data.message.is_empty() {
             super::status_banner(ui, &data.message);
         }
         if self.tab == 0 {
             ui.heading(format!("Time scale · {:.2}×", data.scale));
             let mut scale = data.scale;
-            if ui
-                .add(
-                    egui::Slider::new(&mut scale, (if unreal { 0.05 } else { 0.0 })..=10.0)
-                        .step_by(0.05),
-                )
-                .changed()
-            {
-                send(command("scale", "", "Float", scale.to_string()));
-            }
+            let restore = command("scale", "", "Float", scale.to_string());
+            highlight(ui, locks.contains_key(&restore.key()), 34.);
+            ui.horizontal(|ui| {
+                lock_button(ui, locks, restore);
+                if ui
+                    .add(
+                        egui::Slider::new(&mut scale, (if unreal { 0.05 } else { 0.0 })..=10.0)
+                            .step_by(0.05),
+                    )
+                    .changed()
+                {
+                    send(locks, command("scale", "", "Float", scale.to_string()));
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 for speed in [0.0, 0.5, 1.0, 2.0, 4.0] {
                     if unreal && speed == 0.0 {
                         continue;
                     }
                     if ui.button(format!("{speed}×")).clicked() {
-                        send(command("scale", "", "Float", speed.to_string()));
+                        send(locks, command("scale", "", "Float", speed.to_string()));
                     }
                 }
             });
@@ -121,7 +129,10 @@ impl Inspector {
                         .char_limit(128),
                 );
                 if ui.button("Find class").clicked() && !self.lookup.trim().is_empty() {
-                    send(command("lookup", self.lookup.trim(), "", String::new()));
+                    send(
+                        locks,
+                        command("lookup", self.lookup.trim(), "", String::new()),
+                    );
                 }
             });
         } else if self.tab == 1 {
@@ -131,7 +142,7 @@ impl Inspector {
                     egui::TextEdit::singleline(&mut self.lookup).hint_text("Exact preference key"),
                 );
                 if ui.button("Look up").clicked() && !self.lookup.is_empty() {
-                    send(command("lookup", &self.lookup, "", String::new()));
+                    send(locks, command("lookup", &self.lookup, "", String::new()));
                 }
             });
         }
@@ -145,7 +156,7 @@ impl Inspector {
                 )
                 .changed();
             if ui.button("Rescan").clicked() {
-                send(command("scan", "", "", String::new()));
+                send(locks, command("scan", "", "", String::new()));
             }
         });
         let needle = self.query[self.tab].trim().to_lowercase();
@@ -192,6 +203,8 @@ impl Inspector {
             for i in range {
                 let (row, name, owner) = &rows[i];
                 ui.push_id((&row.group, &row.id), |ui| {
+                    let restore = command(&row.group, &row.id, &row.kind, row.value.clone());
+                    highlight(ui, locks.contains_key(&restore.key()), 70.);
                     let label = if owner.is_empty() {
                         format!("PlayerPrefs · {name}")
                     } else {
@@ -200,8 +213,11 @@ impl Inspector {
                     ui.add(egui::Label::new(&label).truncate())
                         .on_hover_text(label);
                     ui.horizontal_wrapped(|ui| {
+                        if row.kind == "Bool" || valid(&row.kind, &row.value) {
+                            lock_button(ui, locks, restore);
+                        }
                         if let Some(value) = self.edit(ui, row) {
-                            send(command(&row.group, &row.id, &row.kind, value));
+                            send(locks, command(&row.group, &row.id, &row.kind, value));
                         }
                     });
                     ui.separator();

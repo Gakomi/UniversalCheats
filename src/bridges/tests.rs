@@ -34,6 +34,39 @@ fn protected_games_are_rejected_before_launch_or_install() {
     }
 }
 
+/// Lock values, wait until the game reports they held, then unlock them.
+#[cfg(target_os = "linux")]
+fn lock_until(
+    session: &Session,
+    state: &crate::state::SharedState,
+    edits: impl IntoIterator<Item = Edit>,
+    held: impl Fn(&crate::state::GameState) -> bool,
+) {
+    let start = std::time::Instant::now();
+    for edit in edits {
+        crate::state::toggle_lock(&mut state.lock().unwrap().locks, edit);
+    }
+    while !held(&state.lock().unwrap()) {
+        assert!(
+            start.elapsed().as_secs() < 6 && !session.finished(),
+            "lock did not hold: {}",
+            session.status()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    state.lock().unwrap().locks.clear();
+}
+
+#[cfg(target_os = "linux")]
+fn unity_edit(action: &str, id: &str, kind: &str, value: &str) -> Edit {
+    Edit::Unity {
+        action: action.into(),
+        id: id.into(),
+        kind: kind.into(),
+        value: value.into(),
+    }
+}
+
 #[test]
 fn preview_engines_have_no_bridge() {
     use crate::detector::{EngineKind, UnityBackend};
@@ -117,6 +150,18 @@ fn unreal_mock_round_trip() {
         }
         std::thread::sleep(Duration::from_millis(40));
     }
+    let target = {
+        let state = state.lock().unwrap();
+        let row = state.unity.rows.iter().find(|r| r.name == "金");
+        let row = row.unwrap();
+        unity_edit(&row.group, &row.id, &row.kind, "99")
+    };
+    lock_until(
+        &session,
+        &state,
+        [target, unity_edit("scale", "", "Float", "3")],
+        |_| root.join("restored.held").exists(),
+    );
     session.disconnect().unwrap();
     assert!(!dir.exists());
     while !restored.exists() && start.elapsed() < Duration::from_secs(10) {
@@ -215,6 +260,18 @@ fn unity_mock_round_trip() {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    let target = {
+        let state = state.lock().unwrap();
+        let row = state.unity.rows.iter().find(|r| r.name == "hp");
+        let row = row.unwrap();
+        unity_edit(&row.group, &row.id, &row.kind, "77")
+    };
+    lock_until(
+        &session,
+        &state,
+        [target, unity_edit("scale", "", "Float", "3")],
+        |_| root.join("held").exists(),
+    );
     session.disconnect().unwrap();
     assert!(
         !root
@@ -254,6 +311,11 @@ label main_menu:
     $ deadline = time.time() + 15
     while time.time() < deadline and money != 43:
         $ renpy.pause(0.1, hard=True)
+    $ kept = 0
+    while time.time() < deadline and kept < 12:
+        $ renpy.pause(0.15, hard=True)
+        $ kept = kept + 1 if affection == 7.5 else 0
+        $ affection = 0.0
     $ renpy.pause(1.0, hard=True)
     $ renpy.quit()
 "#,
@@ -310,6 +372,15 @@ label main_menu:
         }
         std::thread::sleep(Duration::from_millis(40));
     }
+    lock_until(
+        &session,
+        &state,
+        [Edit::Store {
+            key: "affection".into(),
+            value: json!(7.5),
+        }],
+        |state| state.store.get("kept") == Some(&json!(12)),
+    );
     while !session.finished() && start.elapsed() < Duration::from_secs(18) {
         std::thread::sleep(Duration::from_millis(40));
     }
@@ -648,6 +719,22 @@ fn end_to_end() {
             },
             &session,
         );
+        fs::write(game.root.join("drain"), "").unwrap();
+        lock_until(
+            &session,
+            &state,
+            [
+                Edit::Gold { value: 640 },
+                Edit::Actor {
+                    id: 1,
+                    field: "hp",
+                    value: 64,
+                },
+            ],
+            |_| game.root.join("held").exists(),
+        );
+        // The game drains gold again once it is unlocked.
+        wait(|| state.lock().unwrap().gold < 500, &session);
         if mv {
             fs::write(game.root.join("quit"), "").unwrap();
             wait(|| session.finished(), &session);

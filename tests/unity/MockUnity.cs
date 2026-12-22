@@ -71,9 +71,17 @@ class Program
         var plugin = new UniversalCheats.Plugin();
         plugin.Awake();
         bool edited = false;
+        int held = 0;
         while (Timer.Elapsed.TotalSeconds < 12)
         {
             plugin.Update();
+            // Fight the locks every frame. Resends alone could not keep up.
+            if (Stats.hp == 77) {
+                held = UnityEngine.Time.timeScale == 3 ? held + 1 : 0;
+                Stats.hp = 1;
+                UnityEngine.Time.timeScale = held < 20 ? 0.5f : 3;
+                if (held == 20) System.IO.File.WriteAllText("held", "ok");
+            }
             if (UnityEngine.Time.timeScale == 2) edited = true;
             if (edited && UnityEngine.Time.timeScale == 1) {
                 System.IO.File.WriteAllText("restored", "ok");

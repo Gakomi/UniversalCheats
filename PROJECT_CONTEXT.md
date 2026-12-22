@@ -38,6 +38,25 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - Unity Mono and IL2CPP have desktop BepInEx plugins. Unknown Unity
   backends remain detection-only. Unreal supports UE4SS on desktop.
 
+## Settings and value locks
+
+- `src/config.rs` owns `AppSettings` (toggle key and controller preset),
+  shared as `Arc<Mutex<_>>`. The overlay compares it every frame, re-registers
+  the global key and saves `settings.json` atomically. Invalid files fall back
+  to defaults. The JavaScript bridge gets key changes as `hotkey` messages.
+- `GameState::locks` maps a `LockKey` to the `Edit` that restores the value.
+  Apply game snapshots with `GameState::replace`; assigning over the state
+  would erase the locks. Disconnect and game selection reset the state.
+- `Freeze` in `bridges/session.rs` ticks every 120 ms. It sends `op: lock` and
+  `op: unlock` frames in batches of 32 and repeats a lock whose value drifted
+  in the last snapshot. A new connection receives every lock again.
+- Each bridge also holds locks in its own loop: `requestAnimationFrame`,
+  `Graphics.update`, Ren'Py periodic callbacks (about 20 Hz), Unity `Update`
+  and the 40 ms UE4SS loop. JavaScript, RGSS and Lua remember the value stored
+  after writing, so an engine-clamped value is not rewritten every frame.
+- RPG Maker locks accept scalar variables only. Arrays and engine objects are
+  copies in the snapshot and must not overwrite the originals.
+
 ## Unreal Engine 4/5
 
 - Detect a unique `*-Win64-Shipping.exe` in the root or a project's
@@ -118,8 +137,8 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 
 - Desktop starts maximized. Linux prefers working X11, with Wayland fallback.
   `universal_cheats --wrap %command%` starts hidden for Steam launch options.
-  Linux defers window creation until the first toggle. PageUp, View+A and
-  L1+R1+View toggle the overlay, subject to compositor restrictions.
+  Linux defers window creation until the first toggle. The configured key
+  and controller preset toggle the overlay, subject to compositor restrictions.
 - Linux supports native, Wine and Proton launches. `UNIVERSALCHEATS_PROTON`
   selects a custom runner. Direct Proton launches use a separate
   `~/.local/share/UniversalCheats/compatdata` directory.
@@ -151,6 +170,8 @@ RENPY_SDK=/path/to/renpy-sdk cargo test --locked renpy_sdk_round_trip -- --ignor
 # Optional Unity protocol and lifecycle test (Linux, .NET SDK 8, mock engine):
 dotnet build tests/unity
 cargo test --locked unity_mock_round_trip -- --ignored
+# Optional RGSS bridge test (any Ruby from 1.8, once per version 1, 2 and 3):
+ruby tests/mock-rgss.rb 3
 ```
 
 Run the suites one at a time. They share port 18492 and

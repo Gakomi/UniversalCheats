@@ -3,6 +3,7 @@ mod android_proton;
 #[cfg(target_os = "android")]
 mod android_ui;
 mod bridges;
+mod config;
 mod detector;
 mod fonts;
 #[cfg(not(target_os = "android"))]

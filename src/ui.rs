@@ -1,7 +1,8 @@
 use crate::{
     bridges::{self, Edit, Session},
+    config::SharedSettings,
     detector::{self, Engine, EngineKind, Game, Runtime, Scripts},
-    state::{Named, SharedState},
+    state::{GameState, Locks, Named, SharedState, toggle_lock},
     translator::Translator,
 };
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -33,6 +34,40 @@ fn metadata(ui: &mut Ui, label: &str, value: impl ToString) {
     ui.add(egui::Label::new(job).wrap());
 }
 
+/// Send an edit. Editing a locked value moves the lock to the new value.
+fn submit(session: &Session, locks: &mut Locks, edit: Edit) -> String {
+    if let Some(locked) = locks.get_mut(&edit.key()) {
+        *locked = edit.clone();
+    }
+    session.send(edit).err().unwrap_or_default()
+}
+
+/// The 🔒 toggle beside an editable value. `edit` restores that value.
+fn lock_button(ui: &mut Ui, locks: &mut Locks, edit: Edit) {
+    let mut locked = locks.contains_key(&edit.key());
+    let hint = if locked {
+        "Unlock this value"
+    } else {
+        "Lock at the current value"
+    };
+    if ui
+        .toggle_value(&mut locked, "🔒")
+        .on_hover_text(hint)
+        .changed()
+    {
+        toggle_lock(locks, edit);
+    }
+}
+
+/// Tint a row whose value is locked. Call before adding its contents.
+fn highlight(ui: &Ui, locked: bool, height: f32) {
+    if locked {
+        let rect =
+            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
+        ui.painter().rect_filled(rect, 4., LOCKED);
+    }
+}
+
 fn status_banner(ui: &mut Ui, message: &str) {
     egui::Frame::new()
         .fill(Color32::from_rgb(62, 51, 35))
@@ -50,6 +85,10 @@ fn status_banner(ui: &mut Ui, message: &str) {
             );
         });
 }
+/// Background of rows and fields held by a lock.
+const LOCKED: Color32 = Color32::from_rgb(74, 58, 24);
+/// Sent by RpgmCheatsBridge.js for values it cannot serialize.
+const NON_JSON: &str = "[non-JSON object]";
 const PANEL_BASE: [u8; 3] = [30, 35, 46];
 const BG_BASE: [u8; 3] = [16, 18, 24];
 
@@ -97,6 +136,8 @@ pub struct Trainer {
     overlay: crate::overlay::Overlay,
     #[cfg(not(target_os = "android"))]
     wrapped_game: bool,
+    #[cfg(not(target_os = "android"))]
+    show_settings: bool,
     opacity_pct: f32,
     translator: Translator,
     filters: [Filter; 3],
@@ -131,6 +172,10 @@ impl Trainer {
         #[cfg(not(target_os = "android"))] wrapped: Option<Vec<std::ffi::OsString>>,
     ) -> Self {
         let state = SharedState::default();
+        #[cfg(target_os = "android")]
+        let settings = SharedSettings::default();
+        #[cfg(not(target_os = "android"))]
+        let settings = SharedSettings::new(crate::config::AppSettings::load().into());
         #[cfg(not(target_os = "android"))]
         let start_hidden = wrapped.is_some();
         let trainer = Self {
@@ -141,13 +186,18 @@ impl Trainer {
             #[cfg(not(target_os = "android"))]
             scanning: wrapped.as_ref().is_none_or(Vec::is_empty).then(scan),
             #[cfg(not(target_os = "android"))]
-            overlay: crate::overlay::Overlay::new(start_hidden),
+            overlay: crate::overlay::Overlay::new(start_hidden, settings.clone()),
             #[cfg(not(target_os = "android"))]
             wrapped_game: false,
+            #[cfg(not(target_os = "android"))]
+            show_settings: false,
             opacity_pct: 84.,
             translator: Translator::new(),
             filters: Default::default(),
-            options: Default::default(),
+            options: bridges::LaunchOptions {
+                settings,
+                ..Default::default()
+            },
             #[cfg(target_os = "linux")]
             protons: Vec::new(),
             state,
@@ -166,7 +216,7 @@ impl Trainer {
             && let Err(message) = trainer.launch_wrapped(args)
         {
             trainer.message = message;
-            trainer.overlay = crate::overlay::Overlay::new(false);
+            trainer.overlay = crate::overlay::Overlay::new(false, trainer.options.settings.clone());
         }
         trainer
     }
@@ -187,6 +237,7 @@ impl Trainer {
             .ok_or("No supported game executable in --wrap command.")?;
         let options = bridges::LaunchOptions {
             wrapped: args,
+            settings: self.options.settings.clone(),
             ..Default::default()
         };
         self.session = Some(
@@ -630,10 +681,10 @@ impl Trainer {
             ui.weak("Launch a supported game and load a save to edit live values.");
             return;
         };
-        let mut send = |edit| {
-            self.message = session.send(edit).err().unwrap_or_default();
-        };
         let mut state = self.state.lock().unwrap();
+        let state: &mut GameState = &mut state;
+        let locks = &mut state.locks;
+        let mut edited = None;
         match self.tab {
             Tab::Party => {
                 egui::ScrollArea::vertical()
@@ -641,9 +692,10 @@ impl Trainer {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.strong("Gold");
-                            if number(ui, &mut state.gold, "") {
-                                send(Edit::Gold { value: state.gold });
-                            }
+                            edited = lockable(ui, locks, &mut state.gold, "", |value| Edit::Gold {
+                                value,
+                            })
+                            .or(edited.take());
                         });
                         ui.heading("Party");
                         if state.actors.is_empty() {
@@ -682,21 +734,24 @@ impl Trainer {
                                         } else {
                                             field.to_uppercase()
                                         };
-                                        if number(ui, n, &format!("{label} ")) {
-                                            send(Edit::Actor {
-                                                id: *id,
-                                                field,
-                                                value: u64::from(*n),
-                                            });
-                                        }
+                                        edited =
+                                            lockable(ui, locks, n, &format!("{label} "), |n| {
+                                                Edit::Actor {
+                                                    id: *id,
+                                                    field,
+                                                    value: n.into(),
+                                                }
+                                            })
+                                            .or(edited.take());
                                     }
-                                    if number(ui, &mut actor.exp, "EXP ") {
-                                        send(Edit::Actor {
+                                    edited = lockable(ui, locks, &mut actor.exp, "EXP ", |value| {
+                                        Edit::Actor {
                                             id: *id,
                                             field: "exp",
-                                            value: actor.exp,
-                                        });
-                                    }
+                                            value,
+                                        }
+                                    })
+                                    .or(edited.take());
                                 });
                                 ui.horizontal_wrapped(|ui| {
                                     for (index, label) in labels.iter().enumerate() {
@@ -708,13 +763,13 @@ impl Trainer {
                                             ui.label(format!("{label}{value}"));
                                             continue;
                                         }
-                                        if number(ui, value, label) {
-                                            send(Edit::Stat {
+                                        edited =
+                                            lockable(ui, locks, value, label, |value| Edit::Stat {
                                                 id: *id,
                                                 index,
-                                                value: *value,
-                                            });
-                                        }
+                                                value,
+                                            })
+                                            .or(edited.take());
                                     }
                                 });
                                 ui.separator();
@@ -728,9 +783,11 @@ impl Trainer {
                 &mut self.filters[0],
                 &self.translator,
                 &mut state.items,
+                locks,
+                |id, n| Some(Edit::Item { id, value: *n }),
                 |ui, id, n| {
                     if number(ui, n, "Quantity ") {
-                        send(Edit::Item { id, value: *n });
+                        edited = Some(Edit::Item { id, value: *n });
                     }
                 },
             ),
@@ -740,9 +797,11 @@ impl Trainer {
                 &mut self.filters[1],
                 &self.translator,
                 &mut state.switches,
+                locks,
+                |id, on| Some(Edit::Switch { id, value: *on }),
                 |ui, id, on| {
                     if ui.checkbox(on, "Enabled").changed() {
-                        send(Edit::Switch { id, value: *on });
+                        edited = Some(Edit::Switch { id, value: *on });
                     }
                 },
             ),
@@ -752,6 +811,13 @@ impl Trainer {
                 &mut self.filters[2],
                 &self.translator,
                 &mut state.variables,
+                locks,
+                |id, value| {
+                    lockable_variable(value).then(|| Edit::Variable {
+                        id,
+                        value: value.clone(),
+                    })
+                },
                 |ui, id, value| {
                     if let Some((_, text)) = self.draft.as_mut().filter(|(key, _)| *key == id) {
                         ui.add(
@@ -763,7 +829,7 @@ impl Trainer {
                             .add_enabled(parsed.is_ok(), egui::Button::new("Apply"))
                             .clicked()
                         {
-                            send(Edit::Variable {
+                            edited = Some(Edit::Variable {
                                 id,
                                 value: parsed.unwrap(),
                             });
@@ -785,6 +851,9 @@ impl Trainer {
                     }
                 },
             ),
+        }
+        if let Some(edit) = edited {
+            self.message = submit(session, locks, edit);
         }
     }
 }
@@ -858,12 +927,42 @@ fn number(ui: &mut Ui, value: &mut impl egui::emath::Numeric, label: &str) -> bo
     .changed()
 }
 
+/// A number field and its lock. Returns the edit when the number changed.
+fn lockable<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    locks: &mut Locks,
+    value: &mut N,
+    label: &str,
+    edit: impl Fn(N) -> Edit,
+) -> Option<Edit> {
+    let locked = locks.contains_key(&edit(*value).key());
+    let changed = ui
+        .scope(|ui| {
+            if locked {
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = LOCKED;
+            }
+            number(ui, value, label)
+        })
+        .inner;
+    lock_button(ui, locks, edit(*value));
+    changed.then(|| edit(*value))
+}
+
+/// Arrays and engine objects reach us as copies, null or a placeholder.
+/// Holding one would overwrite the game's real object.
+fn lockable_variable(value: &serde_json::Value) -> bool {
+    value.is_number() || value.is_boolean() || value.as_str().is_some_and(|s| s != NON_JSON)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rows<T>(
     ui: &mut Ui,
     tab: Tab,
     filter: &mut Filter,
     translator: &Translator,
     values: &mut BTreeMap<u32, Named<T>>,
+    locks: &mut Locks,
+    lock: impl Fn(u32, &T) -> Option<Edit>,
     mut edit: impl FnMut(&mut Ui, u32, &mut T),
 ) {
     let mut changed = false;
@@ -905,8 +1004,16 @@ fn rows<T>(
         for &id in &keys[range] {
             let entry = values.get_mut(&id).unwrap();
             ui.push_id((tab, id), |ui| {
+                let restore = lock(id, &entry.value);
+                let locked = restore
+                    .as_ref()
+                    .is_some_and(|e| locks.contains_key(&e.key()));
+                highlight(ui, locked, height);
                 ui.horizontal(|ui| {
                     ui.set_height(32.);
+                    if let Some(restore) = restore {
+                        lock_button(ui, locks, restore);
+                    }
                     ui.monospace(format!("#{id:04}"));
                     let name = translator.display_with_original(&entry.name);
                     let width = if stacked {
@@ -1020,9 +1127,10 @@ impl eframe::App for Trainer {
                         .on_hover_text("100% offline built-in RPG glossary + local MarianMT (downloads ja/zh/ko model once on first use).");
                     #[cfg(not(target_os = "android"))]
                     {
+                        let shortcuts = self.options.settings.lock().unwrap().shortcuts();
                         if ui
                             .selectable_label(self.overlay.is_overlay(), "Overlay Mode")
-                            .on_hover_text("Borderless translucent always-on-top overlay (PageUp / View+A)")
+                            .on_hover_text(format!("Borderless translucent always-on-top overlay ({shortcuts})"))
                             .clicked()
                         {
                             self.overlay.toggle_overlay_mode(ctx);
@@ -1034,6 +1142,8 @@ impl eframe::App for Trainer {
                         if ui.add(slider).changed() {
                             apply_theme(ctx, alpha_from_pct(self.opacity_pct));
                         }
+                        ui.toggle_value(&mut self.show_settings, "Settings");
+                        ui.weak(format!("Toggle: {shortcuts}"));
                     }
                     ui.colored_label(
                         MINT,
@@ -1042,7 +1152,23 @@ impl eframe::App for Trainer {
                             .map(Session::status)
                             .unwrap_or_else(|| "Offline".into()),
                     );
+                    let locks = &mut self.state.lock().unwrap().locks;
+                    if !locks.is_empty()
+                        && ui
+                            .button(format!("🔓 Unlock All ({})", locks.len()))
+                            .on_hover_text("Let the game change every locked value again")
+                            .clicked()
+                    {
+                        locks.clear();
+                    }
                 });
+                #[cfg(not(target_os = "android"))]
+                if self.show_settings {
+                    egui::Frame::new().fill(panel_fill).inner_margin(12).corner_radius(8).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.overlay.settings_ui(ui);
+                    });
+                }
                 let live = self.session.as_ref().is_some_and(Session::live);
                 self.translator.update(live.then_some(&self.state));
                 if self.translator.enabled && !self.translator.status.is_empty() {
@@ -1097,4 +1223,28 @@ fn match_ids_names_and_empty_labels() {
     assert!(!hit("sword"));
     assert!(!matches(1, " \t", None, "", true));
     assert!(matches(1, "", None, "1", false));
+}
+
+#[test]
+fn only_scalar_variables_can_be_locked() {
+    use serde_json::json;
+    for value in [json!(3), json!(-1.5), json!(true), json!("name")] {
+        assert!(lockable_variable(&value));
+    }
+    for value in [json!(null), json!([1]), json!({"a": 1}), json!(NON_JSON)] {
+        assert!(!lockable_variable(&value));
+    }
+    assert!(include_str!("bridges/RpgmCheatsBridge.js").contains(NON_JSON));
+}
+
+#[test]
+fn lock_glyphs_have_a_font() {
+    let ctx = egui::Context::default();
+    crate::fonts::install(&ctx);
+    let mut found = false;
+    let _ = ctx.run(Default::default(), |ctx| {
+        let font = egui::TextStyle::Button.resolve(&ctx.style());
+        found = ctx.fonts(|f| f.has_glyphs(&font, "🔒🔓"));
+    });
+    assert!(found);
 }

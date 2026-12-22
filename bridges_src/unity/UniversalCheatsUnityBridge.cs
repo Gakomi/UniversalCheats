@@ -62,7 +62,7 @@ namespace UniversalCheats
 
     public sealed class Command
     {
-        public string type, action, id, kind, value;
+        public string op, type, action, id, kind, value;
     }
 
     internal sealed class Bridge
@@ -74,8 +74,9 @@ namespace UniversalCheats
         private readonly ConcurrentQueue<Command> commands = new ConcurrentQueue<Command>();
         private readonly HashSet<string> keys = new HashSet<string>();
         private readonly Dictionary<string, Slot> slots = new Dictionary<string, Slot>();
+        private readonly Dictionary<string, Lock> locks = new Dictionary<string, Lock>();
         private Frame latest;
-        private float nextScan, nextSnapshot;
+        private float nextScan, nextSnapshot, nextPrefs;
         private float? originalScale, appliedScale;
         private string message = "";
         private bool scanned, stopped;
@@ -140,6 +141,7 @@ namespace UniversalCheats
             if (originalScale.HasValue && Time.timeScale == appliedScale) Time.timeScale = originalScale.Value;
             originalScale = null;
             slots.Clear();
+            locks.Clear();
         }
 
         public void Tick()
@@ -153,10 +155,15 @@ namespace UniversalCheats
             }
             while (commands.TryDequeue(out var cmd))
             {
-                try { message = ""; Apply(cmd); }
+                try {
+                    if (cmd.op != null) { SetLock(cmd); continue; }
+                    message = "";
+                    Apply(cmd);
+                }
                 catch (Exception e) { message = e.Message; }
                 nextSnapshot = 0;
             }
+            Hold(now);
             if (now < nextSnapshot) return;
             nextSnapshot = now + 0.35f;
             var rows = new List<Row>();
@@ -182,6 +189,64 @@ namespace UniversalCheats
             }
             var snapshot = new Snapshot { scale = Time.timeScale, rows = rows.ToArray(), message = message };
             Interlocked.Exchange(ref latest, new Frame { unity = snapshot });
+        }
+
+        private sealed class Lock
+        {
+            public string Action, Id;
+            public object Value;
+        }
+
+        private void SetLock(Command cmd)
+        {
+            string key = cmd.action + "\n" + cmd.id;
+            if (cmd.op != "lock") { locks.Remove(key); return; }
+            var value = Parse(cmd.kind, cmd.value);
+            if (cmd.action == "scale") CheckScale((float)value);
+            locks[key] = new Lock { Action = cmd.action, Id = cmd.id, Value = value };
+        }
+
+        private void Hold(float now)
+        {
+            if (locks.Count == 0) return;
+            // Preference reads cross into native code, so check them less often.
+            bool prefs = now >= nextPrefs;
+            if (prefs) nextPrefs = now + 0.1f;
+            foreach (var item in locks.Values)
+            {
+                try {
+                    if (item.Action == "scale") {
+                        if (!Time.timeScale.Equals(item.Value)) SetScale((float)item.Value);
+                    } else if (item.Action == "pref") {
+                        // Unity writes preferences to disk itself on exit.
+                        if (prefs && keys.Contains(item.Id) && PlayerPrefs.HasKey(item.Id)
+                            && ReadPref(item.Id, out var current) && current.GetType() == item.Value.GetType()
+                            && !current.Equals(item.Value)) WritePref(item.Id, item.Value);
+                    } else if (slots.TryGetValue(item.Id, out var slot) && slot.Target
+                        && slot.Type == item.Value.GetType() && !item.Value.Equals(slot.Read())) {
+                        slot.Write(item.Value);
+                    }
+                } catch (Exception e) { message = "Lock: " + e.Message; }
+            }
+        }
+
+        private static void CheckScale(float scale)
+        {
+            if (scale < 0 || scale > 10) throw new ArgumentException("Expected 0–10");
+        }
+
+        private void SetScale(float scale)
+        {
+            originalScale = originalScale ?? Time.timeScale;
+            Time.timeScale = scale;
+            appliedScale = scale;
+        }
+
+        private static void WritePref(string key, object value)
+        {
+            if (value is int i) PlayerPrefs.SetInt(key, i);
+            else if (value is float f) PlayerPrefs.SetFloat(key, f);
+            else PlayerPrefs.SetString(key, (string)value);
         }
 
         private static string Kind(Type type) => type == typeof(int) ? "Int" :
@@ -215,10 +280,8 @@ namespace UniversalCheats
             if (cmd.action == "scan") { DiscoverKeys(); nextScan = 0; return; }
             if (cmd.action == "scale") {
                 float scale = (float)Parse("Float", cmd.value);
-                if (scale < 0 || scale > 10) throw new ArgumentException("Expected 0–10");
-                originalScale = originalScale ?? Time.timeScale;
-                Time.timeScale = scale;
-                appliedScale = scale;
+                CheckScale(scale);
+                SetScale(scale);
                 return;
             }
             if (cmd.action == "lookup") {
@@ -229,16 +292,13 @@ namespace UniversalCheats
             object value = Parse(cmd.kind, cmd.value);
             if (cmd.action == "pref" && keys.Contains(cmd.id) && PlayerPrefs.HasKey(cmd.id)
                 && ReadPref(cmd.id, out var current) && current.GetType() == value.GetType()) {
-                if (value is int i) PlayerPrefs.SetInt(cmd.id, i);
-                else if (value is float f) PlayerPrefs.SetFloat(cmd.id, f);
-                else PlayerPrefs.SetString(cmd.id, (string)value);
+                WritePref(cmd.id, value);
                 PlayerPrefs.Save();
                 return;
             }
             if (cmd.action == "field" && slots.TryGetValue(cmd.id, out var slot) && slot.Target
                 && slot.Type == value.GetType()) {
-                if (slot.Member is FieldInfo field) field.SetValue(slot.Target, value);
-                else ((PropertyInfo)slot.Member).SetValue(slot.Target, value);
+                slot.Write(value);
                 return;
             }
             throw new ArgumentException("Value disappeared or changed type. Refresh the inspector.");
@@ -297,6 +357,11 @@ namespace UniversalCheats
             public Type Type;
             public string Owner;
             public object Read() => Member is FieldInfo f ? f.GetValue(Target) : ((PropertyInfo)Member).GetValue(Target);
+            public void Write(object value)
+            {
+                if (Member is FieldInfo f) f.SetValue(Target, value);
+                else ((PropertyInfo)Member).SetValue(Target, value);
+            }
         }
 
         private void ScanObjects()

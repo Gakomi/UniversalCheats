@@ -1,17 +1,18 @@
 use super::{injector, launcher, mv_mz, renpy, rgss, unity, unreal};
 use crate::{
+    config::SharedSettings,
     detector::Game,
-    state::{GameState, SharedState},
+    state::{GameState, LockKey, Locks, SharedState},
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::{io, thread};
+use std::{collections::HashSet, io, thread, time::Duration};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot, watch},
 };
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Edit {
     Unity {
@@ -49,6 +50,68 @@ pub enum Edit {
         id: u32,
         value: serde_json::Value,
     },
+}
+
+impl Edit {
+    pub fn key(&self) -> LockKey {
+        match self {
+            Self::Unity { action, id, .. } => LockKey::Unity(action.clone(), id.clone()),
+            Self::Store { key, .. } => LockKey::Store(key.clone()),
+            Self::Gold { .. } => LockKey::Gold,
+            Self::Actor { id, field, .. } => LockKey::Actor(*id, field),
+            Self::Stat { id, index, .. } => LockKey::Stat(*id, *index),
+            Self::Item { id, .. } => LockKey::Item(*id),
+            Self::Switch { id, .. } => LockKey::Switch(*id),
+            Self::Variable { id, .. } => LockKey::Variable(*id),
+        }
+    }
+}
+
+const FREEZE_TICK: Duration = Duration::from_millis(120);
+// Bridges drain a bounded queue once per frame.
+const LOCK_BATCH: usize = 32;
+
+/// Freeze loop bookkeeping for one connection. Bridges clamp locked values
+/// every frame; this keeps them informed and re-sends any value that drifted.
+#[derive(Default)]
+struct Freeze {
+    sent: Locks,
+    drifted: HashSet<LockKey>,
+}
+
+impl Freeze {
+    fn commands(&mut self, state: &SharedState) -> Vec<String> {
+        #[derive(Serialize)]
+        struct Command<'a> {
+            op: &'static str,
+            #[serde(flatten)]
+            edit: &'a Edit,
+        }
+        let encode = |op, edit: &Edit| serde_json::to_string(&Command { op, edit }).ok();
+        let state = state.lock().unwrap();
+        let mut out = Vec::new();
+        self.sent.retain(|key, edit| {
+            if out.len() >= LOCK_BATCH || state.locks.contains_key(key) {
+                return true;
+            }
+            out.extend(encode("unlock", edit));
+            false
+        });
+        for (key, edit) in &state.locks {
+            if out.len() >= LOCK_BATCH {
+                break;
+            }
+            if self.drifted.remove(key) || self.sent.get(key) != Some(edit) {
+                out.extend(encode("lock", edit));
+                self.sent.insert(key.clone(), edit.clone());
+            }
+        }
+        out
+    }
+
+    fn observe(&mut self, state: &GameState) {
+        self.drifted = state.drifted().cloned().collect();
+    }
 }
 
 #[derive(Deserialize)]
@@ -242,6 +305,7 @@ pub(super) fn launch_and_connect(
         text: "Waiting for game…".into(),
         edits: None,
     });
+    let settings = options.settings.clone();
     #[cfg(not(target_os = "android"))]
     let connection = status.clone();
     let worker = thread::Builder::new()
@@ -273,7 +337,7 @@ pub(super) fn launch_and_connect(
                 tokio::select! {
                     _ = stopped => Ok("Disconnected. The game can keep running.".into()),
                     result = wait => result,
-                    result = serve(listener, path, state, tx, mode) => result,
+                    result = serve(listener, path, state, tx, mode, settings) => result,
                 }
             });
             installation
@@ -295,12 +359,13 @@ async fn serve(
     state: SharedState,
     status: watch::Sender<Status>,
     mode: Mode,
+    settings: SharedSettings,
 ) -> io::Result<String> {
     loop {
         let (stream, _) = listener.accept().await?;
         if matches!(mode, Mode::RenPy | Mode::Rgss | Mode::Unreal) {
             if let Some(lines) = rgss::authenticate(stream, &path).await {
-                exchange(lines, &state, &status).await;
+                exchange(lines, &state, &status, None).await;
                 if mode == Mode::Unreal {
                     return Ok("Unreal disconnected.".into());
                 }
@@ -311,7 +376,9 @@ async fn serve(
             continue;
         }
         if let Some(socket) = mv_mz::authenticate(stream, &path).await {
-            exchange(socket, &state, &status).await;
+            // Only the JavaScript bridge listens for the overlay key in game.
+            let keys = (mode == Mode::Plugins).then_some(&settings);
+            exchange(socket, &state, &status, keys).await;
             if mode == Mode::Unity {
                 return Ok("Unity disconnected.".into());
             }
@@ -319,8 +386,12 @@ async fn serve(
     }
 }
 
-async fn exchange<S, E>(mut socket: S, state: &SharedState, status: &watch::Sender<Status>)
-where
+async fn exchange<S, E>(
+    mut socket: S,
+    state: &SharedState,
+    status: &watch::Sender<Status>,
+    settings: Option<&SharedSettings>,
+) where
     S: Stream<Item = Result<String, E>> + Sink<String> + Unpin,
 {
     let (edits, mut commands) = mpsc::channel::<Edit>(128);
@@ -330,9 +401,31 @@ where
         s.edits = None;
     });
     let mut live = false;
-    loop {
+    let mut freeze = Freeze::default();
+    // The bridge script starts out listening for the default key.
+    let mut hotkey = crate::config::ToggleKey::default();
+    let mut tick = tokio::time::interval(FREEZE_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    'session: loop {
         tokio::select! {
+            _ = tick.tick() => {
+                let mut frames = if live { freeze.commands(state) } else { Vec::new() };
+                if let Some(settings) = settings {
+                    let key = settings.lock().unwrap().toggle_key;
+                    if key != hotkey {
+                        hotkey = key;
+                        frames.push(format!(r#"{{"type":"hotkey","code":{}}}"#, key.dom_code()));
+                    }
+                }
+                for text in frames {
+                    if socket.send(text).await.is_err() { break 'session; }
+                }
+            }
             Some(edit) = commands.recv() => {
+                // An unlock must reach the bridge before edits made after it.
+                for text in freeze.commands(state) {
+                    if socket.send(text).await.is_err() { break 'session; }
+                }
                 let Ok(text) = serde_json::to_string(&edit) else { continue };
                 if socket.send(text).await.is_err() { break; }
             }
@@ -341,14 +434,20 @@ where
                     Some(Ok(data)) => match serde_json::from_str(&data) {
                         Ok(Incoming {kind: Kind::Overlay,..}) => status.send_modify(|s| s.toggle = !s.toggle),
                         Ok(Incoming {kind: Kind::Unity, unity: Some(unity), ..}) => {
-                            state.lock().unwrap().unity = unity;
+                            let mut state = state.lock().unwrap();
+                            state.unity = unity;
+                            freeze.observe(&state);
+                            drop(state);
                             if !live {
                                 status.send_modify(|s| { s.text = "Live".into(); s.edits = Some(edits.clone()); });
                                 live = true;
                             }
                         }
                         Ok(Incoming { kind: Kind::Snapshot, state: Some(snapshot), .. }) => {
-                            *state.lock().unwrap() = snapshot;
+                            let mut state = state.lock().unwrap();
+                            state.replace(snapshot);
+                            freeze.observe(&state);
+                            drop(state);
                             if !live {
                                 status.send_modify(|s| { s.text = "Live".into(); s.edits = Some(edits.clone()); });
                                 live = true;
@@ -398,6 +497,7 @@ async fn rgss_tcp_protocol() {
         state.clone(),
         tx,
         Mode::Rgss,
+        Default::default(),
     ));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut bad = Framed::new(TcpStream::connect(addr).await.unwrap(), LinesCodec::new());
@@ -410,15 +510,25 @@ async fn rgss_tcp_protocol() {
         assert_eq!(state.lock().unwrap().gold, 42);
         sender.send(Edit::Item { id: 5, value: 9 }).await.unwrap();
         assert_eq!(client.next().await.unwrap().unwrap(), r#"{"type":"item","id":5,"value":9}"#);
+        let lock = r#"{"op":"lock","type":"gold","value":42}"#;
+        state.lock().unwrap().locks.insert(LockKey::Gold, Edit::Gold { value: 42 });
+        assert_eq!(client.next().await.unwrap().unwrap(), lock);
+        // Drift re-sends the lock, and the snapshot must not erase it.
+        client.send(r#"{"type":"snapshot","state":{"gold":7,"actors":{},"items":{},"switches":{},"variables":{}}}"#).await.unwrap();
+        assert_eq!(client.next().await.unwrap().unwrap(), lock);
+        state.lock().unwrap().locks.clear();
+        sender.send(Edit::Gold { value: 1 }).await.unwrap();
+        assert_eq!(client.next().await.unwrap().unwrap(), r#"{"op":"unlock","type":"gold","value":42}"#);
+        assert_eq!(client.next().await.unwrap().unwrap(), r#"{"type":"gold","value":1}"#);
     }).await.unwrap();
     server.abort();
 }
 
 #[tokio::test]
 async fn loopback_protocol() {
-    use std::time::Duration;
     use tokio_tungstenite::tungstenite::Message;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let settings = SharedSettings::default();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let (tx, mut rx) = watch::channel(Status {
         connected: false,
@@ -433,6 +543,7 @@ async fn loopback_protocol() {
         state.clone(),
         tx,
         Mode::Plugins,
+        settings.clone(),
     ));
     tokio::time::timeout(Duration::from_secs(5), async {
         assert!(tokio_tungstenite::connect_async(format!("{url}/wrong")).await.is_err());
@@ -443,6 +554,9 @@ async fn loopback_protocol() {
         sender.send(Edit::Gold { value: 123 }).await.unwrap();
         let frame = client.next().await.unwrap().unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(frame.to_text().unwrap()).unwrap(), serde_json::json!({"type":"gold","value":123}));
+        settings.lock().unwrap().toggle_key = crate::config::ToggleKey::F8;
+        let frame = client.next().await.unwrap().unwrap();
+        assert_eq!(frame.to_text().unwrap(), r#"{"type":"hotkey","code":119}"#);
         client.close(None).await.unwrap();
         drop(rx.wait_for(|s| s.edits.is_none()).await.unwrap());
     }).await.unwrap();

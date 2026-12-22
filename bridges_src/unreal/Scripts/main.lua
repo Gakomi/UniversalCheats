@@ -29,6 +29,7 @@ end
 
 local extraClass
 local slots, objects, serial = {}, {}, 0
+local locks = {}
 local original, applied, changedWorld
 local message = ""
 
@@ -98,11 +99,71 @@ local function parse(kind, value)
     return n
 end
 
+local function setScale(scale)
+    local world = FindFirstOf("WorldSettings")
+    assert(valid(world), "World unavailable")
+    if not valid(changedWorld) or changedWorld:GetAddress() ~= world:GetAddress() then
+        restore()
+        changedWorld, original = world, world.TimeDilation
+    end
+    world.TimeDilation = scale
+    applied = world.TimeDilation
+end
+
+local function parseScale(value)
+    local scale = parse("Float", value)
+    assert(scale >= 0.05 and scale <= 10, "Invalid speed")
+    return scale
+end
+
+local function find(action, id, kind)
+    local slot = slots[id]
+    assert(slot and valid(slot.obj) and slot.kind == kind and slot.group == action, "Stale property")
+    return slot
+end
+
+-- `held` is the stored value: the engine narrows floats to 32 bits.
+local function hold()
+    for _, lock in pairs(locks) do
+        pcall(function()
+            if not lock.slot then
+                local world = FindFirstOf("WorldSettings")
+                if valid(world) and (lock.held == nil or world.TimeDilation ~= lock.held) then
+                    setScale(lock.value)
+                    lock.held = applied
+                end
+            elseif valid(lock.slot.obj) then
+                local obj, name = lock.slot.obj, lock.slot.name
+                if lock.held == nil or obj[name] ~= lock.held then
+                    obj[name] = lock.value
+                    lock.held = obj[name]
+                end
+            end
+        end)
+    end
+end
+
 -- Only accept the trainer's fixed scalar command format. No Lua evaluation.
 local function apply(line)
+    local op, rest = line:match('^{"op":"(%a+)",(.*)$')
+    if op then line = "{" .. rest end
     local action, id, kind, value = line:match(
         '^{"type":"unity","action":"(%a+)","id":"([^"\\]*)","kind":"(%a*)","value":"([%w%.%+%-]*)"}$')
     assert(action, "Invalid command")
+    if op then
+        local key = action .. ":" .. id
+        if op == "unlock" then
+            locks[key] = nil
+        elseif action == "scale" then
+            locks[key] = {value=parseScale(value)}
+        else
+            -- Keep the slot so the lock outlives a different class lookup.
+            local held = locks[key]
+            local slot = held and valid(held.slot.obj) and held.slot or find(action, id, kind)
+            locks[key] = {slot=slot, value=parse(kind, value)}
+        end
+        return
+    end
     message = ""
     if action == "lookup" then
         assert(#id <= 128 and id:match("^[%w_\128-\255]+$"), "Enter a short class name")
@@ -111,18 +172,9 @@ local function apply(line)
     elseif action == "scan" then
         scan()
     elseif action == "scale" then
-        local world = FindFirstOf("WorldSettings")
-        local scale = parse("Float", value)
-        assert(valid(world) and scale >= 0.05 and scale <= 10, "World unavailable or invalid speed")
-        if not valid(changedWorld) or changedWorld:GetAddress() ~= world:GetAddress() then
-            restore()
-            changedWorld, original = world, world.TimeDilation
-        end
-        world.TimeDilation = scale
-        applied = world.TimeDilation
+        setScale(parseScale(value))
     else
-        local slot = slots[id]
-        assert(slot and valid(slot.obj) and slot.kind == kind and slot.group == action, "Stale property")
+        local slot = find(action, id, kind)
         slot.obj[slot.name] = parse(kind, value)
     end
 end
@@ -152,7 +204,7 @@ local nextScan, nextFrame = 0, 0
 local function close()
     closed = true
     client:close()
-    ExecuteInGameThread(restore)
+    ExecuteInGameThread(function() locks = {}; restore() end)
     return true
 end
 
@@ -169,13 +221,17 @@ LoopAsync(40, function()
     partial = prefix or ""
     if #partial > 2048 or (line and #line > 2048) then return close() end
     local now = socket.gettime()
-    if not line and now < nextFrame then return false end
-    nextFrame, busy = now + 0.35, true
+    -- Lock commands do not need an immediate snapshot. Edits do.
+    local due = now >= nextFrame or (line and not line:find('^{"op"'))
+    if not due and not line and next(locks) == nil then return false end
+    if due then nextFrame = now + 0.35 end
+    busy = true
     ExecuteInGameThread(function()
         local success, result = pcall(function()
-            if now >= nextScan then nextScan = now + 3; scan() end
+            if due and now >= nextScan then nextScan = now + 3; scan() end
             if line then apply(line) end
-            return snapshot()
+            hold()
+            return due and snapshot() or ""
         end)
         if success then pending = result
         else

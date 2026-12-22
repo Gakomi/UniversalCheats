@@ -1,6 +1,7 @@
+use super::{highlight, lock_button, submit};
 use crate::{
     bridges::{Edit, Session},
-    state::SharedState,
+    state::{GameState, SharedState},
     translator::Translator,
 };
 use eframe::egui::{self, Ui};
@@ -51,9 +52,9 @@ impl Inspector {
             )
             .changed();
         let needle = search.trim().to_lowercase();
-        let snapshot = state.lock().unwrap();
-        let rows: Vec<_> = snapshot
-            .store
+        let mut state = state.lock().unwrap();
+        let GameState { store, locks, .. } = &mut *state;
+        let rows: Vec<_> = store
             .iter()
             .filter(|(key, value)| match self.tab {
                 0 => value.is_number() || value.is_string(),
@@ -89,8 +90,18 @@ impl Inspector {
             |ui, range| {
                 for index in range {
                     let (key, label, value) = &rows[index];
+                    let restore = Edit::Store {
+                        key: (*key).clone(),
+                        value: (*value).clone(),
+                    };
                     ui.push_id(key, |ui| {
+                        highlight(
+                            ui,
+                            locks.contains_key(&restore.key()),
+                            if stacked { 70. } else { 34. },
+                        );
                         ui.horizontal_wrapped(|ui| {
+                            lock_button(ui, locks, restore);
                             let mut watch = self.watched.contains(*key);
                             if ui.toggle_value(&mut watch, "Watch").changed() {
                                 if watch {
@@ -107,13 +118,14 @@ impl Inspector {
                             ui.add_sized([width.max(80.), 28.], egui::Label::new(label).truncate())
                                 .on_hover_text(label);
                             if let Some(new_value) = self.edit(ui, key, value) {
-                                *message = session
-                                    .send(Edit::Store {
+                                *message = submit(
+                                    session,
+                                    locks,
+                                    Edit::Store {
                                         key: (*key).clone(),
                                         value: new_value,
-                                    })
-                                    .err()
-                                    .unwrap_or_default();
+                                    },
+                                );
                             }
                         });
                     });

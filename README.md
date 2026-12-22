@@ -60,7 +60,8 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
 - **Reversible temporary bridges:** Injects a local bridge plugin/script before launching and restores original game files automatically when the game exits or you disconnect.
 - **Toggleable overlay & controller support:**
   - Automatically hides the trainer window when the game connects so the game keeps fullscreen focus.
-  - Toggle the overlay open/closed with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers.
+  - Toggle the overlay with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers. These are defaults; see [Custom overlay shortcuts](#custom-overlay-shortcuts).
+- **Value Lock (`🔒`):** Hold any editable value in place on all four engines. See [Value Lock](#value-lock-).
   - Navigate the UI with a controller (D-pad Up/Down to cycle controls, Left/Right to adjust values, A/Start to activate, B to cancel, Y for backspace, X for the built-in on-screen keyboard, triggers for Arrow Up/Down, bumpers to scroll).
 - **Search, CJK fonts & offline translation:**
   - Per-tab case-insensitive search (including `#42` exact ID match and **Hide Empty / Unnamed**).
@@ -70,6 +71,36 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
     2. **Pure-Rust MarianMT (`candle`) neural translation** (`opus-mt-ja-en`, `opus-mt-zh-en`, `opus-mt-ko-en`) that auto-detects the game script, downloads the model once on first use into `~/.config/UniversalCheats/models/` (`%APPDATA%\UniversalCheats\models\` on Windows), and runs 100% locally in-process.
   - **First use:** When you enable **Translate to English** for the first time, allow a few seconds to a few minutes for UniversalCheats to download the MarianMT model and translate the game's database entries locally. You need an internet connection for the initial download of each language model. After that, translation works offline.
   - UniversalCheats saves translated labels in `translation_cache.json` for faster loading next time and displays them as `English Translation (Original)`.
+
+## Custom overlay shortcuts
+
+Open **Settings** in the top bar. Changes apply immediately, including during a connected session. The top bar always shows the active shortcuts.
+
+- **Keyboard toggle:** Pick `PageUp`, `PageDown`, `Home`, `End`, `Insert`, `Pause`, `Grave` (`` ` ``/`~`) or `F1`–`F12` from the list, or choose **Press Key to Bind…** and press the key. Escape cancels. `Pause` can only be picked from the list.
+- **Controller toggle:** Choose `View + A`, `L1 + R1 + View`, both of those (default), `L3 + R3`, `View + Start` or **Disabled**.
+
+While the overlay is active, the trainer reserves the key system-wide where the platform allows it, so the game may not receive it. Pick a key the game does not use. Under native Wayland the system-wide key is unavailable; use a controller, or press the key in an RPG Maker MV/MZ game window.
+
+Settings are saved in `~/.config/UniversalCheats/settings.json` (`%APPDATA%\UniversalCheats\settings.json` on Windows). Custom shortcuts are not available on Android.
+
+## Value Lock (🔒)
+
+Choose **🔒** beside a value to hold it at its current amount. Locked rows are tinted. Edit a locked value to move the lock to the new amount, or choose **🔒** again to release it. **🔓 Unlock All** appears in the top bar while anything is locked.
+
+| Engine | Lockable values |
+| --- | --- |
+| RPG Maker | Gold, actor level/HP/MP/EXP and stats, items, switches, and number, text or true/false variables |
+| Ren'Py | Store variables and flags, including watched ones |
+| Unity | Time scale, PlayerPrefs, inspected fields and watched values |
+| Unreal | Time dilation, globals, inspected properties and watched values |
+
+The bridge restores locked values inside the game's own loop. The trainer also checks each snapshot and sends the lock again if a value has changed. The game can still use a different value briefly between checks.
+
+- Locks clear when you disconnect, the game exits or you select another game. The last value stays in the game and may be saved.
+- An actor's level and EXP depend on each other, so locking one releases the other.
+- The game's own limits still apply. HP locked above the maximum stays at the maximum.
+- Unity and Unreal locks belong to one object. If a scene change destroys it, lock the new object instead.
+- Locking story flags or switches can block progress. Unlock them if an event stops advancing.
 
 ## Android (ARM64, Android 11+)
 
@@ -117,7 +148,7 @@ cargo build --release --locked
 4. Launch **UniversalCheats** from your Steam Library.
 5. Pick a game from **Detected Steam Games** or use **Select Game** / **Select Folder**.
 6. Click **Launch & Connect**. RPG Maker and Ren'Py can use **Launch via Steam for Achievements**. For Unity and Unreal, use direct launch or the Steam wrapper described above.
-7. Once the game connects, the trainer hides automatically. Press **`PageUp`** (or **`View/Select + A`**) to toggle the overlay on top of the game.
+7. Once the game connects, the trainer hides automatically. Press **`PageUp`** (or **`View/Select + A`**), or the shortcut chosen in **Settings**, to toggle the overlay on top of the game.
 
 ### Steam Deck (Gaming Mode)
 
@@ -131,7 +162,7 @@ cargo build --release --locked
 5. Return to **Gaming Mode**, find **UniversalCheats** in your Library under **Non-Steam**, and launch it.
 6. Use the D-pad and **A** to select your game from **Detected Steam Games** and click **Launch & Connect**.
    - To use the game's Steam compatibility settings with Unity or Unreal, set the game's launch options to `"/home/deck/Applications/universal_cheats" --wrap %command%` and launch the game from its own Steam entry.
-7. Toggle the overlay anytime with **`View + A`** or **`L1 + R1 + View`**.
+7. Toggle the overlay anytime with **`View + A`** or **`L1 + R1 + View`**, or the combination chosen in **Settings**.
 8. Use **Resume Game / Hide Overlay** (or press the combo again) to return cleanly to the game.
 
 > **Note:** Inside Gamescope (Steam Deck Gaming Mode), window visibility and global hotkeys are managed by the compositor. If a shortcut does not toggle the window in your configuration, you can switch between **UniversalCheats** and the game via the **`STEAM`** menu.
@@ -140,7 +171,7 @@ cargo build --release --locked
 
 | Input | Action |
 |---|---|
-| `View/Select + A` or `L1 + R1 + View/Select` | Toggle overlay visibility |
+| `View/Select + A` or `L1 + R1 + View/Select` | Toggle overlay visibility (default, configurable) |
 | D-pad Up / Down | Move focus (Shift+Tab / Tab) |
 | D-pad Left / Right | Decrement / increment focused value (Arrow Left/Right) |
 | A / Start | Activate / confirm (Enter) |

@@ -28,8 +28,16 @@ function FindFirstOf(class) return objects[class] end
 function FindAllOf(class) return {objects[class]} end
 function ExecuteInGameThread(callback) callback() end
 function LoopAsync(delay, callback)
-    local start = socket.gettime()
+    local start, held = socket.gettime(), 0
     while not callback() do
+        -- Fight the locks on every pass. Resends alone could not keep up.
+        local game, world = objects.GameInstance, objects.WorldSettings
+        if held < 8 and game["金"] ~= 3 and game["金"] ~= 42 then
+            held = game["金"] == 99 and world.TimeDilation == 3 and held + 1 or 0
+            game["金"] = 1
+            if held < 8 then world.TimeDilation = 1.5
+            else assert(io.open(arg[2] .. ".held", "w")):close() end
+        end
         assert(socket.gettime() - start < 10)
         socket.sleep(delay / 1000)
     end

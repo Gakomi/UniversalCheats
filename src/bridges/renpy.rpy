@@ -30,6 +30,38 @@ init 999 python:
             if not closed.is_set() and allowed(key, current) and kind(current) == kind(value):
                 setattr(renpy.store, key, value)
 
+        # Only touched on the main thread.
+        locks = {}
+
+        def lock(op, key, value):
+            if op == "lock":
+                locks[key] = value
+            else:
+                locks.pop(key, None)
+            hold()
+
+        def hold():
+            if closed.is_set():
+                locks.clear()
+            if not locks or renpy.game.context().init_phase:
+                return
+            for key, value in locks.items():
+                if renpy.store.__dict__.get(key) != value:
+                    apply(key, value)
+
+        # Runs about 20 times per second while the game is interacting.
+        if hasattr(renpy.config, "periodic_callbacks"):
+            renpy.config.periodic_callbacks.append(hold)
+        else:
+            previous = renpy.config.periodic_callback
+
+            def periodic():
+                if previous is not None:
+                    previous()
+                hold()
+
+            renpy.config.periodic_callback = periodic
+
         def run():
             conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
@@ -54,7 +86,9 @@ init 999 python:
                     while b"\n" in pending:
                         line, pending = pending.split(b"\n", 1)
                         cmd = json.loads(line.decode("utf-8"))
-                        if cmd.get("type") == "store":
+                        if cmd.get("op"):
+                            renpy.exports.invoke_in_main_thread(lock, cmd["op"], cmd["key"], cmd["value"])
+                        elif cmd.get("type") == "store":
                             renpy.exports.invoke_in_main_thread(apply, cmd["key"], cmd["value"])
                     if len(pending) > 65536:
                         return

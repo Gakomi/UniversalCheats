@@ -10,6 +10,8 @@ pub use linux::{Runner, proton_scripts};
 
 #[derive(Default)]
 pub struct LaunchOptions {
+    /// Live overlay shortcuts, mirrored to bridges that listen for keys.
+    pub settings: crate::config::SharedSettings,
     #[cfg(not(target_os = "android"))]
     pub wrapped: Vec<std::ffi::OsString>,
     #[cfg(not(target_os = "android"))]

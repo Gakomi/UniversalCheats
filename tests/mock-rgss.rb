@@ -95,4 +95,28 @@ raise $wire unless a["mp"] == 11 && a["hp"] == 22 && a["stats"][2] == 33 &&
   a["level"] == 9 && a["exp"] == 123 && s["gold"] == 750 &&
   s["items"]["1"]["value"] == 6 && s["switches"]["1"]["value"] &&
   s["variables"]["1"]["value"]["a"] == [true,nil,-4.5,"ok"]
+
+def exchange(commands)
+  $wire, $in = "", commands
+  100.times { Graphics.update }
+  raise $wire if $wire.include?('"error"')
+end
+hero = $game_actors.instance_variable_get(:@data)[1]
+exchange(<<EOS)
+{"op":"lock","type":"gold","value":640}
+{"op":"lock","type":"actor","field":"hp","id":1,"value":64}
+{"op":"lock","type":"variable","id":1,"value":-5}
+EOS
+50.times do
+  $game_party.gain_gold(-7)
+  hero.hp -= 1
+  $game_variables[1] = 0
+  Graphics.update
+  raise "lock" unless $game_party.gold == 640 && hero.hp == 64 && $game_variables[1] == -5
+end
+exchange(%({"op":"unlock","type":"gold","value":640}\n))
+$game_party.gain_gold(-7)
+hero.hp -= 1
+Graphics.update
+raise "unlock" unless $game_party.gold == 633 && hero.hp == 64
 puts "Ruby #{RUBY_VERSION} RGSS#{$version}: OK"

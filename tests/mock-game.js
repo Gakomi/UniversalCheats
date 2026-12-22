@@ -4,6 +4,8 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const root = fs.existsSync("www") ? "www/js/" : "js/";
 global.window = global;
+let frames = [];
+global.requestAnimationFrame = callback => frames.push(callback);
 global.$gameParty = {
     _gold: 100, _items: {},
     gainGold(delta) { this._gold += delta; },
@@ -36,5 +38,16 @@ if (fs.existsSync("www/index.html")) {
         if (plugin.status) vm.runInThisContext(fs.readFileSync(root + "plugins/" + plugin.name + ".js", "utf8"));
     }
 }
+// The game drains gold and HP every frame. A lock must undo it each time.
+let held = 0;
+setInterval(() => {
+    for (const callback of frames.splice(0)) callback();
+    if (!fs.existsSync("drain")) return;
+    const hero = $gameActors._data[1];
+    held = $gameParty._gold === 640 && hero.hp === 64 ? held + 1 : 0;
+    if (held === 20) fs.writeFileSync("held", "");
+    $gameParty._gold -= 7;
+    hero.hp -= 1;
+}, 16).unref();
 setInterval(() => { if (fs.existsSync("quit")) process.exit(0); }, 20).unref();
 setTimeout(() => process.exit(1), 15000).unref();
