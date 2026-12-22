@@ -15,7 +15,11 @@ impl Bridge for RpgMaker {
         options: &LaunchOptions,
     ) -> io::Result<Session> {
         let mode = match game.scripts {
-            Scripts::Unavailable | Scripts::RenPy(_) | Scripts::Unity | Scripts::Unreal => {
+            Scripts::Unavailable
+            | Scripts::Godot
+            | Scripts::RenPy(_)
+            | Scripts::Unity
+            | Scripts::Unreal => {
                 return Err(io::Error::other("Missing RPG Maker scripts."));
             }
             Scripts::Packed(_) => {

@@ -37,6 +37,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   as `.before-recovery`.
 - Unity Mono and IL2CPP have desktop BepInEx plugins. Unknown Unity
   backends remain detection-only. Unreal supports UE4SS on desktop.
+  Godot 3 and 4 need no loader.
 
 ## Settings and value locks
 
@@ -150,7 +151,31 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - IL2CPP strips engine methods a game never calls, such as
   `PlayerPrefs.HasKey`, and the restored version can fail. Guard such calls.
 
-## Value search and views (Unity and Unreal)
+## Godot
+
+- `detector.rs` reads the major version from the `GDPC` header of a `.pck`
+  beside the executable or embedded in it. Follow the trailer or the PE `pck`
+  section; the magic also occurs in every engine binary, and Wwise uses the
+  `.pck` extension. `GodotSharp/` or a `data_*` folder with .NET files marks C#.
+- `src/bridges/godot.rs` adds an autoload through `override.cfg` beside the
+  executable. Official 4.6+ templates refuse `--script`, and it would replace
+  the game's main loop. A game can disable overrides in its project settings.
+- `provision.rs` handles the files with its manifest. `backups` lists game
+  files that were moved aside. An `override.cfg` that the game rewrote is kept
+  after removing our entry.
+- `bridges_src/godot/universal_cheats_bridge.gd` serves both versions. Lines
+  ending in `#3` or `#4` are kept for that version only, so the source is not
+  valid GDScript by itself. The token is written into the script; a Steam
+  relaunch therefore works. Godot 3 reserves built-in names such as `decimals`.
+- The script uses the newline JSON protocol of RGSS and Ren'Py with the Unity
+  row and edit schema. Slots hold instance IDs, never node references. Walks
+  and snapshots share 2.5 ms per frame. Locks run in `_process` with the last
+  priority. Reading a property can run its getter.
+- `tests/godot/export.sh` exports a test game with an official editor and
+  template. Tested with 3.6.3, 4.0.4 and 4.8, Linux and Windows (Wine), and by
+  hand with a 4.5.2 C# export.
+
+## Value search and views (Unity, Unreal and Godot)
 
 - The UI sends `view` with the open tab. Bridges only sample rows for that
   tab, plus `pin` (watched) and locked rows.
@@ -220,6 +245,8 @@ RENPY_SDK=/path/to/renpy-sdk cargo test --locked renpy_sdk_round_trip -- --ignor
 # Optional Unity protocol and lifecycle test (Linux, .NET SDK 8, mock engine):
 dotnet build tests/unity
 cargo test --locked unity_mock_round_trip -- --ignored
+# Optional Godot round trip (Linux display, exported by tests/godot/export.sh):
+UNIVERSALCHEATS_GODOT=/path/to/Test.x86_64 cargo test --locked godot_round_trip -- --ignored
 # Optional real Unity or Unreal game (use a copy; it is closed by force):
 UNIVERSALCHEATS_GAME=/path/to/game.exe cargo test --locked real_game_smoke -- --ignored --nocapture
 # Optional RGSS bridge test (any Ruby from 1.8, once per version 1, 2 and 3):

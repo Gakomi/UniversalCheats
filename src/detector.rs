@@ -1,5 +1,6 @@
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -25,6 +26,11 @@ pub enum EngineKind {
     RenPy,
     Unity(UnityBackend),
     Unreal,
+    /// `major` comes from the game's resource pack.
+    Godot {
+        major: u32,
+        csharp: bool,
+    },
 }
 
 impl EngineKind {
@@ -40,6 +46,23 @@ impl EngineKind {
             Self::Unity(UnityBackend::Il2Cpp) => "Unity IL2CPP",
             Self::Unity(UnityBackend::Unknown) => "Unity (unknown backend)",
             Self::Unreal => "Unreal 4/5",
+            Self::Godot {
+                major: 3,
+                csharp: false,
+            } => "Godot 3",
+            Self::Godot {
+                major: 3,
+                csharp: true,
+            } => "Godot 3 C#",
+            Self::Godot {
+                major: 4,
+                csharp: false,
+            } => "Godot 4",
+            Self::Godot {
+                major: 4,
+                csharp: true,
+            } => "Godot 4 C#",
+            Self::Godot { .. } => "Godot (unsupported version)",
         }
     }
 
@@ -53,6 +76,7 @@ impl EngineKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scripts {
+    Godot,
     Unreal,
     Unity,
     RenPy(PathBuf),
@@ -267,6 +291,93 @@ fn identify_other(root: &Path) -> Option<EngineKind> {
     None
 }
 
+/// Major version in the header of a Godot resource pack at `offset`.
+fn pack_version(file: &mut fs::File, offset: u64) -> Option<u32> {
+    // Magic, pack format, then the engine's major, minor and patch version.
+    let mut header = [0; 12];
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.read_exact(&mut header).ok()?;
+    (header[..4] == *b"GDPC").then(|| u32::from_le_bytes(header[8..].try_into().unwrap()))
+}
+
+/// Version of the pack inside an executable. Every Godot binary contains the
+/// text `GDPC`, so follow the pointers the engine uses instead of searching.
+fn embedded_version(exe: &Path) -> Option<u32> {
+    let mut file = fs::File::open(exe).ok()?;
+    // The pack is followed by its size and the magic again.
+    let end = file.seek(SeekFrom::End(-12)).ok()?;
+    let mut tail = [0; 12];
+    file.read_exact(&mut tail).ok()?;
+    if tail[8..] == *b"GDPC" {
+        let size = u64::from_le_bytes(tail[..8].try_into().unwrap());
+        return pack_version(&mut file, end.checked_sub(size)?);
+    }
+    // A signature may follow it on Windows. Use the section named "pck".
+    let mut head = vec![0; 4096.min(usize::try_from(end).ok()?)];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut head).ok()?;
+    let int = |at: usize| {
+        Some(u32::from_le_bytes(
+            head.get(at..at + 4)?.try_into().unwrap(),
+        ))
+    };
+    let pe = int(0x3c)? as usize;
+    if !head.starts_with(b"MZ") || head.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let sections = (int(pe + 4)? >> 16) as usize;
+    let table = pe + 24 + (int(pe + 20)? & 0xffff) as usize;
+    (0..sections).find_map(|i| {
+        let at = table + i * 40;
+        (head.get(at..at + 8)? == b"pck\0\0\0\0\0")
+            .then(|| int(at + 20))
+            .flatten()
+            .and_then(|offset| pack_version(&mut file, offset.into()))
+    })
+}
+
+/// A Godot game and, if it is clear, the executable that runs it.
+fn godot(root: &Path, selected: Option<&PathBuf>) -> Option<(EngineKind, Option<PathBuf>)> {
+    let version = |path: PathBuf| pack_version(&mut fs::File::open(path).ok()?, 0);
+    let runs = |exe: &PathBuf| {
+        let mut full = exe.as_os_str().to_owned();
+        full.push(".pck");
+        embedded_version(exe)
+            .or_else(|| version(exe.with_extension("pck")))
+            .or_else(|| version(full.into()))
+    };
+    let candidates: Vec<_> = match selected {
+        Some(exe) => vec![exe.clone()],
+        None => entries(root)
+            .filter(|p| executable_file(p) && !suffix(p, ".so"))
+            .collect(),
+    };
+    let mut found: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|exe| Some((runs(&exe)?, exe)))
+        .collect();
+    // Prefer a native build over the Windows one beside it.
+    if found.iter().any(|(_, exe)| !windows_exe(exe)) {
+        found.retain(|(_, exe)| !windows_exe(exe));
+    }
+    let major = match found.first() {
+        Some((major, _)) => *major,
+        None => entries(root)
+            .filter(|p| suffix(p, ".pck"))
+            .find_map(version)?,
+    };
+    let csharp = resolve(root, "GodotSharp").is_dir()
+        || entries(root).any(|dir| {
+            dir.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("data_"))
+                && ["GodotSharp.dll", "Assemblies", "Mono"]
+                    .iter()
+                    .any(|name| resolve(&dir, name).exists())
+        });
+    let exe = (found.len() == 1).then(|| found.remove(0).1);
+    Some((EngineKind::Godot { major, csharp }, exe))
+}
+
 fn shipping(root: &Path) -> Option<PathBuf> {
     let mut candidates = entries(root)
         .flat_map(|p| {
@@ -364,7 +475,15 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
     let (engine, scripts) = if let Some((version, scripts)) = identify(&root) {
         (EngineKind::RpgMaker(version), scripts)
     } else {
-        let engine = identify_other(&root).ok_or("No supported engine found.")?;
+        let engine = match identify_other(&root) {
+            Some(engine) => engine,
+            None => {
+                let (engine, exe) =
+                    godot(&root, executable.as_ref()).ok_or("No supported engine found.")?;
+                executable = executable.or(exe);
+                engine
+            }
+        };
         let scripts = if engine == EngineKind::RenPy {
             Scripts::RenPy(resolve(&root, "game"))
         } else if matches!(
@@ -372,6 +491,8 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
             EngineKind::Unity(UnityBackend::Mono | UnityBackend::Il2Cpp)
         ) {
             Scripts::Unity
+        } else if matches!(engine, EngineKind::Godot { major: 3 | 4, .. }) {
+            Scripts::Godot
         } else if engine == EngineKind::Unreal {
             if !executable
                 .as_ref()
@@ -505,6 +626,85 @@ mod tests {
                 assert!(!game.has_anticheat);
             }
         }
+    }
+
+    fn pack(major: u32) -> Vec<u8> {
+        let mut bytes = b"GDPC".to_vec();
+        for number in [major - 2, major, 1, 0] {
+            bytes.extend(number.to_le_bytes());
+        }
+        bytes.extend([7; 40]);
+        bytes
+    }
+
+    #[test]
+    fn godot_packs_beside_and_inside_executables() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let exe = root.join("Title.exe");
+        // Every engine binary contains the magic somewhere.
+        fs::write(&exe, b"MZ..GDPC............GDPC........").unwrap();
+        assert!(detect(&root).is_err());
+        // Wwise sound banks also use this extension.
+        fs::write(root.join("Title.pck"), b"AKPK............").unwrap();
+        assert!(detect(&root).is_err());
+        let kind = |major, csharp| EngineKind::Godot { major, csharp };
+        for major in [3, 4] {
+            fs::write(root.join("Title.pck"), pack(major)).unwrap();
+            for path in [&root, &exe] {
+                let game = detect(path).unwrap();
+                assert_eq!(game.engine, kind(major, false));
+                assert_eq!(game.scripts, Scripts::Godot);
+                assert_eq!(game.executable.as_ref(), Some(&exe));
+            }
+        }
+        fs::write(root.join("Title.pck"), pack(5)).unwrap();
+        assert_eq!(detect(&root).unwrap().scripts, Scripts::Unavailable);
+        fs::remove_file(root.join("Title.pck")).unwrap();
+
+        let mut bytes = b"MZ engine".to_vec();
+        bytes.extend(pack(4));
+        bytes.extend((pack(4).len() as u64).to_le_bytes());
+        bytes.extend(b"GDPC");
+        fs::write(&exe, bytes).unwrap();
+        assert_eq!(detect(&root).unwrap().engine, kind(4, false));
+
+        // Signed: only the section table points to the pack.
+        let mut bytes = vec![0; 0x400];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c] = 0x80;
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        bytes[0x86] = 2;
+        bytes[0x94] = 0xf0;
+        let table = 0x80 + 24 + 0xf0 + 40;
+        bytes[table..table + 3].copy_from_slice(b"pck");
+        bytes[table + 20..table + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        bytes.extend(pack(3));
+        bytes.extend(b"certificate");
+        fs::write(&exe, bytes).unwrap();
+        assert_eq!(detect(&exe).unwrap().engine, kind(3, false));
+
+        fs::create_dir_all(root.join("data_Title_x86_64")).unwrap();
+        fs::write(root.join("data_Title_x86_64/GodotSharp.dll"), "").unwrap();
+        assert_eq!(detect(&exe).unwrap().engine.label(), "Godot 3 C#");
+        fs::write(root.join("EasyAntiCheat.dll"), "").unwrap();
+        assert!(detect(&root).unwrap().has_anticheat);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn godot_prefers_the_native_build() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in ["Title.exe", "Title.x86_64", "libsteam_api.so"] {
+            fs::write(root.join(name), "engine").unwrap();
+            fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(root.join("Title.pck"), pack(4)).unwrap();
+        let game = detect(&root).unwrap();
+        assert_eq!(game.executable, Some(root.join("Title.x86_64")));
+        assert_eq!(game.runtime(), Some(Runtime::Native));
     }
 
     #[test]

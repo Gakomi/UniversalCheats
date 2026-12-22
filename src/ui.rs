@@ -443,6 +443,7 @@ impl Trainer {
                         Scripts::Plugins { .. } | Scripts::Html(_) => true,
                         Scripts::Rgss(path) => path.is_file(),
                         Scripts::RenPy(dir) => dir.is_dir(),
+                        Scripts::Godot => true,
                         Scripts::Unity | Scripts::Unreal => self.unity.problem.is_none(),
                         Scripts::Packed(_) | Scripts::Unavailable => false,
                     }
@@ -573,6 +574,9 @@ impl Trainer {
             }
             match &game.scripts {
                 Scripts::Unavailable => (),
+                Scripts::Godot => {
+                    ui.label("Adds a temporary script through override.cfg and removes both on disconnect. An existing override.cfg is restored.");
+                }
                 Scripts::Unity | Scripts::Unreal => {
                     if let Some(reason) = &self.unity.problem {
                         status_banner(ui, reason);
@@ -717,10 +721,10 @@ impl Trainer {
                     &mut self.message,
                 );
             }
-            EngineKind::Unity(_) | EngineKind::Unreal => {
+            EngineKind::Unity(_) | EngineKind::Unreal | EngineKind::Godot { .. } => {
                 return self.unity.show(
                     ui,
-                    game.engine == EngineKind::Unreal,
+                    game.engine,
                     self.session.as_ref(),
                     &self.state,
                     &self.translator,

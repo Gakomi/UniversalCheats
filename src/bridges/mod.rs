@@ -1,3 +1,4 @@
+mod godot;
 mod injector;
 mod launcher;
 mod mailbox;
@@ -49,6 +50,8 @@ fn bridge_for(engine: EngineKind) -> Option<&'static dyn Bridge> {
         EngineKind::RenPy => Some(&renpy::RenPy),
         EngineKind::Unity(detector::UnityBackend::Unknown) => None,
         EngineKind::Unreal => Some(&unreal::Unreal),
+        EngineKind::Godot { major: 3 | 4, .. } => Some(&godot::Godot),
+        EngineKind::Godot { .. } => None,
         EngineKind::Unity(_) => Some(&unity::Unity),
     }
 }

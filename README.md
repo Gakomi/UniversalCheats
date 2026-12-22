@@ -13,6 +13,7 @@ Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Exp
 | Ren'Py | Live store variables, boolean flags and watchlist |
 | Unity | Experimental Mono and IL2CPP inspector on desktop; BepInEx is installed temporarily if missing |
 | Unreal Engine 4/5 | Experimental Win64 shipping builds; UE4SS is installed temporarily if missing |
+| Godot 3/4 | GDScript and C# games on desktop; no loader needed |
 
 Select the game folder or executable, or choose a detected Steam game. Back up your game and saves first. After an interrupted RPG Maker session, close the game before using **Restore Clean Backup**.
 
@@ -69,9 +70,25 @@ Select an offline game. An existing **BepInEx 5 (Mono)** or **BepInEx 6 (IL2CPP)
 
 The temporary plugin is `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. IL2CPP games also get `BepInEx/patchers/UniversalCheatsUnityPatcher.dll`, which turns off a faulty BepInEx hook that crashes some Unity 6 games. The plugin keeps trying to connect while the game loads. It has been tested with a mock Mono runtime and one Unity 6 IL2CPP game under Proton. Other games may differ.
 
+## Godot 3 and 4 (desktop)
+
+Select the game's executable (`.exe`, `.x86_64`) or its folder. Games are recognized by a Godot resource pack, either `<Game>.pck` beside the executable or inside it. The badge shows the major version and whether the game uses C#.
+
+- **Speed & TimeScale** edits `Engine.time_scale` from 0.05× to 10×. On disconnect the original value returns if the game still uses the trainer setting.
+- **Autoloads & Globals** lists the variables of the game's autoloads, the singletons where many games keep money and progress.
+- **Node & Property Inspector** lists the script variables of all nodes, the current scene first. Large games show the first 4,096; use **Find in game** with part of a script or node name to list others. **Rescan** updates the list.
+- **Search by Value** finds a number in any node. See [Search by Value](#search-by-value).
+- **Watchlist** follows selected values until disconnect.
+
+Whole numbers, decimals, flags and text can be edited. Values inside arrays, dictionaries, resources and other objects are not listed. In C# games, public and private fields and properties of nodes work the same way; static fields and classes that are not nodes are out of reach.
+
+**Launch & Connect** adds `universal_cheats_bridge.gd` and an `override.cfg` that loads it, both beside the executable. An existing `override.cfg` is kept as `override.cfg.universalcheats-backup` and put back. If the game saves its own settings to `override.cfg` meanwhile, those are kept without our entry. Everything is removed on **Disconnect** or when the game exits. After a crash, launch again or choose **Restore Clean Backup**. **Launch via Steam for Achievements** works too.
+
+If the trainer stays at **Waiting for game**, the game may have turned off `override.cfg` or use a modified engine. Those games are not supported. On Linux, Windows games need the usual `Z:` drive in their Wine prefix.
+
 ## Search by Value
 
-For Unity and Unreal, when you know a number but not its name:
+For Unity, Unreal and Godot, when you know a number but not its name:
 
 1. Open **Search by Value**, enter the number shown in the game, such as `100` or `25.5`, and choose **First Scan**.
 2. Change the number in the game, for example by spending money.
@@ -92,13 +109,13 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
 
 ## Features
 
-- **Steam AppID launcher:** Reads `libraryfolders.vdf` and `appmanifest_*.acf` to list all four engine families under **Detected Steam Games**. For eligible offline games, **Launch via Steam for Achievements** uses the Steam client or a `steam://rungameid/<appid>` URL. Keep Steam in offline mode during play.
+- **Steam AppID launcher:** Reads `libraryfolders.vdf` and `appmanifest_*.acf` to list all five engine families under **Detected Steam Games**. For eligible offline games, **Launch via Steam for Achievements** uses the Steam client or a `steam://rungameid/<appid>` URL. Keep Steam in offline mode during play.
 - **Direct Wine/Proton & native launch:** Standalone / non-Steam games (or Steam games with the checkbox unchecked) can be launched directly with runner selection and custom launch options (including `SPEEDHACK_SPEED=...` presets on SpeedHack-enabled Proton builds).
 - **Reversible temporary bridges:** Injects a local bridge plugin/script before launching and restores original game files automatically when the game exits or you disconnect.
 - **Toggleable overlay & controller support:**
   - Automatically hides the trainer window when the game connects so the game keeps fullscreen focus.
   - Toggle the overlay with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers. These are defaults; see [Custom overlay shortcuts](#custom-overlay-shortcuts).
-- **Value Lock (`🔒`):** Hold any editable value in place on all four engines. See [Value Lock](#value-lock-).
+- **Value Lock (`🔒`):** Hold any editable value in place on all five engines. See [Value Lock](#value-lock-).
   - Navigate the UI with a controller (D-pad Up/Down to cycle controls, Left/Right to adjust values, A/Start to activate, B to cancel, Y for backspace, X for the built-in on-screen keyboard, triggers for Arrow Up/Down, bumpers to scroll).
 - **Search, CJK fonts & offline translation:**
   - Per-tab case-insensitive search (including `#42` exact ID match and **Hide Empty / Unnamed**).
@@ -130,13 +147,14 @@ Choose **🔒** beside a value to hold it at its current amount. Locked rows are
 | Ren'Py | Store variables and flags, including watched ones |
 | Unity | Time scale, PlayerPrefs, inspected fields, search results and watched values |
 | Unreal | Time dilation, globals, inspected properties, search results and watched values |
+| Godot | Time scale, autoload values, node properties, search results and watched values |
 
 The bridge restores locked values inside the game's own loop. The trainer also checks each snapshot and sends the lock again if a value has changed. The game can still use a different value briefly between checks.
 
 - Locks clear when you disconnect, the game exits or you select another game. The last value stays in the game and may be saved.
 - An actor's level and EXP depend on each other, so locking one releases the other.
 - The game's own limits still apply. HP locked above the maximum stays at the maximum.
-- Unity and Unreal locks belong to one object. If a scene change destroys it, lock the new object instead.
+- Unity, Unreal and Godot locks belong to one object. If a scene change destroys it, lock the new object instead.
 - Locking story flags or switches can block progress. Unlock them if an event stops advancing.
 
 ## Android (ARM64, Android 11+)

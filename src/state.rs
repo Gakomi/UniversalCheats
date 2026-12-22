@@ -52,7 +52,7 @@ pub struct UnityRow {
     pub owner: String,
     #[serde(rename = "className")]
     pub class_name: String,
-    pub instance: i32,
+    pub instance: i64,
     pub name: String,
     pub kind: String,
     pub value: String,

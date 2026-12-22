@@ -1,4 +1,4 @@
-use super::{injector, launcher, mailbox, mv_mz, provision, renpy, rgss, unity, unreal};
+use super::{godot, injector, launcher, mailbox, mv_mz, provision, renpy, rgss, unity, unreal};
 use crate::{
     config::SharedSettings,
     detector::Game,
@@ -117,7 +117,7 @@ impl Freeze {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
-    #[serde(alias = "unreal")]
+    #[serde(alias = "unreal", alias = "godot")]
     Unity,
     Overlay,
     Snapshot,
@@ -130,7 +130,7 @@ enum Kind {
 // Decode directly through serde_json so numeric map keys use its JSON key parser.
 #[derive(Deserialize)]
 struct Incoming {
-    #[serde(alias = "unreal")]
+    #[serde(alias = "unreal", alias = "godot")]
     unity: Option<crate::state::UnityState>,
     #[serde(rename = "type")]
     kind: Kind,
@@ -200,6 +200,7 @@ impl Drop for Session {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
+    Godot,
     Unreal,
     Unity,
     Plugins,
@@ -209,7 +210,8 @@ pub(super) enum Mode {
 
 enum Installation {
     Unreal(unreal::Installation),
-    Unity(provision::Installation),
+    /// Unity and Godot need nothing beyond the listed files.
+    Files(provision::Installation),
     RenPy(renpy::Installation),
     Plugins(injector::Installation),
     Ruby(rgss::Installation),
@@ -218,7 +220,7 @@ enum Installation {
 impl Installation {
     fn restore(&mut self) -> io::Result<()> {
         match self {
-            Self::Unity(files) => files.restore(),
+            Self::Files(files) => files.restore(),
             Self::Unreal(files) => files.restore(),
             Self::RenPy(files) => files.restore(),
             Self::Plugins(files) => files.restore(),
@@ -261,8 +263,9 @@ pub(super) fn launch_and_connect(
         Mode::Unity => {
             #[cfg(not(target_os = "android"))]
             command.env("UNIVERSALCHEATS_SESSION", &path);
-            Installation::Unity(unity::install(game, &path)?)
+            Installation::Files(unity::install(game, &path)?)
         }
+        Mode::Godot => Installation::Files(godot::install(game, &path)?),
         Mode::RenPy => Installation::RenPy(renpy::Installation::install(game, &path)?),
         Mode::Rgss => Installation::Ruby(rgss::Installation::install(game, &path)?),
         Mode::Plugins => {
@@ -295,7 +298,7 @@ pub(super) fn launch_and_connect(
         // Follow the game's own processes, not the launcher we started: Steam
         // games may restart themselves and leave the first process behind.
         let relaunches = options.steam_id.is_some()
-            || matches!(mode, Mode::Unity | Mode::Unreal)
+            || matches!(mode, Mode::Unity | Mode::Unreal | Mode::Godot)
             || game.root.join("steam_appid.txt").is_file()
             || crate::steam::installed(&game.root).is_some();
         let monitor_exe = relaunches.then(|| game.executable.clone()).flatten();
@@ -404,7 +407,7 @@ async fn serve(
 ) -> io::Result<String> {
     loop {
         let (stream, _) = listener.accept().await?;
-        if matches!(mode, Mode::RenPy | Mode::Rgss) {
+        if matches!(mode, Mode::RenPy | Mode::Rgss | Mode::Godot) {
             if let Some(lines) = rgss::authenticate(stream, &path).await {
                 exchange(lines, &state, &status, None).await;
                 if mode == Mode::RenPy {

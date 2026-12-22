@@ -72,6 +72,13 @@ fn preview_engines_have_no_bridge() {
     use crate::detector::{EngineKind, UnityBackend};
     assert!(bridge_for(EngineKind::Unity(UnityBackend::Unknown)).is_none());
     assert!(bridge_for(EngineKind::Unreal).is_some());
+    for major in [2, 3, 4, 5] {
+        let bridge = bridge_for(EngineKind::Godot {
+            major,
+            csharp: false,
+        });
+        assert_eq!(bridge.is_some(), matches!(major, 3 | 4));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -125,6 +132,125 @@ fn search_and_watch(
         d.matches == 0 && d.rows.len() == 1 && d.rows[0].id == row.id
     });
     unity_edit("match", &row.id, &row.kind, locked)
+}
+
+/// Runs against a real game exported by `tests/godot/export.sh`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires UNIVERSALCHEATS_GODOT pointing to an exported test game"]
+fn godot_round_trip() {
+    use crate::state::UnityState;
+    use std::time::{Duration, Instant};
+    let _lock = PORT_LOCK.lock().unwrap();
+    let exe = PathBuf::from(std::env::var_os("UNIVERSALCHEATS_GODOT").unwrap());
+    let game = detect(&exe).unwrap();
+    let files = |root: &std::path::Path| {
+        let mut list = walkdir(root);
+        list.sort();
+        list
+    };
+    let before = files(&game.root);
+    let options = LaunchOptions {
+        text: std::env::var("UNIVERSALCHEATS_OPTIONS").unwrap_or_default(),
+        ..Default::default()
+    };
+    let state = SharedState::default();
+    let mut session = launch_and_connect(&game, state.clone(), &options).unwrap();
+    let wait = |what: &str, done: &dyn Fn(&UnityState) -> bool| {
+        let start = Instant::now();
+        while !(session.live() && done(&state.lock().unwrap().unity)) {
+            assert!(
+                start.elapsed() < Duration::from_secs(60) && !session.finished(),
+                "{what}: {} {}",
+                session.status(),
+                serde_json::to_string(&state.lock().unwrap().unity).unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let send = |action: &str, id: &str, kind: &str, value: &str| {
+        session.send(unity_edit(action, id, kind, value)).unwrap()
+    };
+    let has = |data: &UnityState, name: &str, value: &str| {
+        data.rows.iter().any(|r| r.name == name && r.value == value)
+    };
+    let edit = |name: &str, value: &str| {
+        let state = state.lock().unwrap();
+        let row = state.unity.rows.iter().find(|r| r.name == name).unwrap();
+        unity_edit(&row.group, &row.id, &row.kind, value)
+    };
+    send_when_live(&session, "view", "global");
+    wait("autoload values", &|d| {
+        d.scale == 1.
+            && has(d, "gold", "42")
+            && has(d, "ratio", "0.25")
+            && has(d, "alive", "true")
+            && has(d, "title", "勇者")
+            && d.rows
+                .iter()
+                .all(|r| r.group == "global" && r.name != "bag")
+    });
+    for (name, value) in [
+        ("gold", "43"),
+        ("ratio", "0.123456789"),
+        ("alive", "false"),
+        ("title", "春\"\\"),
+    ] {
+        session.send(edit(name, value)).unwrap();
+        wait(name, &|d| has(d, name, value));
+    }
+    send("view", "field", "", "");
+    wait("node values", &|d| {
+        has(d, "hp", "4711") && has(d, "speed", "1.5") && has(d, "gold", "43")
+    });
+    send("class", "play", "", "");
+    wait("class filter", &|d| {
+        d.rows.len() == 3 && d.rows.iter().all(|r| r.class_name == "Player")
+    });
+    session.send(edit("limited", "50")).unwrap();
+    wait("a value the game limits", &|d| has(d, "limited", "10"));
+    send("scale", "", "Float", "20");
+    wait("rejected speed", &|d| {
+        !d.message.is_empty() && d.scale == 1.
+    });
+    send("scale", "", "Float", "2");
+    wait("speed", &|d| d.scale == 2. && d.message.is_empty());
+    let target = search_and_watch(&session, &state, "gold", "43", "99");
+    send("view", "global", "", "");
+    lock_until(
+        &session,
+        &state,
+        [target, unity_edit("scale", "", "Float", "3")],
+        |s| {
+            s.unity
+                .rows
+                .iter()
+                .any(|r| r.name == "held" && r.value.parse::<i32>().unwrap() >= 20)
+        },
+    );
+    session.disconnect().unwrap();
+    // Nothing is left behind, even though the game still runs.
+    assert_eq!(files(&game.root), before);
+    // The test game closes itself once the original speed is back.
+    let start = Instant::now();
+    let mut sys = sysinfo::System::new();
+    while crate::steam::running(&mut sys, game.executable.as_ref().unwrap()) {
+        assert!(start.elapsed() < Duration::from_secs(15), "speed kept");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_when_live(session: &Session, action: &str, id: &str) {
+    let start = std::time::Instant::now();
+    while session.send(unity_edit(action, id, "", "")).is_err() {
+        assert!(
+            start.elapsed().as_secs() < 60 && !session.finished(),
+            "{}",
+            session.status()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -1,7 +1,8 @@
-//! Temporary BepInEx and UE4SS runtimes: download, install, remove.
+//! Temporary BepInEx, UE4SS and Godot files: download, install, remove.
 //!
 //! A manifest in the game root lists every file before the first one is
 //! written, so an interrupted session can always be cleaned up later.
+use super::godot::{OVERRIDE, without_autoload};
 use crate::detector::{EngineKind, Game, UnityBackend};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,9 @@ use std::{
 
 const UNITY_MANIFEST: &str = ".universalcheats-unity-manifest.json";
 const UNREAL_MANIFEST: &str = ".universalcheats-unreal-manifest.json";
+const GODOT_MANIFEST: &str = ".universalcheats-godot-manifest.json";
+/// Added to the name of a game file while ours takes its place.
+const BACKUP: &str = ".universalcheats-backup";
 #[cfg(unix)]
 pub(super) const DOORSTOP_SCRIPT: &str = "run_bepinex.sh";
 
@@ -333,19 +337,24 @@ struct Manifest {
     files: Vec<Entry>,
     /// Directories which did not exist before, parents first.
     dirs: Vec<String>,
+    /// Files of the game which were moved aside.
+    #[serde(default)]
+    backups: Vec<String>,
 }
 
 fn manifest_path(game: &Game) -> PathBuf {
-    game.root.join(if game.engine == EngineKind::Unreal {
-        UNREAL_MANIFEST
-    } else {
-        UNITY_MANIFEST
+    game.root.join(match game.engine {
+        EngineKind::Unreal => UNREAL_MANIFEST,
+        EngineKind::Godot { .. } => GODOT_MANIFEST,
+        _ => UNITY_MANIFEST,
     })
 }
 
 pub(super) fn pending(game: &Game) -> bool {
-    matches!(game.engine, EngineKind::Unity(_) | EngineKind::Unreal)
-        && manifest_path(game).is_file()
+    matches!(
+        game.engine,
+        EngineKind::Unity(_) | EngineKind::Unreal | EngineKind::Godot { .. }
+    ) && manifest_path(game).is_file()
 }
 
 /// True when `relative` was installed by us and not yet cleaned up.
@@ -389,7 +398,7 @@ pub(super) fn recover(game: &Game) -> io::Result<()> {
     }
     if running(game) {
         return Err(io::Error::other(
-            "A temporary loader from an earlier session is still installed. Close the running game first.",
+            "Temporary files from an earlier session are still installed. Close the running game first.",
         ));
     }
     clean(game, None)
@@ -473,10 +482,33 @@ fn clean(game: &Game, session: Option<&str>) -> io::Result<()> {
         let rewritten = file
             .file_name()
             .is_some_and(|n| REWRITTEN.iter().any(|r| n == *r));
-        if file.is_symlink() || !rewritten && hash(&fs::read(&file)?) != entry.sha256 {
+        if file.is_symlink() {
             kept.push(entry.path.clone());
+        } else if !rewritten && hash(&fs::read(&file)?) != entry.sha256 {
+            if entry.path == OVERRIDE {
+                // The game saved newer settings. Keep them, without our entry.
+                match without_autoload(&String::from_utf8_lossy(&fs::read(&file)?)) {
+                    Some(text) => fs::write(&file, text)?,
+                    None => fs::remove_file(&file)?,
+                }
+            } else {
+                kept.push(entry.path.clone());
+            }
         } else if let Err(e) = fs::remove_file(&file) {
             locked = Some(e);
+        }
+    }
+    for path in &manifest.backups {
+        let backup = inside(root, &format!("{path}{BACKUP}"))?;
+        if backup.symlink_metadata().is_err() {
+            continue;
+        }
+        let target = inside(root, path)?;
+        // A file that is still there is a newer version written by the game.
+        if target.symlink_metadata().is_ok() {
+            fs::remove_file(backup)?;
+        } else {
+            fs::rename(backup, target)?;
         }
     }
     if manifest.dirs.iter().any(|dir| dir == "BepInEx")
@@ -608,9 +640,20 @@ impl Installation {
                 )));
             }
         }
+        let mut backups = Vec::new();
         for asset in &assets {
             let target = inside(root, &asset.path)?;
-            if target.symlink_metadata().is_ok() {
+            if asset.path == OVERRIDE && target.is_file() {
+                if inside(root, &format!("{OVERRIDE}{BACKUP}"))?
+                    .symlink_metadata()
+                    .is_ok()
+                {
+                    return Err(io::Error::other(format!(
+                        "Found {OVERRIDE}{BACKUP} without its manifest. Compare it with {OVERRIDE}, then remove or rename it."
+                    )));
+                }
+                backups.push(asset.path.clone());
+            } else if target.symlink_metadata().is_ok() {
                 return Err(io::Error::other(format!(
                     "Will not overwrite {}. Another mod or an incomplete loader is installed. Remove it, or complete its installation.",
                     target.display()
@@ -630,6 +673,7 @@ impl Installation {
                 })
                 .collect(),
             dirs,
+            backups,
         };
         super::injector::publish_new(
             super::injector::stage(&manifest, &serde_json::to_vec_pretty(&record)?)?,
@@ -644,6 +688,12 @@ impl Installation {
         };
         for dir in &record.dirs {
             fs::create_dir(inside(root, dir)?)?;
+        }
+        for path in &record.backups {
+            fs::rename(
+                inside(root, path)?,
+                inside(root, &format!("{path}{BACKUP}"))?,
+            )?;
         }
         for asset in &assets {
             let target = inside(root, &asset.path)?;
@@ -838,6 +888,7 @@ mod tests {
                     sha256: hash(b"x"),
                 }],
                 dirs: Vec::new(),
+                backups: Vec::new(),
             };
             fs::write(manifest_path(&game), serde_json::to_vec(&manifest).unwrap()).unwrap();
             assert!(recover(&game).is_err());

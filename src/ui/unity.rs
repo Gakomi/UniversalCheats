@@ -1,6 +1,7 @@
 use super::{highlight, lock_button, submit};
 use crate::{
     bridges::{Edit, Session},
+    detector::EngineKind,
     state::{GameState, Locks, SharedState, UnityRow},
     translator::Translator,
 };
@@ -63,21 +64,25 @@ impl Inspector {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        unreal: bool,
+        engine: EngineKind,
         session: Option<&Session>,
         state: &SharedState,
         translator: &Translator,
         message: &mut String,
     ) {
+        let unreal = engine == EngineKind::Unreal;
+        let godot = matches!(engine, EngineKind::Godot { .. });
+        let unity = !unreal && !godot;
+        let (globals, inspector) = match engine {
+            EngineKind::Unreal => ("Globals", "Object & Property Inspector"),
+            EngineKind::Godot { .. } => ("Autoloads & Globals", "Node & Property Inspector"),
+            _ => ("PlayerPrefs", "Class & Object Inspector"),
+        };
         ui.horizontal_wrapped(|ui| {
             for (i, title) in [
                 "Speed & TimeScale",
-                if unreal { "Globals" } else { "PlayerPrefs" },
-                if unreal {
-                    "Object & Property Inspector"
-                } else {
-                    "Class & Object Inspector"
-                },
+                globals,
+                inspector,
                 "Search by Value",
                 "Watchlist",
             ]
@@ -92,6 +97,8 @@ impl Inspector {
             self.view = None;
             ui.weak(if unreal {
                 "Connect to an Unreal game to inspect live values."
+            } else if godot {
+                "Connect to a Godot game to inspect live values."
             } else {
                 "Connect to a supported Unity game to inspect live values."
             });
@@ -104,7 +111,7 @@ impl Inspector {
         let mut send = |locks: &mut Locks, edit| *message = submit(session, locks, edit);
         let view = match self.tab {
             0 => "none",
-            1 if unreal => "global",
+            1 if !unity => "global",
             1 => "pref",
             2 => "field",
             SEARCH => "match",
@@ -132,7 +139,7 @@ impl Inspector {
                 lock_button(ui, locks, restore);
                 if ui
                     .add(
-                        egui::Slider::new(&mut scale, (if unreal { 0.05 } else { 0.0 })..=10.0)
+                        egui::Slider::new(&mut scale, (if unity { 0.0 } else { 0.05 })..=10.0)
                             .step_by(0.05),
                     )
                     .changed()
@@ -142,7 +149,7 @@ impl Inspector {
             });
             ui.horizontal_wrapped(|ui| {
                 for speed in [0.0, 0.5, 1.0, 2.0, 4.0] {
-                    if unreal && speed == 0.0 {
+                    if !unity && speed == 0.0 {
                         continue;
                     }
                     if ui.button(format!("{speed}×")).clicked() {
@@ -152,6 +159,8 @@ impl Inspector {
             });
             ui.weak(if unreal {
                 "WorldSettings.TimeDilation · Games may override this value."
+            } else if godot {
+                "Engine.time_scale · Games may override this value or use real time."
             } else {
                 "0× pauses scaled time. Games may override this value or use unscaled time."
             });
@@ -181,7 +190,11 @@ impl Inspector {
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.class)
-                        .hint_text("Part of a class or object name")
+                        .hint_text(if godot {
+                            "Part of a script or node name"
+                        } else {
+                            "Part of a class or object name"
+                        })
                         .char_limit(128),
                 );
                 if ui.button("Find in game").clicked() {
@@ -193,6 +206,8 @@ impl Inspector {
             });
         } else if self.tab == SEARCH {
             self.search(ui, data.matches, data.searching, |edit| send(locks, edit));
+        } else if godot && self.tab == 1 {
+            ui.weak("Script variables of autoloads, the singletons of a Godot game. Many games keep money and progress here.");
         } else if self.tab == 1 {
             ui.weak("PlayerPrefs edits are saved to disk. Back up your game preferences first.");
             ui.horizontal_wrapped(|ui| {
@@ -222,7 +237,7 @@ impl Inspector {
             .rows
             .iter()
             .filter(|row| match self.tab {
-                1 => row.group == if unreal { "global" } else { "pref" },
+                1 => row.group == if unity { "pref" } else { "global" },
                 2 => row.group == "field",
                 SEARCH => row.group == "match",
                 _ => self
