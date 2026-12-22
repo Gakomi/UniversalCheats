@@ -37,9 +37,92 @@ fn protected_games_are_rejected_before_launch_or_install() {
 #[test]
 fn preview_engines_have_no_bridge() {
     use crate::detector::{EngineKind, UnityBackend};
-    for engine in [EngineKind::Unity(UnityBackend::Unknown), EngineKind::Unreal] {
-        assert!(bridge_for(engine).is_none());
+    assert!(bridge_for(EngineKind::Unity(UnityBackend::Unknown)).is_none());
+    assert!(bridge_for(EngineKind::Unreal).is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires lua5.4 and LuaSocket"]
+fn unreal_mock_round_trip() {
+    use std::time::{Duration, Instant};
+    let _lock = PORT_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("Engine/Binaries")).unwrap();
+    fs::create_dir_all(root.join("ue4ss/Mods")).unwrap();
+    fs::write(root.join("ue4ss/UE4SS.dll"), "").unwrap();
+    fs::write(root.join("Mock-Win64-Shipping.exe"), "").unwrap();
+    let game = detect(root).unwrap();
+    let dir = root.join("ue4ss/Mods/UniversalCheatsUEBridge");
+    let restored = root.join("restored");
+    let options = LaunchOptions {
+        wrapped: vec![
+            "lua5.4".into(),
+            PathBuf::from("tests/unreal.lua")
+                .canonicalize()
+                .unwrap()
+                .into(),
+            dir.join("Scripts/main.lua").into(),
+            restored.clone().into(),
+        ],
+        ..Default::default()
+    };
+    let state = SharedState::default();
+    let mut session = launch_and_connect(&game, state.clone(), &options).unwrap();
+    let start = Instant::now();
+    let mut sent = false;
+    loop {
+        assert!(
+            !session.finished() && start.elapsed() < Duration::from_secs(8),
+            "{}",
+            session.status()
+        );
+        if session.live() {
+            let snapshot = state.lock().unwrap();
+            let data = &snapshot.unity;
+            assert!(data.message.is_empty(), "{}", data.message);
+            let send = |action: &str, id: &str, kind: &str, value: &str| {
+                session
+                    .send(Edit::Unity {
+                        action: action.into(),
+                        id: id.into(),
+                        kind: kind.into(),
+                        value: value.into(),
+                    })
+                    .unwrap()
+            };
+            if data.rows.len() == 2 && !sent {
+                send("lookup", "Inventory", "", "");
+            } else if data.rows.len() == 3 && !sent {
+                send("scale", "", "Float", "2");
+                for row in &data.rows {
+                    let value = match row.name.as_str() {
+                        "金" => "42",
+                        "alive" => "false",
+                        "weight" => "2.75",
+                        _ => panic!(),
+                    };
+                    send(&row.group, &row.id, &row.kind, value);
+                }
+                sent = true;
+            } else if sent
+                && data.scale == 2.
+                && ["42", "false", "2.75"]
+                    .iter()
+                    .all(|v| data.rows.iter().any(|r| r.value == *v))
+            {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
     }
+    session.disconnect().unwrap();
+    assert!(!dir.exists());
+    while !restored.exists() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(restored.exists());
 }
 
 #[cfg(target_os = "linux")]

@@ -1,4 +1,4 @@
-use super::{injector, launcher, mv_mz, renpy, rgss, unity};
+use super::{injector, launcher, mv_mz, renpy, rgss, unity, unreal};
 use crate::{
     detector::Game,
     state::{GameState, SharedState},
@@ -54,6 +54,7 @@ pub enum Edit {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
+    #[serde(alias = "unreal")]
     Unity,
     Overlay,
     Snapshot,
@@ -64,6 +65,7 @@ enum Kind {
 // Decode directly through serde_json so numeric map keys use its JSON key parser.
 #[derive(Deserialize)]
 struct Incoming {
+    #[serde(alias = "unreal")]
     unity: Option<crate::state::UnityState>,
     #[serde(rename = "type")]
     kind: Kind,
@@ -133,6 +135,7 @@ impl Drop for Session {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
+    Unreal,
     Unity,
     Plugins,
     Rgss,
@@ -140,6 +143,7 @@ pub(super) enum Mode {
 }
 
 enum Installation {
+    Unreal(unreal::Installation),
     Unity(unity::Installation),
     RenPy(renpy::Installation),
     Plugins(injector::Installation),
@@ -150,6 +154,7 @@ impl Installation {
     fn restore(&mut self) -> io::Result<()> {
         match self {
             Self::Unity(files) => files.restore(),
+            Self::Unreal(files) => files.restore(),
             Self::RenPy(files) => files.restore(),
             Self::Plugins(files) => files.restore(),
             Self::Ruby(files) => files.restore(),
@@ -191,6 +196,11 @@ pub(super) fn launch_and_connect(
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     );
     let mut installation = match mode {
+        Mode::Unreal => {
+            #[cfg(not(target_os = "android"))]
+            command.env("UNIVERSALCHEATS_SESSION", &path);
+            Installation::Unreal(unreal::Installation::install(game)?)
+        }
         Mode::Unity => {
             #[cfg(not(target_os = "android"))]
             command.env("UNIVERSALCHEATS_SESSION", &path);
@@ -288,9 +298,12 @@ async fn serve(
 ) -> io::Result<String> {
     loop {
         let (stream, _) = listener.accept().await?;
-        if matches!(mode, Mode::RenPy | Mode::Rgss) {
+        if matches!(mode, Mode::RenPy | Mode::Rgss | Mode::Unreal) {
             if let Some(lines) = rgss::authenticate(stream, &path).await {
                 exchange(lines, &state, &status).await;
+                if mode == Mode::Unreal {
+                    return Ok("Unreal disconnected.".into());
+                }
                 if mode == Mode::RenPy {
                     return Ok("Ren'Py disconnected.".into());
                 }

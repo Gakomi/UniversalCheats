@@ -1,4 +1,4 @@
-# UniversalCheats — Session 3
+# UniversalCheats — Session 4 · v0.1.0
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -36,7 +36,27 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   Close the game before manual recovery; conflicting edits are preserved
   as `.before-recovery`.
 - Unity Mono and IL2CPP have desktop BepInEx plugins. Unknown Unity
-  backends and Unreal (Session 4) remain detection-only.
+  backends remain detection-only. Unreal supports UE4SS on desktop.
+
+## Unreal Engine 4/5
+
+- Detect a unique `*-Win64-Shipping.exe` in the root or a project's
+  `Binaries/Win64` folder. An explicit shipping selection takes priority.
+  Keep the full game root for anti-cheat scanning.
+- `src/bridges/unreal.rs` requires existing UE4SS and a Lua runtime with
+  LuaSocket `socket.core`. Only `Mods/UniversalCheatsUEBridge/` is staged.
+  No loader, DLL proxy or Wine override is installed. Cleanup checks the
+  directory structure and both files. Recovery accepts only a complete,
+  unchanged copy from this build after checking for a running game.
+- `bridges_src/unreal/Scripts/main.lua` authenticates with the inherited
+  session path over loopback TCP. Direct launch or `--wrap` is required.
+  The async loop schedules UE4SS reflection on the game thread. The UI
+  reuses Unity's scalar row and edit schema with Unreal snapshot aliases.
+  Globals are `GameInstance` properties. Object scans include controllers,
+  characters and one optional user class. Time dilation is conditionally
+  restored on disconnect. Property edits can persist in saves.
+- The Linux LuaSocket integration uses mock UE4SS objects. Actual UE4SS
+  Lua module loading, game-thread scheduling and Proton need runtime tests.
 
 ## Unity
 
@@ -121,6 +141,9 @@ dotnet build bridges_src/unity -c Release
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo build --release --locked
+# Optional Unreal round trip (Linux, Lua 5.4 and LuaSocket):
+cargo test --locked unreal_mock_round_trip -- --ignored
 # Optional JavaScript mock game (Node.js 22+ on Linux):
 cargo test --locked bridges::tests::end_to_end -- --ignored
 # Optional live Ren'Py test (Linux display, verified with SDK 8.3.7):

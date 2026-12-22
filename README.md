@@ -3,21 +3,32 @@
 
 # UniversalCheats
 
-Live trainer and overlay for RPG Maker, Ren'Py and Unity games on Linux, Steam Deck and Windows. Experimental Android support covers RPG Maker and Ren'Py. Includes live search, CJK fonts and optional English translation.
+Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Experimental Android support covers RPG Maker and Ren'Py. Includes live search, CJK fonts and optional English translation.
 
 ## Engine support
 
-| Engine | Session 1 support |
+| Engine | v0.1.0 compatibility |
 | --- | --- |
-| RPG Maker XP, VX, VX Ace | Reversible RGSS bridge for accessible scripts |
-| RPG Maker MV, MZ | Reversible JavaScript bridge for unpacked games |
+| RPG Maker | XP/VX/VX Ace with accessible RGSS scripts; MV/MZ with unpacked JavaScript |
 | Ren'Py | Live store variables, boolean flags and watchlist |
 | Unity | Experimental Mono and IL2CPP inspector for existing desktop BepInEx installations |
-| Unreal 4/5 | Detection and preview tabs for actors and properties |
+| Unreal Engine 4/5 | Experimental Win64 shipping builds with existing UE4SS and LuaSocket |
 
 Select the game folder or executable, or choose a detected Steam game. Back up your game and saves first. After an interrupted RPG Maker session, close the game before using **Restore Clean Backup**.
 
 UniversalCheats checks the game directory for anti-cheat markers including EasyAntiCheat, BattlEye, ACE and Vanguard. A match or unreadable directory blocks bridge installation. The scan cannot certify offline play or detect every protection system. It skips linked subdirectories and cannot see system-wide services. If unsure, do not launch.
+
+## Unreal Engine 4/5 (desktop)
+
+Select the game root or `Project/Binaries/Win64/Project-Win64-Shipping.exe`. Select the specific shipping executable if several exist. **Launch & Connect** requires a working UE4SS installation with `UE4SS.dll` and `Mods/` beside the shipping executable or under `ue4ss/`. Its Lua runtime must support `require("socket.core")` from LuaSocket. This module is not bundled. If the trainer stays at **Waiting for game**, check the UE4SS log for a missing module.
+
+Use direct launch or Steam launch options `"/absolute/path/to/universal_cheats" --wrap %command%`. On Linux and Steam Deck, the game must already load UE4SS through its Wine or Proton environment. UniversalCheats leaves loader files and Wine settings unchanged.
+
+- **Speed & TimeScale** edits `WorldSettings.TimeDilation` from 0.05× to 10×. On disconnect the mod restores the original value if the game still uses the trainer setting.
+- **Globals** lists `GameInstance` properties. **Object & Property Inspector** scans `PlayerController` and `Character`. Enter a short class name and choose **Find class** to add another class. Search and edit integer, float and boolean properties. Scans are limited to 128 objects and snapshots to 4,096 properties.
+- **Watchlist** follows selected properties during the session. Scene changes can invalidate objects. Disconnecting leaves property edits in place; games may save those changes.
+
+The temporary `Mods/UniversalCheatsUEBridge/` directory is removed on exit or disconnect. After a crash, close the game and reconnect to recover an unchanged copy from the same build. If the directory has changed, inspect it manually. The Lua bridge has been tested with simulated UE4SS objects. Real game compatibility is unverified.
 
 ## Unity (desktop)
 
@@ -51,7 +62,7 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
   - Automatically hides the trainer window when the game connects so the game keeps fullscreen focus.
   - Toggle the overlay open/closed with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers.
   - Navigate the UI with a controller (D-pad Up/Down to cycle controls, Left/Right to adjust values, A/Start to activate, B to cancel, Y for backspace, X for the built-in on-screen keyboard, triggers for Arrow Up/Down, bumpers to scroll).
-- **Search, CJK fonts & 100% offline translation:**
+- **Search, CJK fonts & offline translation:**
   - Per-tab case-insensitive search (including `#42` exact ID match and **Hide Empty / Unnamed**).
   - Automatic system/bundled CJK font rendering (GNU Unifont fallback).
   - Self-contained two-layer offline English translation engine with zero external APIs or rate limits:
@@ -104,8 +115,8 @@ cargo build --release --locked
 2. Click **Browse…** and select the `universal_cheats` (Linux) or `universal_cheats.exe` (Windows) binary.
 3. Click **Add Selected Programs**.
 4. Launch **UniversalCheats** from your Steam Library.
-5. Pick your RPG Maker or Ren'Py game from **Detected Steam Games** (or use **Select Game** / **Select Folder** for non-Steam games).
-6. Keep **Launch via Steam for Achievements** checked and click **Launch & Connect**.
+5. Pick a game from **Detected Steam Games** or use **Select Game** / **Select Folder**.
+6. Click **Launch & Connect**. RPG Maker and Ren'Py can use **Launch via Steam for Achievements**. For Unity and Unreal, use direct launch or the Steam wrapper described above.
 7. Once the game connects, the trainer hides automatically. Press **`PageUp`** (or **`View/Select + A`**) to toggle the overlay on top of the game.
 
 ### Steam Deck (Gaming Mode)
@@ -119,7 +130,7 @@ cargo build --release --locked
 4. Do **not** force a Proton compatibility tool on `UniversalCheats` itself—it is a native Linux binary.
 5. Return to **Gaming Mode**, find **UniversalCheats** in your Library under **Non-Steam**, and launch it.
 6. Use the D-pad and **A** to select your game from **Detected Steam Games** and click **Launch & Connect**.
-   - Steam launches the game natively using the game's own Proton/compatibility settings so achievements and playtime work normally.
+   - To use the game's Steam compatibility settings with Unity or Unreal, set the game's launch options to `"/home/deck/Applications/universal_cheats" --wrap %command%` and launch the game from its own Steam entry.
 7. Toggle the overlay anytime with **`View + A`** or **`L1 + R1 + View`**.
 8. Use **Resume Game / Hide Overlay** (or press the combo again) to return cleanly to the game.
 

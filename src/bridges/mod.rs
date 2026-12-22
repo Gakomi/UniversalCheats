@@ -7,7 +7,9 @@ mod rgss;
 mod rpgm;
 mod session;
 mod unity;
+mod unreal;
 pub use unity::availability as unity_availability;
+pub use unreal::availability as unreal_availability;
 
 use crate::{
     detector::{self, EngineKind, Game},
@@ -33,7 +35,8 @@ fn bridge_for(engine: EngineKind) -> Option<&'static dyn Bridge> {
     match engine {
         EngineKind::RpgMaker(_) => Some(&rpgm::RpgMaker),
         EngineKind::RenPy => Some(&renpy::RenPy),
-        EngineKind::Unity(detector::UnityBackend::Unknown) | EngineKind::Unreal => None,
+        EngineKind::Unity(detector::UnityBackend::Unknown) => None,
+        EngineKind::Unreal => Some(&unreal::Unreal),
         EngineKind::Unity(_) => Some(&unity::Unity),
     }
 }

@@ -53,6 +53,7 @@ impl EngineKind {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Scripts {
+    Unreal,
     Unity,
     RenPy(PathBuf),
     Unavailable,
@@ -210,7 +211,7 @@ fn identify(root: &Path) -> Option<(Engine, Scripts)> {
     None
 }
 
-fn entries(dir: &Path) -> impl Iterator<Item = PathBuf> {
+fn entries(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -264,6 +265,17 @@ fn identify_other(root: &Path) -> Option<EngineKind> {
         return Some(EngineKind::Unreal);
     }
     None
+}
+
+fn shipping(root: &Path) -> Option<PathBuf> {
+    let mut candidates = entries(root)
+        .flat_map(|p| {
+            let nested = resolve(&p, "Binaries/Win64");
+            std::iter::once(p).chain(entries(&nested))
+        })
+        .filter(|p| suffix(p, "-win64-shipping.exe") && p.is_file());
+    let exe = candidates.next()?;
+    candidates.next().is_none().then_some(exe)
 }
 
 pub const BLOCKED: &str =
@@ -360,6 +372,14 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
             EngineKind::Unity(UnityBackend::Mono | UnityBackend::Il2Cpp)
         ) {
             Scripts::Unity
+        } else if engine == EngineKind::Unreal {
+            if !executable
+                .as_ref()
+                .is_some_and(|p| suffix(p, "-win64-shipping.exe"))
+            {
+                executable = shipping(&root);
+            }
+            Scripts::Unreal
         } else {
             Scripts::Unavailable
         };
@@ -474,6 +494,11 @@ mod tests {
                     EngineKind::Unity(UnityBackend::Mono | UnityBackend::Il2Cpp)
                 ) {
                     assert_eq!(game.scripts, Scripts::Unity);
+                } else if engine == EngineKind::Unreal {
+                    assert_eq!(game.scripts, Scripts::Unreal);
+                    if marker.ends_with(".exe") {
+                        assert_eq!(game.executable.as_ref(), Some(&exe));
+                    }
                 } else {
                     assert_eq!(game.scripts, Scripts::Unavailable);
                 }

@@ -43,6 +43,7 @@ impl Inspector {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
+        unreal: bool,
         session: Option<&Session>,
         state: &SharedState,
         translator: &Translator,
@@ -51,8 +52,12 @@ impl Inspector {
         ui.horizontal_wrapped(|ui| {
             for (i, title) in [
                 "Speed & TimeScale",
-                "PlayerPrefs",
-                "Class & Object Inspector",
+                if unreal { "Globals" } else { "PlayerPrefs" },
+                if unreal {
+                    "Object & Property Inspector"
+                } else {
+                    "Class & Object Inspector"
+                },
                 "Watchlist",
             ]
             .into_iter()
@@ -63,7 +68,11 @@ impl Inspector {
         });
         ui.separator();
         let Some(session) = session.filter(|s| s.live()) else {
-            ui.weak("Connect to a supported Unity game with BepInEx to inspect live values.");
+            ui.weak(if unreal {
+                "Connect with UE4SS and LuaSocket to inspect live values."
+            } else {
+                "Connect to a supported Unity game with BepInEx to inspect live values."
+            });
             return;
         };
         let mut send = |edit| *message = session.send(edit).err().unwrap_or_default();
@@ -76,22 +85,46 @@ impl Inspector {
             ui.heading(format!("Time scale · {:.2}×", data.scale));
             let mut scale = data.scale;
             if ui
-                .add(egui::Slider::new(&mut scale, 0.0..=10.0).step_by(0.05))
+                .add(
+                    egui::Slider::new(&mut scale, (if unreal { 0.05 } else { 0.0 })..=10.0)
+                        .step_by(0.05),
+                )
                 .changed()
             {
                 send(command("scale", "", "Float", scale.to_string()));
             }
             ui.horizontal_wrapped(|ui| {
                 for speed in [0.0, 0.5, 1.0, 2.0, 4.0] {
+                    if unreal && speed == 0.0 {
+                        continue;
+                    }
                     if ui.button(format!("{speed}×")).clicked() {
                         send(command("scale", "", "Float", speed.to_string()));
                     }
                 }
             });
-            ui.weak("0× pauses scaled time. Games may override this value or use unscaled time.");
+            ui.weak(if unreal {
+                "WorldSettings.TimeDilation · Games may override this value."
+            } else {
+                "0× pauses scaled time. Games may override this value or use unscaled time."
+            });
             return;
         }
-        if self.tab == 1 {
+        if unreal && self.tab == 1 {
+            ui.weak("GameInstance · Live integer, float and boolean properties");
+        } else if unreal && self.tab == 2 {
+            ui.weak("PlayerController, Character and one additional class");
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.lookup)
+                        .hint_text("Short class name")
+                        .char_limit(128),
+                );
+                if ui.button("Find class").clicked() && !self.lookup.trim().is_empty() {
+                    send(command("lookup", self.lookup.trim(), "", String::new()));
+                }
+            });
+        } else if self.tab == 1 {
             ui.weak("PlayerPrefs edits are saved to disk. Back up your game preferences first.");
             ui.horizontal_wrapped(|ui| {
                 ui.add(
@@ -120,7 +153,7 @@ impl Inspector {
             .rows
             .iter()
             .filter(|row| match self.tab {
-                1 => row.group == "pref",
+                1 => row.group == if unreal { "global" } else { "pref" },
                 2 => row.group == "field",
                 _ => self.watched.contains(&(row.group.clone(), row.id.clone())),
             })

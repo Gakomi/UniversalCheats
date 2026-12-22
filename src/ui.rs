@@ -106,7 +106,6 @@ pub struct Trainer {
     state: SharedState,
     game: Option<Game>,
     tab: Tab,
-    preview_tab: usize,
     renpy: renpy::Inspector,
     unity: unity::Inspector,
     message: String,
@@ -154,7 +153,6 @@ impl Trainer {
             state,
             game: None,
             tab: Tab::Party,
-            preview_tab: 0,
             renpy: Default::default(),
             unity: Default::default(),
             message: String::new(),
@@ -223,7 +221,8 @@ impl Trainer {
             Ok(game) => {
                 #[cfg(not(target_os = "android"))]
                 {
-                    let folder = path.is_dir() && !matches!(game.engine, EngineKind::Unity(_));
+                    let folder = path.is_dir()
+                        && !matches!(game.engine, EngineKind::Unity(_) | EngineKind::Unreal);
                     self.options.steam_id = self
                         .steam
                         .iter()
@@ -231,9 +230,13 @@ impl Trainer {
                         .map(|app| app.id);
                 }
                 self.filters = Default::default();
-                self.preview_tab = 0;
                 self.renpy = Default::default();
                 self.unity = Default::default();
+                if matches!(game.scripts, Scripts::Unreal) && !game.has_anticheat {
+                    self.unity.problem = bridges::unreal_availability(&game)
+                        .err()
+                        .map(|e| e.to_string());
+                }
                 if matches!(game.scripts, Scripts::Unity) && !game.has_anticheat {
                     self.unity.problem = bridges::unity_availability(&game)
                         .err()
@@ -328,7 +331,10 @@ impl Trainer {
                 self.game.as_ref().is_some_and(|g| {
                     g.root == a.root
                         && !g.has_anticheat
-                        && !matches!(g.scripts, Scripts::Unavailable | Scripts::Unity)
+                        && !matches!(
+                            g.scripts,
+                            Scripts::Unavailable | Scripts::Unity | Scripts::Unreal
+                        )
                 })
             }) {
                 let mut enabled = self.options.steam_id.is_some();
@@ -385,7 +391,7 @@ impl Trainer {
                         Scripts::Plugins { .. } | Scripts::Html(_) => true,
                         Scripts::Rgss(path) => path.is_file(),
                         Scripts::RenPy(dir) => dir.is_dir(),
-                        Scripts::Unity => self.unity.problem.is_none(),
+                        Scripts::Unity | Scripts::Unreal => self.unity.problem.is_none(),
                         Scripts::Packed(_) | Scripts::Unavailable => false,
                     }
             });
@@ -473,9 +479,11 @@ impl Trainer {
             }
             match &game.scripts {
                 Scripts::Unavailable => (),
-                Scripts::Unity => {
+                Scripts::Unity | Scripts::Unreal => {
                     if let Some(reason) = &self.unity.problem {
                         status_banner(ui, reason);
+                    } else if game.engine == EngineKind::Unreal {
+                        ui.label("Existing UE4SS + LuaSocket · Temporary Lua mod · Direct launch or Steam --wrap");
                     } else {
                         ui.label("Existing BepInEx · Temporary inspector plugin · Direct launch or Steam --wrap");
                     }
@@ -585,8 +593,8 @@ impl Trainer {
 
     fn editor(&mut self, ui: &mut Ui) {
         let Some(game) = &self.game else { return };
-        let preview = match game.engine {
-            EngineKind::RpgMaker(_) => None,
+        match game.engine {
+            EngineKind::RpgMaker(_) => (),
             EngineKind::RenPy => {
                 return self.renpy.show(
                     ui,
@@ -596,30 +604,16 @@ impl Trainer {
                     &mut self.message,
                 );
             }
-            EngineKind::Unity(_) => {
+            EngineKind::Unity(_) | EngineKind::Unreal => {
                 return self.unity.show(
                     ui,
+                    game.engine == EngineKind::Unreal,
                     self.session.as_ref(),
                     &self.state,
                     &self.translator,
                     &mut self.message,
                 );
             }
-            EngineKind::Unreal => Some((["Actors", "Properties"], 4)),
-        };
-        if let Some((tabs, session)) = preview {
-            ui.horizontal_wrapped(|ui| {
-                for (i, title) in tabs.iter().enumerate() {
-                    ui.selectable_value(&mut self.preview_tab, i, *title);
-                }
-            });
-            ui.separator();
-            ui.weak(format!(
-                "{} · {} inspection is planned for Session {session}.",
-                game.engine.label(),
-                tabs[self.preview_tab]
-            ));
-            return;
         }
         ui.horizontal_wrapped(|ui| {
             for (tab, title) in [
