@@ -81,7 +81,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-arm64
-      - name: Select preinstalled Android SDK and install cargo-apk
+      - name: Select preinstalled Android SDK
         run: |
           sdk="$RUNNER_TEMP/sdk"
           mkdir -p "$sdk"/{platforms,build-tools,ndk}
@@ -91,7 +91,6 @@ jobs:
           done
           echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
-          cargo install cargo-apk --version 0.10.0 --locked
       - name: Build and verify signed APK
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -109,7 +108,7 @@ jobs:
               -storepass:env CARGO_APK_RELEASE_KEYSTORE_PASSWORD -alias android \
               -keyalg RSA -dname CN=UniversalCheats -validity 10000
           fi
-          cargo apk build --release --lib
+          bash android/build.sh
           git diff --exit-code Cargo.lock
           cp target/release/apk/universal_cheats.apk universal_cheats-android-arm64.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify universal_cheats-android-arm64.apk

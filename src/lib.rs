@@ -84,6 +84,7 @@ fn android_main(app: android_activity::AndroidApp) {
         return;
     };
     let _ = APP_DATA.set(dir);
+    android_ui::ACTIVITY.with_borrow_mut(|a| *a = Some(app.clone()));
     let _ = run(app);
 }
 

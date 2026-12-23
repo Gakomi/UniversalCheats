@@ -432,6 +432,10 @@ impl Trainer {
                 {
                     self.protons = bridges::proton_scripts(&game);
                 }
+                #[cfg(target_os = "android")]
+                if let Some(exe) = &game.executable {
+                    self.mobile.select(exe);
+                }
                 self.game = Some(game);
                 self.message.clear();
                 *self.state.lock().unwrap() = Default::default();
@@ -465,7 +469,7 @@ impl Trainer {
 
     #[cfg(target_os = "android")]
     fn picker(&mut self, ui: &mut Ui) {
-        let selected = self.mobile.picker(ui, &mut self.options.handoff);
+        let selected = self.mobile.picker(ui);
         self.select(selected);
     }
 
@@ -603,9 +607,24 @@ impl Trainer {
                 )
                 .clicked()
             {
+                #[cfg(target_os = "android")]
+                self.mobile.begin();
+                #[cfg(not(target_os = "android"))]
                 self.launch();
             }
         });
+        #[cfg(target_os = "android")]
+        if self.session.is_none() && self.mobile.flow(ui.ctx(), &mut self.options.handoff) {
+            if self
+                .game
+                .as_ref()
+                .is_some_and(|game| game.executable.is_some())
+            {
+                self.launch();
+            } else {
+                self.message = "Select the game executable first.".into();
+            }
+        }
         #[cfg(not(target_os = "android"))]
         if let Some(download) = &self.download {
             ui.horizontal_wrapped(|ui| {
@@ -643,6 +662,12 @@ impl Trainer {
         self.message = match bridges::launch_and_connect(game, self.state.clone(), &self.options) {
             Ok(session) => {
                 self.session = Some(session);
+                #[cfg(target_os = "android")]
+                if let Err(error) = self.mobile.launch(game.executable.as_deref().unwrap()) {
+                    self.disconnect();
+                    self.message = format!("{error}\n{}", self.message);
+                    return;
+                }
                 self.quick.restore_locks(&self.state);
                 String::new()
             }
@@ -839,7 +864,7 @@ impl Trainer {
     fn ready(&self) -> bool {
         #[cfg(target_os = "android")]
         {
-            true
+            self.mobile.available()
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -856,6 +881,8 @@ impl Trainer {
             self.quick.remember_locks(&self.state);
         }
         if let Some(mut session) = self.session.take() {
+            #[cfg(target_os = "android")]
+            self.mobile.disconnect();
             self.message = session.disconnect().unwrap_or_else(|e| e.to_string());
             eprintln!("{}", self.message);
             self.message

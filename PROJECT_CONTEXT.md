@@ -357,8 +357,10 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   normalizer repairs, local model inference and translation cache. Each
   language model needs an initial download.
 - Android ARM64 (Android 11+) uses shared storage for writable game files.
-  `android_proton.rs` and `android_ui.rs` validate, store and export runner
-  packages. GameNative or Winlator manages the container and runs the game.
+  `android_proton.rs` and `android_ui.rs` verify, unpack and stage pinned WCPs.
+  `android/build.sh` packages the Rust library with `TrainerActivity` (runtime
+  intents and permissions) and `BridgeService` (notification and wake lock).
+  GameNative or Winlator manages the container and runs the game.
   Test app switching, background lifetime and file restoration on a device.
 - `.github/workflows/release.yml` builds Linux, Windows and Android artifacts
   for release tags. See the README for APK signing and installation.

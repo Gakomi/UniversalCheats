@@ -2,11 +2,74 @@ use crate::{android_proton as proton, bridges::Session};
 use eframe::egui::{self, Ui};
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
 const ROOT: &str = "/storage/emulated/0";
+const RUNTIMES: [(&str, &str); 3] = [
+    ("GameNative", "app.gamenative"),
+    ("Winlator", "com.winlator"),
+    ("Winlator Cmod", "com.winlator.cmod"),
+];
+
+thread_local! {
+    pub static ACTIVITY: std::cell::RefCell<Option<android_activity::AndroidApp>> = const { std::cell::RefCell::new(None) };
+}
+
+fn dispatch(action: &str, pkg: &str, target: &str) -> i32 {
+    use jni::{
+        JavaVM, jni_sig, jni_str,
+        objects::{JObject, JValue},
+    };
+    let result = JavaVM::singleton().and_then(|vm| {
+        vm.with_local_frame(8, |env| {
+            ACTIVITY.with_borrow(|app| {
+                let Some(app) = app else { return Ok(-1) };
+                // AndroidApp owns the Activity reference throughout this JNI frame.
+                let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr().cast()) };
+                let args = [
+                    env.new_string(action)?,
+                    env.new_string(pkg)?,
+                    env.new_string(target)?,
+                ];
+                env.call_method(
+                    &activity,
+                    jni_str!("dispatch"),
+                    jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"),
+                    &args.each_ref().map(|s| JValue::Object(s)),
+                )?
+                .i()
+            })
+        })
+    });
+    result.unwrap_or_else(|e| {
+        eprintln!("Android {action}: {e}");
+        -1
+    })
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Mapping {
+    runtime: usize,
+    target: String,
+    existing: bool,
+}
+
+#[derive(PartialEq, Default)]
+enum Step {
+    #[default]
+    Idle,
+    Checking,
+    Choose,
+    Install,
+    Staged,
+    Ready,
+}
 
 fn runners() -> PathBuf {
     crate::APP_DATA.get().unwrap().join("runners")
@@ -20,8 +83,10 @@ fn scan() -> Vec<PathBuf> {
         "Winlator",
         "Android/data/app.gamenative/files",
         "Android/data/com.winlator/files",
+        "Android/data/com.winlator.cmod/files",
         "Android/media/app.gamenative",
         "Android/media/com.winlator",
+        "Android/media/com.winlator.cmod",
     ] {
         roots.push(Path::new(ROOT).join(sub));
     }
@@ -39,6 +104,11 @@ pub struct Mobile {
     status: String,
     hidden: bool,
     toggle: bool,
+    progress: Arc<AtomicU8>,
+    step: Step,
+    mapping: Mapping,
+    config: PathBuf,
+    shortcut: Option<tempfile::NamedTempFile>,
 }
 
 impl Default for Mobile {
@@ -52,6 +122,11 @@ impl Default for Mobile {
             status: String::new(),
             hidden: false,
             toggle: false,
+            progress: Default::default(),
+            step: Step::Idle,
+            mapping: Default::default(),
+            config: Default::default(),
+            shortcut: None,
         };
         this.start(|| Ok(None));
         this
@@ -59,7 +134,201 @@ impl Default for Mobile {
 }
 
 impl Mobile {
+    pub fn select(&mut self, exe: &Path) {
+        use sha2::{Digest, Sha256};
+        self.step = Step::Idle;
+        self.selected = None;
+        dispatch("notifications", "", "");
+        let key: String = Sha256::digest(exe.as_os_str().as_encoded_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        self.config = runners().join(format!("{key}.json"));
+        self.mapping = std::fs::read(&self.config)
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Mapping>(&data).ok())
+            .filter(|m| m.runtime < RUNTIMES.len())
+            .unwrap_or_else(|| Mapping {
+                runtime: RUNTIMES
+                    .iter()
+                    .position(|(_, pkg)| dispatch("installed", pkg, "") == 1)
+                    .unwrap_or_default(),
+                ..Default::default()
+            });
+    }
+
+    fn files(&mut self) -> bool {
+        match dispatch("files", "", "") {
+            1 => return true,
+            0 => self.status = "Grant All files access, then try again.".into(),
+            _ => self.status = "Enable All files access in Android Settings.".into(),
+        }
+        false
+    }
+
+    pub fn available(&self) -> bool {
+        self.worker.is_none() && self.step == Step::Idle
+    }
+
+    pub fn begin(&mut self) {
+        if !self.files() {
+            return;
+        }
+        let (_, pkg) = RUNTIMES[self.mapping.runtime];
+        if (self.mapping.existing || !self.mapping.target.trim().is_empty())
+            && dispatch("installed", pkg, "") == 1
+        {
+            self.step = Step::Ready;
+            return;
+        }
+        self.step = Step::Checking;
+        let selected = self.selected.clone();
+        let win = self.mapping.runtime != 0;
+        self.start(move || {
+            let runner = if let Some(p) = selected {
+                proton::check(&p)?;
+                Some(p)
+            } else {
+                scan().into_iter().find(|p| {
+                    if p.is_dir() {
+                        return !p.starts_with(runners())
+                            && p.to_string_lossy().to_ascii_lowercase().contains(if win {
+                                "winlator"
+                            } else {
+                                "gamenative"
+                            })
+                            && proton::installed(p);
+                    }
+                    p.starts_with(runners())
+                        && p.extension().is_some_and(|e| (e == "xz") == win)
+                        && proton::check(p).is_ok()
+                })
+            };
+            if let Some(p) = &runner
+                && proton::package(p)
+            {
+                proton::export(p, &Path::new(ROOT).join("Download"))?;
+            }
+            Ok(runner)
+        });
+    }
+
+    pub fn disconnect(&mut self) {
+        dispatch("stop", "", "");
+        self.shortcut = None;
+    }
+
+    pub fn launch(&mut self, exe: &Path) -> Result<(), String> {
+        let pkg = RUNTIMES[self.mapping.runtime].1;
+        let mut target = self.mapping.target.trim().to_owned();
+        if self.mapping.runtime == 2 && !target.is_empty() && !target.contains(':') {
+            if !target.parse::<i32>().is_ok_and(|n| n > 0) {
+                return Err("Enter a positive Cmod container ID".into());
+            }
+            let shortcut = proton::shortcut(&Path::new(ROOT).join("Download"), exe)
+                .map_err(|e| e.to_string())?;
+            target = format!("{target}:{}", shortcut.path().display());
+            self.shortcut = Some(shortcut);
+        }
+        if dispatch("launch", pkg, &target) < 0 {
+            return Err(
+                "Runtime launch failed. Check the game ID or shortcut and runtime version.".into(),
+            );
+        }
+        if let Ok(data) = serde_json::to_vec(&self.mapping) {
+            let _ = std::fs::create_dir_all(runners());
+            let _ = std::fs::write(&self.config, data);
+        }
+        Ok(())
+    }
+
+    fn provision(&mut self, source: PathBuf, download: bool) {
+        if !self.files() {
+            return;
+        }
+        self.step = Step::Idle;
+        let progress = self.progress.clone();
+        self.start(move || {
+            let path = proton::import(&runners(), &source, download, &progress)?;
+            proton::export(&path, &Path::new(ROOT).join("Download"))?;
+            progress.store(100, Ordering::Relaxed);
+            Ok(Some(path))
+        })
+    }
+
+    pub fn flow(&mut self, ctx: &egui::Context, handoff: &mut String) -> bool {
+        let (label, pkg) = RUNTIMES[self.mapping.runtime];
+        if self.step == Step::Ready {
+            if dispatch("installed", pkg, "") == 1 {
+                self.step = Step::Idle;
+                if !self.files() {
+                    return false;
+                }
+                *handoff = if self.mapping.target.trim().is_empty() {
+                    format!("Opening {label}. Start the selected game in your container.")
+                } else {
+                    format!("Launching {} in {label}…", self.mapping.target)
+                };
+                return true;
+            }
+            self.step = Step::Install;
+        }
+        if matches!(self.step, Step::Idle | Step::Checking) {
+            return false;
+        }
+        egui::Modal::new("runner setup".into()).show(ctx, |ui| {
+            ui.set_max_width(320.);
+            if self.step == Step::Choose {
+                ui.heading("Choose a Proton version");
+                ui.label(format!(
+                    "{label} • arm64ec recommended for compatible Snapdragon / Adreno devices."
+                ));
+                let win = self.mapping.runtime != 0;
+                for pkg in proton::PACKAGES
+                    .iter()
+                    .filter(|p| p.name.ends_with(".xz") == win)
+                {
+                    if ui.button(pkg.name).clicked() {
+                        self.provision(pkg.name.into(), true);
+                    }
+                }
+                if ui.button("Use existing container").clicked() {
+                    self.mapping.existing = true;
+                    self.step = if self.config.as_os_str().is_empty() {
+                        Step::Idle
+                    } else {
+                        Step::Ready
+                    };
+                }
+            } else {
+                ui.heading(format!("Set up {label}"));
+                if self.step == Step::Staged {
+                    ui.label(&self.status);
+                    ui.label("Import and activate this package in the runtime if needed.");
+                }
+                let installed = dispatch("installed", pkg, "") == 1;
+                let verb = if installed { "Open" } else { "Install" };
+                if ui.button(format!("{verb} {label}")).clicked() && dispatch("open", pkg, "") < 0 {
+                    self.status = "Could not open runtime or browser".into();
+                }
+                if installed
+                    && !self.config.as_os_str().is_empty()
+                    && ui.button("Continue to game").clicked()
+                {
+                    self.mapping.existing = true;
+                    self.step = Step::Ready;
+                }
+            }
+            if ui.button("Close").clicked() {
+                self.step = Step::Idle;
+            }
+        });
+        ctx.request_repaint_after(Duration::from_millis(300));
+        false
+    }
+
     fn start(&mut self, job: impl FnOnce() -> std::io::Result<Option<PathBuf>> + Send + 'static) {
+        self.progress.store(0, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
         self.status = "Working…".into();
@@ -96,24 +365,45 @@ impl Mobile {
         }
     }
 
-    pub fn picker(&mut self, ui: &mut Ui, handoff: &mut String) -> Option<PathBuf> {
+    pub fn picker(&mut self, ui: &mut Ui) -> Option<PathBuf> {
         let mut game = None;
         if let Some(rx) = &self.worker {
             match rx.try_recv() {
                 Ok((choices, result)) => {
                     self.worker = None;
                     self.choices = choices;
+                    let checking = self.step == Step::Checking;
+                    self.step = Step::Idle;
                     self.status = match result {
                         Ok(Some(p)) => {
+                            let name = p.file_name().unwrap().to_string_lossy().into_owned();
                             self.selected = Some(p);
-                            "Package ready".into()
+                            if checking {
+                                self.step = Step::Ready;
+                                "Runner verified".into()
+                            } else {
+                                self.step = Step::Staged;
+                                format!("Ready in Download/{name}")
+                            }
                         }
-                        Ok(None) => "Scan complete".into(),
-                        Err(e) => e,
+                        Ok(None) => {
+                            if checking {
+                                self.step = Step::Choose;
+                            }
+                            "Scan complete".into()
+                        }
+                        Err(e) => {
+                            if checking {
+                                self.selected = None;
+                                self.step = Step::Choose;
+                            }
+                            e
+                        }
                     };
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.worker = None;
+                    self.step = Step::Idle;
                     self.status = "Runner operation failed".into();
                 }
                 Err(_) => {}
@@ -127,13 +417,17 @@ impl Mobile {
             self.entries = None;
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Browse").clicked() {
+            if ui.button("Browse").clicked() && self.files() {
                 self.browse(ROOT.into());
             }
             if self.entries.is_some() && ui.button("Up").clicked() {
                 self.browse(PathBuf::from(&self.path).parent().unwrap().to_owned());
             }
-            if ui.button("Select Game").clicked() {
+            if ui
+                .add_enabled(self.worker.is_none(), egui::Button::new("Select Game"))
+                .clicked()
+                && self.files()
+            {
                 game = Some(self.path.clone().into());
                 self.entries = None;
             }
@@ -162,77 +456,85 @@ impl Mobile {
                 }
             }
         }
-        ui.collapsing("GameNative / Winlator runners", |ui| {
-            if self.worker.is_some() {
-                ui.spinner();
-            } else {
+        if self.worker.is_some() {
+            let n = self.progress.load(Ordering::Relaxed);
+            ui.label(match n {
+                0 => "Checking runners…",
+                1..=75 => "Downloading…",
+                76..=81 => "Verifying SHA-256…",
+                82..=94 => "Extracting…",
+                _ => "Staging in Download…",
+            });
+            ui.add(egui::ProgressBar::new(n as f32 / 100.).show_percentage());
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                for (i, (label, _)) in RUNTIMES.iter().enumerate() {
+                    if ui
+                        .selectable_value(&mut self.mapping.runtime, i, *label)
+                        .changed()
+                    {
+                        self.mapping.target.clear();
+                        self.mapping.existing = false;
+                        self.selected = None;
+                    }
+                }
+            });
+            if self.mapping.runtime != 1 {
+                ui.label(if self.mapping.runtime == 0 {
+                    "GameNative app ID (optional)"
+                } else {
+                    "Cmod container ID (Download = D:) or ID:/path/to/game.desktop"
+                });
+                ui.text_edit_singleline(&mut self.mapping.target);
+            }
+            if self.mapping.target.trim().is_empty() {
+                ui.small("Opens the runtime for manual game selection.");
+            }
+            ui.collapsing("GameNative / Winlator runners", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Rescan").clicked() {
                         self.start(|| Ok(None));
                     }
                     if ui.button("Import path").clicked() {
                         let source = PathBuf::from(&self.path);
-                        self.start(move || proton::import(&runners(), &source, false).map(Some));
+                        self.provision(source, false);
                     }
                 });
-                ui.collapsing("Download from GameNative", |ui| {
-                    for name in proton::PACKAGES {
-                        if ui.button(name).clicked() {
-                            self.start(move || {
-                                proton::import(&runners(), Path::new(name), true).map(Some)
-                            });
-                        }
-                    }
-                });
-                ui.selectable_value(&mut self.selected, None, "Existing container");
+                if ui.button("Download Proton").clicked() {
+                    self.step = Step::Choose;
+                }
+                let (label, pkg) = RUNTIMES[self.mapping.runtime];
+                if ui.button(format!("Install / Open {label}")).clicked()
+                    && dispatch("open", pkg, "") < 0
+                {
+                    self.status = "Could not open runtime or browser".into();
+                }
+                ui.checkbox(&mut self.mapping.existing, "Already configured in runtime");
                 egui::ScrollArea::vertical()
                     .id_salt("runners")
                     .max_height(160.)
                     .show(ui, |ui| {
                         for p in &self.choices {
-                            ui.selectable_value(
-                                &mut self.selected,
-                                Some(p.clone()),
-                                p.display().to_string(),
-                            );
+                            if ui
+                                .selectable_value(
+                                    &mut self.selected,
+                                    Some(p.clone()),
+                                    p.display().to_string(),
+                                )
+                                .changed()
+                            {
+                                self.mapping.existing = false;
+                            }
                         }
                     });
-                if let Some(p) = self.selected.clone().filter(|p| p.starts_with(runners()))
+                if let Some(p) = self.selected.clone().filter(|p| proton::package(p))
                     && ui.button("Export to Download").clicked()
                 {
-                    self.start(move || {
-                        proton::export(&p, &Path::new(ROOT).join("Download")).map(Some)
-                    });
+                    self.provision(p, false);
                 }
-            }
-        });
-        ui.small(&self.status);
-        *handoff = match &self.selected {
-            Some(p) => {
-                let app = if p.extension().is_some_and(|e| e == "xz") {
-                    "Winlator"
-                } else if proton::package(p) {
-                    "GameNative"
-                } else {
-                    "your container manager"
-                };
-                format!(
-                    "Switch to {app}, select {} and run the same game executable.",
-                    p.file_name().unwrap().to_string_lossy()
-                )
-            }
-            None => {
-                "Switch to GameNative or Winlator and run the same executable in your container."
-                    .into()
-            }
-        };
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|p| p.starts_with(runners()))
-        {
-            ui.label("Export to Download and import into the container manager before connecting.");
+            });
         }
+        ui.small(&self.status);
         game
     }
 

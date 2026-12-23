@@ -1,0 +1,31 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.gakomi.universalcheats">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+    <queries>
+        <package android:name="app.gamenative"/>
+        <package android:name="com.winlator"/>
+        <package android:name="com.winlator.cmod"/>
+    </queries>
+    <application android:label="UniversalCheats" android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity android:name=".TrainerActivity" android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:resizeableActivity="true" android:launchMode="singleTask">
+            <meta-data android:name="android.app.lib_name" android:value="universal_cheats"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <service android:name=".BridgeService" android:exported="false"
+            android:stopWithTask="true" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Maintain user-started local game bridge while the external game is foreground"/>
+        </service>
+    </application>
+</manifest>

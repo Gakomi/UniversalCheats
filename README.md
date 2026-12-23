@@ -253,24 +253,30 @@ The bridge restores locked values inside the game's own loop. For WOLF RPG Edito
 
 ## Android (ARM64, Android 11+)
 
-Use `universal_cheats-android-arm64.apk` from a release that includes Android. Install GameNative or Winlator separately. UniversalCheats handles the bridge and guides you through switching apps. The external app runs Wine, manages the container and selects its active Proton version.
+Install `universal_cheats-android-arm64.apk`. Back up your game and saves. Put an unpacked RPG Maker MV/MZ, XP/VX/VX Ace or Ren'Py game in writable shared storage, e.g. `/storage/emulated/0/Download/MyGame`. The container must run **the same copy**.
 
-1. In Android **Settings → Apps → Special app access → All files access**, enable UniversalCheats. This broad permission allows reversible changes to unpacked game files. Back up your game and saves first. Put the game in a shared writable folder such as `/storage/emulated/0/Games/MyGame` and map the same folder in your container. Android restricts other apps' private storage even with this permission.
-2. Tap **Browse** to navigate from `/storage/emulated/0`, or type the path. **Select Game** accepts a folder or `.exe`. Use a writable Ren'Py game, an unpacked MV/MZ project or accessible XP/VX/VX Ace scripts.
-3. Use **GameNative / Winlator runners** to choose an existing container or scan for accessible Wine installations and packages under Download, GameNative, Winlator and their shared Android directories. For local packages browse to the archive and tap **Import path**. **Download from GameNative** offers [Proton 11.0-3 testing builds](https://github.com/GameNative/proton-wine/releases/tag/proton-11.0-3-20261222): `proton-11.0-3-{x86_64,arm64ec}.wcp` for GameNative and `proton-wine-11.0-3-{x86_64,arm64ec}.wcp.xz` for Winlator. Choose the architecture supported by your container.
-4. Imported and downloaded packages are checked for a Wine/Proton profile and binaries and stored intact under `<app_data>/runners/`. Use only trusted packages. **Export to Download** makes a private package accessible for import in the other app. If the file is already there, use it directly. Import and activate it in your container manager before launching.
-5. Tap **Launch & Connect**, switch apps, run that same executable, then load a save. Allow loopback access to `127.0.0.1:18492` in the container. Return to edit Gold, Items, Switches and Variables or enable **Translate to English**. Models and cache use private app storage.
-6. The bridge thread stays active while switching apps as long as Android keeps the process alive. Use split-screen or a system floating window where available. The movable **Hide / Show** button works inside the trainer window. Android can suspend or kill background apps; avoid battery restrictions during a session.
-7. Close the game and tap **Disconnect** to restore files. Android cannot monitor the external process. After a forced stop, close the container and follow the Ren'Py recovery steps above or use **Restore Clean Backup** for RPG Maker.
+1. Tap **Browse**. If Android opens **All files access**, grant it for reversible game-file changes, return and tap **Browse** again. Choose the folder or `.exe`, then **Select Game**. Allow notifications for the shortcut back to the trainer.
+2. Select your runtime and optionally enter a direct launch target (below). Tap **Launch & Connect**. UniversalCheats checks accessible Wine installations and private runner packages. Android hides other apps' private containers, so a saved launch target or **Already configured in runtime** tells the trainer to use an existing setup.
+3. If no runner is found, choose [Proton 11.0-3](https://github.com/GameNative/proton-wine/releases/tag/proton-11.0-3-20261222) or [11.0-2](https://github.com/GameNative/proton-wine/releases/tag/proton-11.0-2-20261120). Choose arm64ec for compatible Snapdragon/Adreno containers or x86_64 for an x86_64 setup. The progress bar covers download, SHA-256 verification, extraction to `<app_data>/runners/` and staging the original `.wcp` (GameNative) or `.wcp.xz` (compatible Winlator builds) in `Download/`.
+4. **Install** opens the runtime's download page. **Open** switches to the installed runtime. Import and activate the staged package once if needed; the runtime controls its own Wine version and drive mappings. Package support varies by build. Return and tap **Continue to game**, or close setup to enter a launch target. To change versions later use **GameNative / Winlator runners → Download Proton**. **Import path** accepts trusted local WCP archives; unlisted builds receive structural checks only and stay compressed.
+
+### Direct launch targets
+
+- **GameNative**: enter the game's library app ID (the `appid` value in its `gamenative://run?appid=…` link). UniversalCheats sends this link to `app.gamenative`.
+- **Winlator Cmod**: with `Download` mapped to `D:`, enter the numeric container ID. UniversalCheats creates a temporary `.desktop` shortcut to the selected `.exe` and sends it to Cmod's exported display activity. For other mappings use `ID:/absolute/path/to/game.desktop` with a shortcut readable by Cmod.
+- **Stock Winlator 11.3** exposes only its launcher. It opens automatically; select the game there. Leaving a target blank also opens the selected runtime. Direct launch depends on runtime version and a valid target; Android cannot confirm that the external game booted. The trainer saves the target per executable after sending the intent.
+
+The reversible bridge listens on `127.0.0.1:18492`. Allow loopback in the container. A foreground service holds a partial wake lock during the session. Tap **Open Cheats Overlay** in its notification to return to the trainer, or use Android split screen. **Hide / Show** works inside the trainer window. Android can still stop the process.
+
+Close the game and tap **Disconnect** to restore files and release the wake lock. Android cannot monitor the external process. After a forced stop, close the container and follow the Ren'Py recovery steps above or use **Restore Clean Backup** for RPG Maker.
 
 ### Build an APK
 
-Install Java, Android SDK platform 35, build-tools 35.0.0, NDK r27d and Rust. Set `ANDROID_HOME` and `ANDROID_NDK_ROOT` to the SDK and NDK paths. Set `CARGO_APK_RELEASE_KEYSTORE` and `CARGO_APK_RELEASE_KEYSTORE_PASSWORD` to a signing keystore path and its password.
+On Linux x86_64 install JDK 17+, Android SDK platform 35, build-tools 35.0.0, NDK r27d and Rust. Set `ANDROID_HOME` and `ANDROID_NDK_ROOT` to the SDK and NDK paths. Set `CARGO_APK_RELEASE_KEYSTORE` and `CARGO_APK_RELEASE_KEYSTORE_PASSWORD` to a signing keystore path and its password. Set `BUILD_TOOLS` if using another installed build-tools version.
 
 ```sh
 rustup target add aarch64-linux-android
-cargo install cargo-apk --version 0.10.0 --locked
-cargo apk build --release --lib
+bash android/build.sh
 ```
 
 Output: `target/release/apk/universal_cheats.apk`. For updates signed with the same key, configure GitHub Actions secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD`. Without a configured keystore each tag uses a new signing key, requiring uninstall and reinstall. Uninstalling removes private packages and translation data.

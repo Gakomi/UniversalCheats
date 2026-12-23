@@ -4693,6 +4693,7 @@ dependencies = [
  "getrandom 0.3.4",
  "gilrs",
  "global-hotkey",
+ "jni",
  "keyvalues-parser",
  "libc",
  "lzma-rust2",

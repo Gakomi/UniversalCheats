@@ -56,6 +56,7 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.32", default-features = false, features = ["android-native-activity"] }
 android-activity = { version = "0.6", features = ["native-activity"] }
+jni = "0.22"
 tar = "0.4.46"
 ruzstd = "0.8"
 lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "xz"] }
@@ -64,27 +65,3 @@ lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "x
 tar = "0.4.46"
 ruzstd = "0.8"
 lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "xz"] }
-
-[package.metadata.android]
-package = "io.github.gakomi.universalcheats"
-build_targets = ["aarch64-linux-android"]
-apk_name = "universal_cheats"
-
-[package.metadata.android.sdk]
-min_sdk_version = 30
-target_sdk_version = 35
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.INTERNET"
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.MANAGE_EXTERNAL_STORAGE"
-
-[package.metadata.android.application]
-label = "UniversalCheats"
-theme = "@android:style/Theme.Material.NoActionBar"
-
-[package.metadata.android.application.activity]
-exported = true
-resizeable_activity = true
-launch_mode = "singleTask"
