@@ -6,7 +6,7 @@ use std::{
     process::Command,
 };
 
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Runner {
     #[default]
     Auto,

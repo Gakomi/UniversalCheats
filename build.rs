@@ -35,7 +35,24 @@ fn main() {
         };
         std::fs::write(out.join(format!("{name}.dll")), bytes).unwrap();
     }
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+    let android = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android");
+    // Built by android/unity_bridge_native/build.sh.
+    for abi in ["arm64-v8a", "armeabi-v7a"] {
+        for (name, library) in [
+            ("unity", "libuniversalcheats_unity"),
+            ("unity-main", "libmain"),
+        ] {
+            let path = format!("target/unity-native/{abi}/{library}.so");
+            println!("cargo:rerun-if-changed={path}");
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => panic!("Cannot read {path}: {e}"),
+            };
+            std::fs::write(out.join(format!("{name}-{abi}.so")), bytes).unwrap();
+        }
+    }
+    if android {
         println!("cargo:rustc-link-arg-cdylib=-Wl,-z,max-page-size=16384");
     }
 }

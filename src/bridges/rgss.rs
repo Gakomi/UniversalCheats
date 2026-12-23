@@ -42,7 +42,7 @@ fn decode_line(raw: &[u8]) -> io::Result<String> {
         let decoded = SHIFT_JIS
             .decode_without_bom_handling_and_without_replacement(&bytes)
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8/CP932 text")
+                io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8/CP932 text.")
             })?;
         text.push_str(&decoded);
     }
@@ -64,7 +64,7 @@ impl Decoder for GameLines {
             .position(|&b| b == b'\n')
             .map(|i| self.scanned + i);
         if end.unwrap_or(src.len()) > LIMIT {
-            return Err(io::Error::other("Oversized RGSS frame"));
+            return Err(io::Error::other("Oversized RGSS frame."));
         }
         let Some(end) = end else {
             self.scanned = src.len();

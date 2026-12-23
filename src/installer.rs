@@ -6,7 +6,7 @@ use std::{
 };
 
 fn required(path: Option<PathBuf>) -> io::Result<PathBuf> {
-    path.ok_or_else(|| io::Error::other("User directory unavailable"))
+    path.ok_or_else(|| io::Error::other("User directory unavailable."))
 }
 
 fn destination() -> io::Result<PathBuf> {
@@ -45,7 +45,7 @@ fn shortcuts(home: &Path, exe: &Path) -> io::Result<()> {
     let path = exe
         .to_str()
         .filter(|s| !s.contains(['\n', '\r']))
-        .ok_or_else(|| io::Error::other("Invalid launcher path"))?;
+        .ok_or_else(|| io::Error::other("Invalid launcher path."))?;
     // Desktop entry escaping is applied before Exec argument quoting.
     let path = path
         .replace('\\', r"\\\\")

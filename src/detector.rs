@@ -1,10 +1,11 @@
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Engine {
     XP,
     VX,
@@ -13,14 +14,14 @@ pub enum Engine {
     MZ,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnityBackend {
     Mono,
     Il2Cpp,
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineKind {
     RpgMaker(Engine),
     RenPy,
@@ -67,6 +68,20 @@ impl EngineKind {
                 csharp: true,
             } => "Godot 4 C#",
             Self::Godot { .. } => "Godot (unsupported version)",
+        }
+    }
+
+    /// The name without version or backend. Games of one family share their
+    /// kinds of values.
+    pub fn family(self) -> &'static str {
+        match self {
+            Self::RpgMaker(_) => "RPG Maker",
+            Self::RenPy => "Ren'Py",
+            Self::Unity(_) => "Unity",
+            Self::Unreal => "Unreal",
+            Self::Godot { .. } => "Godot",
+            Self::WolfRpg => "WOLF RPG",
+            Self::GenericMemory => "Generic Memory",
         }
     }
 
@@ -546,7 +561,7 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
         (
             selected
                 .parent()
-                .ok_or("Missing game directory")?
+                .ok_or("Missing game directory.")?
                 .to_owned(),
             Some(selected),
         )

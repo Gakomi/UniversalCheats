@@ -76,7 +76,7 @@ impl SpeedRunner {
 
     fn toggle(&mut self, tenths: u32) -> io::Result<()> {
         if !self.matches() {
-            return Err(io::Error::other("Speed helper unavailable"));
+            return Err(io::Error::other("Speed helper unavailable."));
         }
         // Proton-SpeedHack 8.0-5 steam_helper/steam.cpp: update the multiplier
         // (bit 4), toggle its keyboard listener (3) and toggle scaling (2).

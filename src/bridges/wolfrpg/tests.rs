@@ -80,17 +80,17 @@ fn narrow_types_and_combined_scans_preserve_width_and_baselines() {
             kind,
         };
         assert!(kind.encode(invalid).is_none());
-        assert!(engine.write(slot, kind.encode(first).unwrap()));
+        assert!(engine.write(slot, kind.encode(first).unwrap(), &mut None));
         for query in [first, ""] {
             engine.first(name, query).unwrap();
             engine.searches[0].scan.as_mut().unwrap().source =
                 Source::Regions(std::iter::once(base..base + 256).collect());
             finish(&mut engine);
-            assert!(engine.write(slot, kind.encode(next).unwrap()));
+            assert!(engine.write(slot, kind.encode(next).unwrap(), &mut None));
             engine.next("decreased", "");
             finish(&mut engine);
             assert_eq!(engine.searches[0].matches.addresses, [slot.address]);
-            assert!(engine.write(slot, kind.encode(first).unwrap()));
+            assert!(engine.write(slot, kind.encode(first).unwrap(), &mut None));
         }
         let bytes = engine
             .process

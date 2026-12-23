@@ -193,7 +193,8 @@ fn signing_block(digest: &[u8], signer: &Signer) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// A stored entry whose data starts at a multiple of four.
+/// A stored entry whose data starts at a multiple of four, or of the largest
+/// page size for libraries, which Android can map without extracting them.
 fn entry(offset: u64, name: &str, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let offset = u32::try_from(offset).map_err(|_| "The APK is too large to patch.")?;
     let size = u32::try_from(data.len()).map_err(text)?;
@@ -212,12 +213,13 @@ fn entry(offset: u64, name: &str, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     local.extend(&common);
     // The extra field Android's own tools use for alignment.
     let unpadded = offset as usize + 30 + name.len() + 6;
-    let padding = unpadded.next_multiple_of(4) - unpadded;
+    let alignment = if name.ends_with(".so") { 16_384u16 } else { 4 };
+    let padding = unpadded.next_multiple_of(alignment.into()) - unpadded;
     local.extend((6 + padding as u16).to_le_bytes());
     local.extend(name.as_bytes());
     local.extend(0xd935u16.to_le_bytes());
     local.extend((2 + padding as u16).to_le_bytes());
-    local.extend(4u16.to_le_bytes());
+    local.extend(alignment.to_le_bytes());
     local.resize(local.len() + padding, 0);
     local.extend(data);
     let mut central = b"PK\x01\x02".to_vec();
@@ -406,6 +408,7 @@ pub(crate) mod tests {
         let files = [
             ("AndroidManifest.xml".to_string(), b"new".to_vec()),
             ("assets/bridge".to_string(), b"bridge".to_vec()),
+            ("lib/arm64-v8a/a.so".to_string(), b"library".to_vec()),
         ];
         let progress = AtomicU64::new(0);
         let run = |from: &str, to: &str| {
@@ -427,10 +430,10 @@ pub(crate) mod tests {
         let mut zip = zip::ZipArchive::new(File::open(path("patched.apk")).unwrap()).unwrap();
         assert!(zip.by_name("META-INF/CERT.RSA").is_err());
         assert!(zip.by_name("META-INF/services/keep").is_ok());
-        assert_eq!(
-            zip.by_name("assets/bridge").unwrap().data_start().unwrap() % 4,
-            0
-        );
+        for (name, alignment) in [("assets/bridge", 4), ("lib/arm64-v8a/a.so", 16_384)] {
+            let start = zip.by_name(name).unwrap().data_start().unwrap();
+            assert_eq!(start % alignment, 0, "{name}");
+        }
         let back = |tail: &str, original: &Original| {
             restore(
                 &path("patched.apk"),
@@ -467,34 +470,18 @@ pub(crate) mod tests {
         out.stdout
     }
 
-    /// Patch `source` with a throwaway key.
+    /// Patch `source` with a throwaway key, which stays in `dir` for other
+    /// parts of the same app.
     pub fn sign_with_openssl(
+        dir: &Path,
         source: &Path,
         target: &Path,
         files: &[(String, Vec<u8>)],
     ) -> Original {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        openssl(
-            dir,
-            &[
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:P-256",
-                "-nodes",
-                "-keyout",
-                "key.pem",
-                "-out",
-                "cert.pem",
-                "-subj",
-                "/CN=Test",
-                "-days",
-                "99",
-            ],
-        );
+        if !dir.join("key.pem").exists() {
+            let new = "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -out cert.pem -subj /CN=Test -days 99";
+            openssl(dir, &new.split(' ').collect::<Vec<_>>());
+        }
         let sign = |data: &[u8]| {
             fs::write(dir.join("data"), data).unwrap();
             Ok(openssl(
@@ -521,7 +508,7 @@ pub(crate) mod tests {
         let source = std::path::PathBuf::from(std::env::var_os("UNIVERSALCHEATS_APK").unwrap());
         let target = dir.path().join("patched.apk");
         let files = [("assets/bridge".to_string(), vec![1; 100])];
-        sign_with_openssl(&source, &target, &files);
+        sign_with_openssl(dir.path(), &source, &target, &files);
         let out = Command::new(std::env::var_os("APKSIGNER").unwrap())
             .args(["verify", "-v", "--min-sdk-version", "30"])
             .arg(&target)

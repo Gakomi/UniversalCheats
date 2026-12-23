@@ -45,10 +45,10 @@ pub(super) struct Installation {
 impl Installation {
     pub(super) fn install(game: &Game, token: &str) -> io::Result<Self> {
         let Scripts::RenPy(dir) = &game.scripts else {
-            return Err(io::Error::other("Missing Ren'Py game directory"));
+            return Err(io::Error::other("Missing Ren'Py game directory."));
         };
         if !dir.symlink_metadata()?.is_dir() || dir.canonicalize()?.parent() != Some(&game.root) {
-            return Err(io::Error::other("Expected a local Ren'Py game directory"));
+            return Err(io::Error::other("Expected a local Ren'Py game directory."));
         }
         let backup = game.root.join(".universalcheats-renpy-backup");
         fs::create_dir(&backup).map_err(|e| {
@@ -71,7 +71,7 @@ impl Installation {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
                 Ok(meta) if !meta.is_file() => {
-                    return Err(io::Error::other("Unexpected Ren'Py bridge file type"));
+                    return Err(io::Error::other("Unexpected Ren'Py bridge file type."));
                 }
                 Ok(_) => {}
             }

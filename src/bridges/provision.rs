@@ -172,7 +172,7 @@ fn runtimes() -> io::Result<PathBuf> {
     #[cfg(target_os = "android")]
     let base: Option<PathBuf> = None;
     Ok(base
-        .ok_or_else(|| io::Error::other("No config directory"))?
+        .ok_or_else(|| io::Error::other("No config directory."))?
         .join("UniversalCheats/runtimes"))
 }
 

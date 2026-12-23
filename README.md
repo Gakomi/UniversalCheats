@@ -3,7 +3,9 @@
 
 # UniversalCheats
 
-Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Experimental Android support covers installed RPG Maker MV/MZ, Ren'Py and Godot 3/4 apps, and Windows games through GameNative or Winlator. Includes live search, a saved list of favorite values per game, CJK fonts and optional English translation.
+<img src="assets/logo.png" alt="UniversalCheats" height="96">
+
+Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Experimental Android support covers installed RPG Maker MV/MZ, Ren'Py, Unity and Godot 3/4 apps, and Windows games through GameNative or Winlator. Includes live search, a saved list of favorite values per game, CJK fonts and optional English translation.
 
 ## Install and update
 
@@ -24,7 +26,7 @@ Desktop updates replace the running copy in its current directory and relaunch i
 | --- | --- |
 | RPG Maker | XP/VX/VX Ace with accessible RGSS scripts; MV/MZ with unpacked JavaScript |
 | Ren'Py | Live store variables and boolean flags |
-| Unity | Experimental Mono and IL2CPP inspector on desktop; BepInEx is installed temporarily if missing |
+| Unity | Experimental Mono and IL2CPP inspector. On desktop, BepInEx is installed temporarily if missing. Android apps get a native bridge |
 | Unreal Engine 4/5 | Experimental Win64 shipping builds; UE4SS is installed temporarily if missing |
 | Godot (3.x / 4.x) | GDScript and C# games on desktop; no loader needed |
 | WOLF RPG Editor | Value search, edit and lock in the running game on desktop, packed or unpacked; no files are added |
@@ -33,6 +35,28 @@ Desktop updates replace the running copy in its current directory and relaunch i
 Select the game folder or executable, or choose a detected Steam game. Back up your game and saves first. After an interrupted RPG Maker session, close the game before using **Restore Clean Backup**.
 
 UniversalCheats checks the game directory for anti-cheat markers including EasyAntiCheat, BattlEye, ACE and Vanguard. A match or unreadable directory blocks bridge installation. The scan cannot certify offline play or detect every protection system. It skips linked subdirectories and cannot see system-wide services. If unsure, do not launch.
+
+## Recent Games
+
+The home screen shows the last 8 games you launched, each with its engine, title and preferred speed. **Click a card to launch the game and connect**, with the runner and launch options used last time.
+
+- The speed you choose in the speed bar is remembered for that game and set again when it connects. The speed shortcut does not change it.
+- **…** on a card changes the title, selects the game without launching it, or removes it from the list.
+
+The list is saved in `~/.config/UniversalCheats/recent_games.json` (`%APPDATA%\UniversalCheats\recent_games.json` on Windows).
+
+## Connection status
+
+The label beside the logo shows how the connection is doing. Point at it to see when the last update arrived.
+
+| Color | Meaning |
+| --- | --- |
+| Green | Connected, values arrive |
+| Amber | Connected, but the game is loading, paused or minimized. It applies changes once it continues |
+| Blue | Waiting for the game |
+| Violet | Connected, live refresh is turned off |
+
+If a game reconnects, for example after a scene reload or restart of its bridge, locks and the chosen speed are sent again by themselves.
 
 ## Speed Hack
 
@@ -186,6 +210,8 @@ In all seven modes, when you know a number but not its name:
 
 Each result shows its current value and its **Previous** value, the one at the last scan. Every scan moves this comparison point, so the next scan compares with the values of that moment. Flags count as 0 and 1, and only a search that starts with **Unknown Initial Value** includes them.
 
+To change many results together, use the [bulk actions](#bulk-actions-and-quick-amounts) above the list.
+
 Generic searches match the exact bytes for each selected type. Other modes match displayed precision: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Unreal, Godot, WOLF RPG and generic games the first 500 results are shown. Unity, Unreal and Godot keep up to 50,000 exact matches. An unknown search records up to 500,000 values in Unity and 200,000 in Unreal and Godot. In Unity, values inside lists, or in objects that are not active components, are not found. Unknown searches in Unreal skip properties of the engine itself. Some games show a copy of the real value, so an edit may have no effect.
 
 ## ★ Quick tab
@@ -210,6 +236,20 @@ The list is saved for each game with names and locks in `~/.config/UniversalChea
 - For Generic / Memory Trainer and WOLF RPG Editor, only names and types are saved, never addresses or locks.
 - A Steam game is recognized by its AppID, any other game by its folder. Moving such a folder starts a new list.
 
+### Export and import a list
+
+**Export Quick List** saves the list as a `.json` file in `Downloads/UniversalCheats` (`Download/UniversalCheats` on Android). An existing file is never replaced. **Import Quick List** shows the files in that folder; outside Gaming Mode, desktop versions can also **Browse…** for one. Imported values are added to your list, and a file for another engine is refused. Only import files you trust: they can contain locks, which change the game right away.
+
+## Bulk actions and quick amounts
+
+**Search by Value**, **Variables**, **Store Variables** and **★ Quick** can change every value of the list at once. Filter the list first; only what it shows is changed.
+
+- **🔒 Lock All Shown** holds every value as it is now. **🔓 Unlock All Shown** releases them. **🔓 Unlock All** in the top bar releases every lock of the game.
+- Enter an amount and choose **Set All**, or **× Multiply** to multiply every number by it. Switches take `on` or `off`. Text is left alone.
+- More than 20 values need a confirmation. More than 1,000 are refused, so filter further.
+
+Numbers also have quick buttons: **+100**, **+1,000**, **+10,000** and **Max** (999,999) for most values, and **+1** and **+10** for levels, affection, items and other small stats. Where a game has a known limit, **Max** uses that instead. On narrow screens they are behind **+…**.
+
 ## Ren'Py
 
 Choose a game with a writable `game/` directory and loose `.rpy` or `.rpyc` scripts. On Linux, select the game's executable `.sh` launcher for native play. Start or load a story, then open the overlay.
@@ -230,7 +270,9 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
   - Automatically hides the trainer window when the game connects so the game keeps fullscreen focus.
   - Toggle the overlay with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers. These are defaults; see [Custom overlay shortcuts](#custom-overlay-shortcuts).
   - Navigate the UI with a controller (D-pad Up/Down to cycle controls, Left/Right to adjust values, A/Start to activate, B to cancel, Y for backspace, X for the built-in on-screen keyboard, triggers for Arrow Up/Down, bumpers to scroll).
-- **★ Quick tab:** Pin, name and lock favorite values in all seven modes. The list is saved for each game. See [★ Quick tab](#-quick-tab).
+- **★ Quick tab:** Pin, name and lock favorite values in all seven modes. The list is saved for each game and can be exported and imported. See [★ Quick tab](#-quick-tab).
+- **Recent Games:** Relaunch one of your last 8 games with one click, at its preferred speed. See [Recent Games](#recent-games).
+- **Bulk actions:** Lock, set or multiply every value of a filtered list. See [Bulk actions](#bulk-actions-and-quick-amounts).
 - **Value Lock (`🔒`):** Hold editable values in place in all seven modes. See [Value Lock](#value-lock-).
 - **Search by Value:** Exact, increased, decreased, changed and unchanged scans in all seven modes, also without a starting number. See [Search by Value](#search-by-value).
 - **Search, CJK fonts & offline translation:**
@@ -257,7 +299,7 @@ Settings are saved in `~/.config/UniversalCheats/settings.json` (`%APPDATA%\Univ
 
 ## Value Lock (🔒)
 
-Choose **🔒** beside a value to hold it at its current amount. Locked rows are tinted. Edit a locked value to move the lock to the new amount, or choose **🔒** again to release it. **🔓 Unlock All** appears in the top bar while anything is locked.
+Choose **🔒** beside a value to hold it at its current amount, or at the amount you typed into its field. Locked rows are tinted. Edit a locked value to move the lock to the new amount, or choose **🔒** again to release it. **🔓 Unlock All** appears in the top bar while anything is locked.
 
 | Engine | Lockable values |
 | --- | --- |
@@ -273,7 +315,7 @@ The bridge restores locked values inside the game's own loop. For generic and WO
 - Locks clear when you disconnect, the game exits or you select another game. The last value stays in the game and may be saved. Locks of values in the [★ Quick tab](#-quick-tab) return at the next launch, except in generic and WOLF games.
 - An actor's level and EXP depend on each other, so locking one releases the other.
 - The game's own limits still apply. HP locked above the maximum stays at the maximum.
-- Unity, Unreal and Godot locks belong to one object. If a scene change destroys it, lock the new object instead. Pinned values are found again by their path.
+- Unity, Unreal and Godot locks are found again by their path after a scene change, a few seconds after the new scene has loaded. If you lock more than 64 values at once, those locks only hold until their objects are destroyed.
 - Generic and WOLF locks belong to a memory address. Remove them before loading a save or returning to the title screen, because the game may then use that memory for something else.
 - Locking story flags or switches can block progress. Unlock them if an event stops advancing.
 
@@ -283,7 +325,7 @@ Install `universal_cheats-android-arm64.apk`. The app has two separate tabs:
 
 | Tab | Use it for | Engines |
 | --- | --- | --- |
-| **Native Android Apps** | Games already installed on the phone, or an `.apk` file | RPG Maker MV/MZ, Ren'Py, Godot 3/4 |
+| **Native Android Apps** | Games already installed on the phone, or an `.apk` file | RPG Maker MV/MZ, Ren'Py, Unity, Godot 3/4 |
 | **Windows Games (Wine / Proton)** | Unpacked Windows games run by GameNative or Winlator | RPG Maker MV/MZ, XP/VX/VX Ace, Ren'Py, Godot 3/4 |
 
 ### Native Android Apps
@@ -293,19 +335,27 @@ Install `universal_cheats-android-arm64.apk`. The app has two separate tabs:
 
 1. Choose a game under **Installed Games / Apps**. The list shows the name, package, version and detected engine of the apps you installed. Search by name or package. Turn off **Show only supported game engines** to see all of them. For a game that is not installed, use **Select .apk File…** (needs **All files access**; single APKs only, no `.xapk` or `.apks` bundles).
 2. Confirm that you backed up your saves and tap **Patch & Install**. UniversalCheats adds its bridge to a copy of the game, signs it with a key that stays on your device and checks it. Then confirm Android's uninstall and install dialogs. Allow **Install unknown apps** if asked. You need free storage of about twice the game's size plus 200 MB.
-3. Tap **Launch & Connect**. Most games pause in the background and apply changes when you return to them. **Open beside the trainer (split screen)** keeps both visible.
+3. Tap **Launch & Connect**. Most games pause in the background and apply changes when you return to them. **Open beside the trainer (split screen)** keeps both visible. Many Unity games also pause there until you tap them, and the status shows **Game paused**.
 
 If you cancel or the phone restarts between uninstalling and installing, the game is offered again above the list with **Install** and **Restore Original**.
 
 **Restore the original game** reinstalls the exact original APKs with their original signature. Until then the game gets no store updates. The signing key and the data needed to restore a game are deleted if you uninstall UniversalCheats or clear its data. Patched games keep working, but you then have to install the original yourself.
 
+**Unity games** get a small native library, `libuniversalcheats_unity.so`, which starts with the game and connects to the trainer on `127.0.0.1:18492`. It works with IL2CPP and Mono and needs no BepInEx. You get the same tabs as on desktop: Speed & TimeScale, PlayerPrefs, Class & Object Inspector, Search by Value, ★ Quick and 🔒 locks.
+
+- The library is added for each ARM type that the game contains. Unity games with Mono are always 32-bit, so they need a device that still runs 32-bit apps.
+- Search by Value also finds numbers inside lists, dictionaries and saved data objects that active components refer to.
+- The connection stays usable while a scene loads. Changes apply when the game continues.
+- Games that never use Unity's time scale are often built without it. Their speed cannot be changed, and the trainer says so. Everything else works.
+- Games which hide or encrypt their IL2CPP or Mono functions still start, but the trainer reports that their values cannot be read.
+
 What cannot be patched:
 
-- **Unity:** detected and shown, but there is no Unity bridge for Android.
 - **Anti-cheat or multiplayer:** apps with a recognized marker are blocked. No marker does not prove that a game is offline or safe to modify.
 - **Google Play protection:** apps with `libpairipcore.so` do not start with another signature. Other games can have their own signature check, which is only noticed when the patched copy does not start.
 - **Extra data files (OBB):** Android would delete them with the original, so UniversalCheats stops before uninstalling.
 - **Locked Ren'Py scripts** and games that were already patched on another device.
+- **Unity games without a known starter library** (`libmain.so`, or `libgame.so` in newer games), or built only for x86.
 
 ### Windows Games (Wine / Proton)
 

@@ -58,7 +58,7 @@ impl Host {
     pub fn current() -> Result<Self, String> {
         use jni::{JavaVM, objects::JObject};
         ACTIVITY.with_borrow(|app| {
-            let app = app.as_ref().ok_or("Android activity unavailable")?;
+            let app = app.as_ref().ok_or("Android activity unavailable.")?;
             JavaVM::singleton()
                 .and_then(|vm| {
                     vm.with_local_frame(8, |env| {
@@ -145,6 +145,31 @@ pub fn entries(ui: &mut Ui, id: &str, paths: &[PathBuf], height: f32) -> Option<
             }
         });
     tapped
+}
+
+/// Moves the page up while the keyboard would cover the field that is edited.
+pub fn above_keyboard(ctx: &egui::Context) {
+    let page = egui::LayerId::background();
+    let mut lift = 0.;
+    if ctx.output(|o| o.ime.is_some()) {
+        let field = ctx.memory(|m| m.focused());
+        let field = field.and_then(|id| ctx.read_response(id));
+        let keyboard = dispatch("keyboardHeight", "", "").max(0) as f32 / ctx.pixels_per_point();
+        if keyboard > 0.
+            && let Some(field) = field.filter(|f| f.layer_id == page)
+        {
+            let visible = ctx.screen_rect().bottom() - keyboard;
+            lift = (field.rect.bottom() + 16. - visible).max(0.);
+        }
+        // It slides in after the field got the focus.
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+    let moved = ctx.layer_transform_to_global(page).unwrap_or_default();
+    if (moved.translation.y + lift).abs() > 0.5 {
+        let up = egui::vec2(0., -lift);
+        ctx.set_transform_layer(page, egui::emath::TSTransform::from_translation(up));
+        ctx.request_repaint();
+    }
 }
 
 pub fn dispatch(action: &str, pkg: &str, target: &str) -> i32 {
@@ -392,7 +417,7 @@ impl Mobile {
         let mut target = self.mapping.target.trim().to_owned();
         if self.mapping.runtime == 2 && !target.is_empty() && !target.contains(':') {
             if !target.parse::<i32>().is_ok_and(|n| n > 0) {
-                return Err("Enter a positive Cmod container ID".into());
+                return Err("Enter a positive Cmod container ID.".into());
             }
             let shortcut = proton::shortcut(&Path::new(ROOT).join("Download"), exe)
                 .map_err(|e| e.to_string())?;
@@ -620,7 +645,7 @@ impl Mobile {
         ui.label("Windows game folder, .exe or Proton archive");
         let edit = ui.add_enabled(
             self.step == Step::Idle,
-            egui::TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY),
+            crate::ui::widgets::field(&mut self.path).desired_width(f32::INFINITY),
         );
         if edit.changed() {
             clear = true;

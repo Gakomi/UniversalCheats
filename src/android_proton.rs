@@ -14,7 +14,7 @@ const LIMIT: u64 = 512 << 20;
 pub fn shortcut(downloads: &Path, exe: &Path) -> io::Result<tempfile::NamedTempFile> {
     let exe = exe.canonicalize()?;
     let relative=exe.strip_prefix(downloads.canonicalize()?)
-        .map_err(|_|io::Error::other("For automatic Cmod launch put the game in Download (D:), or supply ID:/path/to/game.desktop"))?;
+        .map_err(|_|io::Error::other("For automatic Cmod launch put the game in Download (D:), or supply ID:/path/to/game.desktop."))?;
     let path = relative
         .to_str()
         .filter(|s| {
@@ -24,7 +24,7 @@ pub fn shortcut(downloads: &Path, exe: &Path) -> io::Result<tempfile::NamedTempF
                     .all(|c| c.is_alphanumeric() || " /._-()[]".contains(c))
         })
         .ok_or_else(|| {
-            io::Error::other("Use an existing Cmod shortcut for this executable path")
+            io::Error::other("Use an existing Cmod shortcut for this executable path.")
         })?;
     let mut file = tempfile::Builder::new()
         .prefix("UniversalCheats-")
@@ -172,14 +172,14 @@ fn validate(file: File, xz: bool, extract: Option<&Path>) -> io::Result<()> {
         if let Some(dir) = extract
             && !item.unpack_in(dir)?
         {
-            return Err(io::Error::other("Unsafe runner path"));
+            return Err(io::Error::other("Unsafe runner path."));
         }
     }
     let mut stream = archive.into_inner();
     io::copy(&mut stream, &mut io::sink())?;
     if !profile || !server || !wine || stream.limit() == 0 || extract.is_some_and(|p| !installed(p))
     {
-        return Err(io::Error::other("Invalid or oversized Proton/Wine WCP"));
+        return Err(io::Error::other("Invalid or oversized Proton/Wine WCP."));
     }
     Ok(())
 }
@@ -189,7 +189,7 @@ fn hash(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut buf = vec![0; 128 * 1024];
     if file.metadata()?.len() > LIMIT {
-        return Err(io::Error::other("Oversized WCP"));
+        return Err(io::Error::other("Oversized WCP."));
     }
     loop {
         let n = file.read(&mut buf)?;
@@ -206,11 +206,11 @@ pub fn check(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     if !package(path) {
-        return Err(io::Error::other("Missing Wine runner"));
+        return Err(io::Error::other("Missing Wine runner."));
     }
     if let Some(pkg) = PACKAGES.iter().find(|p| path.ends_with(p.name)) {
         if hash(path)? != pkg.digest {
-            return Err(io::Error::other("Runner SHA-256 mismatch"));
+            return Err(io::Error::other("Runner SHA-256 mismatch."));
         }
         return Ok(());
     }
@@ -231,7 +231,7 @@ pub fn import(
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|_| package(source))
-        .ok_or_else(|| io::Error::other("Select a .wcp or .wcp.xz"))?;
+        .ok_or_else(|| io::Error::other("Select a .wcp or .wcp.xz."))?;
     fs::create_dir_all(dir)?;
     let dest = dir.join(name);
     let pkg = PACKAGES.iter().find(|p| p.name == name);
@@ -239,10 +239,10 @@ pub fn import(
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     if cached {
         if pkg.is_none() && hash(source)? != hash(&dest)? {
-            return Err(io::Error::other("Another package has this name"));
+            return Err(io::Error::other("Another package has this name."));
         }
     } else if download {
-        let tag = pkg.ok_or_else(|| io::Error::other("Unknown package"))?.tag;
+        let tag = pkg.ok_or_else(|| io::Error::other("Unknown package."))?.tag;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -263,7 +263,7 @@ pub fn import(
                 while let Some(chunk) = response.chunk().await? {
                     total += chunk.len() as u64;
                     if total > LIMIT {
-                        return Err("Download exceeds 512 MiB".into());
+                        return Err("Download exceeds 512 MiB.".into());
                     }
                     tmp.write_all(&chunk)?;
                     progress.store((total * 75 / length).min(75) as u8, Ordering::Relaxed);
@@ -272,13 +272,13 @@ pub fn import(
             })
             .map_err(io::Error::other)?;
     } else if io::copy(&mut File::open(source)?.take(LIMIT + 1), &mut tmp)? > LIMIT {
-        return Err(io::Error::other("Archive exceeds 512 MiB"));
+        return Err(io::Error::other("Archive exceeds 512 MiB."));
     }
     progress.store(76, Ordering::Relaxed);
     let archive = if cached { &dest } else { tmp.path() };
     if let Some(pkg) = pkg {
         if !cached && hash(archive)? != pkg.digest {
-            return Err(io::Error::other("Runner SHA-256 mismatch"));
+            return Err(io::Error::other("Runner SHA-256 mismatch."));
         }
         let unpacked = dir.join(format!("{name}.unpacked"));
         if !installed(&unpacked) {

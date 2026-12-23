@@ -17,6 +17,23 @@ type Result<T> = std::result::Result<T, String>;
 const MANIFEST: &str = "AndroidManifest.xml";
 const RENPY: &str = "x-00_universal_cheats_bridge.rpyc";
 const LIMIT: u64 = 16 * 1024 * 1024;
+/// Unity's own starter library, after ours has taken its place.
+const STARTER: &str = "libuniversalcheats_main.so";
+/// The session token is written over this text in the library.
+const PLACEHOLDER: &[u8] = b"/@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@";
+/// ABI, bridge and starter. Unity games with Mono are always 32-bit.
+const UNITY: [(&str, &[u8], &[u8]); 2] = [
+    (
+        "arm64-v8a",
+        include_bytes!(concat!(env!("OUT_DIR"), "/unity-arm64-v8a.so")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/unity-main-arm64-v8a.so")),
+    ),
+    (
+        "armeabi-v7a",
+        include_bytes!(concat!(env!("OUT_DIR"), "/unity-armeabi-v7a.so")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/unity-main-armeabi-v7a.so")),
+    ),
+];
 /// Android 17 asks apps that target it for the second one.
 const PERMISSIONS: [&str; 2] = [
     "android.permission.INTERNET",
@@ -42,7 +59,7 @@ pub fn changes(paths: &[PathBuf], token: &str) -> Result<Changes> {
     for path in paths {
         let zip = inspector::open(path)?;
         if zip.file_names().any(|name| {
-            [mv_mz::PLUGIN_FILE, RENPY, godot::SCRIPT]
+            [mv_mz::PLUGIN_FILE, RENPY, godot::SCRIPT, STARTER]
                 .iter()
                 .any(|own| name.ends_with(own))
         }) {
@@ -115,9 +132,50 @@ pub fn changes(paths: &[PathBuf], token: &str) -> Result<Changes> {
                 ),
             ]);
         }
+        EngineKind::Unity(_) => {
+            for (i, abi, starts) in &report.starters {
+                let Some((_, bridge, starter)) = UNITY.iter().find(|(name, ..)| name == abi) else {
+                    // For devices that the trainer does not run on.
+                    continue;
+                };
+                let mut zip = inspector::open(&paths[*i])?;
+                let original = inspector::read(&mut zip, &format!("lib/{abi}/{starts}"), LIMIT)?;
+                files[*i].extend(unity(abi, bridge, (starts, starter), original, token)?);
+            }
+            if files.iter().flatten().all(|(name, _)| name == MANIFEST) {
+                return Err("This Unity game has no version for ARM devices.".into());
+            }
+        }
         _ => return Err("This engine cannot be patched on Android.".into()),
     }
     Ok(Changes { package, files })
+}
+
+/// Puts the bridge beside the game's libraries. A small library takes the name
+/// of the one that starts the game, and loads the original one and the bridge.
+fn unity(
+    abi: &str,
+    bridge: &[u8],
+    (starts, starter): (&str, &[u8]),
+    original: Vec<u8>,
+    token: &str,
+) -> Result<Files> {
+    let at = bridge
+        .windows(PLACEHOLDER.len())
+        .position(|window| window == PLACEHOLDER)
+        .filter(|_| !starter.is_empty())
+        .ok_or("This build does not contain the Unity bridge.")?;
+    if token.len() != PLACEHOLDER.len() {
+        return Err("Unexpected session token.".into());
+    }
+    let mut bridge = bridge.to_vec();
+    bridge[at..at + token.len()].copy_from_slice(token.as_bytes());
+    let name = |library: &str| format!("lib/{abi}/{library}");
+    Ok(vec![
+        (name("libuniversalcheats_unity.so"), bridge),
+        (name(STARTER), original),
+        (name(starts), starter.to_vec()),
+    ])
 }
 
 fn maker(
@@ -289,6 +347,7 @@ fn compile(source: &str) -> Vec<u8> {
 }
 
 /// Wait for a patched game. It connects by itself once it runs.
+#[cfg_attr(windows, allow(dead_code))] // Its tests need Linux.
 pub fn connect(
     engine: EngineKind,
     token: &str,
@@ -298,7 +357,7 @@ pub fn connect(
     let mode = match engine {
         EngineKind::RpgMaker(_) => session::Mode::Plugins,
         // The same line protocol, without ending at the first disconnect.
-        EngineKind::RenPy | EngineKind::Godot { .. } => session::Mode::Godot,
+        EngineKind::RenPy | EngineKind::Godot { .. } | EngineKind::Unity(_) => session::Mode::Godot,
         _ => return Err(io::Error::other("No Android bridge for this engine.")),
     };
     session::listen(mode, token, state, settings)
@@ -320,6 +379,10 @@ mod tests {
     };
 
     fn run(files: &[(&str, &[u8])]) -> Result<(EngineKind, Files)> {
+        run_with("/token", files)
+    }
+
+    fn run_with(token: &str, files: &[(&str, &[u8])]) -> Result<(EngineKind, Files)> {
         let dir = tempfile::tempdir().unwrap();
         let (base, split) = (dir.path().join("base.apk"), dir.path().join("split.apk"));
         let manifest = axml::sample(true, "com.example.game", false);
@@ -330,7 +393,7 @@ mod tests {
         apk(&split, &[(MANIFEST, &manifest)]);
         assert!(changes(std::slice::from_ref(&split), "/t").is_err());
         let paths = [split, base];
-        let mut out = changes(&paths, "/token")?;
+        let mut out = changes(&paths, token)?;
         assert_eq!(out.package, "com.example.game");
         assert!(out.files[0].is_empty());
         let inspector::Kind::Supported(engine) = inspector::inspect(&paths)?.kind else {
@@ -403,6 +466,44 @@ mod tests {
         let (_, files) = run(&[(name, &script)]).unwrap();
         assert_eq!(files.len(), 2);
         assert!(run(&[(name, b"RENPY RPC2 something else")]).is_err());
+    }
+
+    #[test]
+    fn unity_starts_through_the_bridge() {
+        let token = token().unwrap();
+        let bridge = [b"code\0", PLACEHOLDER, b"\0more"].concat();
+        let original = b"original".to_vec();
+        let files = unity(
+            "arm64-v8a",
+            &bridge,
+            ("libmain.so", b"starter"),
+            original,
+            &token,
+        )
+        .unwrap();
+        let bridge = format!("code\0{token}\0more");
+        for (name, data) in [
+            ("libuniversalcheats_unity.so", bridge.as_str()),
+            ("libuniversalcheats_main.so", "original"),
+            ("libmain.so", "starter"),
+        ] {
+            assert_eq!(text(&files, &format!("lib/arm64-v8a/{name}")), data);
+        }
+        let empty = unity("arm64-v8a", b"", ("libmain.so", b""), Vec::new(), &token);
+        assert!(empty.unwrap_err().contains("does not contain"));
+        let game = |abi: &str| {
+            let library = |name: &str| format!("lib/{abi}/{name}");
+            let names = ["libunity.so", "libil2cpp.so", "libmain.so"].map(library);
+            let mut files = vec![("assets/bin/Data/a", &b"x"[..])];
+            files.extend(names.iter().map(|name| (name.as_str(), &b"x"[..])));
+            run_with(&token, &files)
+        };
+        assert!(game("x86").unwrap_err().contains("ARM"));
+        // The libraries are only there after android/build.sh.
+        if !UNITY[0].1.is_empty() {
+            let (_, files) = game("arm64-v8a").unwrap();
+            assert_eq!(files.len(), 4);
+        }
     }
 
     #[test]

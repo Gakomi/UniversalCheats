@@ -56,7 +56,13 @@ pub struct Report {
     pub kind: Kind,
     /// Which APK holds the RPG Maker plugin list, and its name inside.
     pub registry: Option<(usize, String)>,
+    /// The library that starts a Unity game: its APK, ABI and file name.
+    pub starters: Vec<(usize, String, &'static str)>,
 }
+
+/// Unity loads the first one before anything else. Games with the newer
+/// `GameActivity` can come without it and start with the second one.
+const STARTERS: [&str; 2] = ["libmain.so", "libgame.so"];
 
 pub fn open(path: &std::path::Path) -> Result<Zip, String> {
     let file = File::open(path).map_err(|e| format!("Cannot open APK: {e}"))?;
@@ -94,6 +100,7 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
     let (mut registry, mut mz, mut renpy) = (None, false, false);
     let (mut godot, mut major, mut project) = (false, None, None);
     let (mut unity, mut data, mut il2cpp, mut mono) = (false, false, false, false);
+    let mut starters = Vec::new();
     for (index, path) in paths.iter().enumerate() {
         let mut zip = open(path)?;
         let mut packs = Vec::new();
@@ -137,7 +144,11 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
                 }
                 data |= asset.starts_with("bin/data/");
             }
-            if let Some((_, library)) = name.strip_prefix("lib/").and_then(|p| p.split_once('/')) {
+            if let Some((abi, library)) = name.strip_prefix("lib/").and_then(|p| p.split_once('/'))
+            {
+                if let Some(starter) = STARTERS.into_iter().find(|name| *name == library) {
+                    starters.push((index, abi.to_owned(), starter));
+                }
                 unity |= library == "libunity.so";
                 il2cpp |= library == "libil2cpp.so";
                 mono |= library.starts_with("libmono") && library.ends_with(".so");
@@ -184,15 +195,34 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
                 _ => Kind::Detected(engine),
             }
         }
-        (false, false, false, true) => Kind::Detected(EngineKind::Unity(match (il2cpp, mono) {
-            (true, false) => UnityBackend::Il2Cpp,
-            (false, true) => UnityBackend::Mono,
-            _ => UnityBackend::Unknown,
-        })),
+        (false, false, false, true) => {
+            // Only the first one of each version of the game.
+            let main: Vec<_> = starters
+                .iter()
+                .filter(|(.., name)| *name == STARTERS[0])
+                .map(|(_, abi, _)| abi.clone())
+                .collect();
+            starters.retain(|(_, abi, name)| *name == STARTERS[0] || !main.contains(abi));
+            let backend = match (il2cpp, mono) {
+                (true, false) => UnityBackend::Il2Cpp,
+                (false, true) => UnityBackend::Mono,
+                _ => UnityBackend::Unknown,
+            };
+            let engine = EngineKind::Unity(backend);
+            if starters.is_empty() || backend == UnityBackend::Unknown {
+                Kind::Detected(engine)
+            } else {
+                Kind::Supported(engine)
+            }
+        }
         (false, false, false, false) => Kind::Unknown,
         _ => Kind::Mixed,
     };
-    Ok(Report { kind, registry })
+    Ok(Report {
+        kind,
+        registry,
+        starters,
+    })
 }
 
 #[cfg(test)]
@@ -268,9 +298,18 @@ mod tests {
                 "assets/bin/Data/globalgamemanagers",
                 library,
             ];
+            let engine = EngineKind::Unity(backend);
+            assert_eq!(check(&entries, b"fixture").unwrap(), Kind::Detected(engine));
+            // The bridge starts through this library.
+            let entries = [&entries[..], &["lib/arm64-v8a/libmain.so"]].concat();
             assert_eq!(
                 check(&entries, b"fixture").unwrap(),
-                Kind::Detected(EngineKind::Unity(backend))
+                Kind::Supported(engine)
+            );
+            let entries = [&entries[..3], &["lib/arm64-v8a/libgame.so"]].concat();
+            assert_eq!(
+                check(&entries, b"fixture").unwrap(),
+                Kind::Supported(engine)
             );
         }
     }

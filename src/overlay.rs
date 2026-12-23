@@ -76,8 +76,7 @@ impl Keyboard {
                                 }
                                 let mut text = egui::RichText::new(c).monospace().size(19.);
                                 if (x, y) == (self.x, self.y) {
-                                    text =
-                                        text.background_color(egui::Color32::DARK_GREEN).strong();
+                                    text = text.background_color(crate::ui::theme::VIOLET).strong();
                                 }
                                 ui.add_sized([22., 22.], egui::Label::new(text));
                             }
@@ -683,7 +682,7 @@ impl Overlay {
                 "Press Key to Bind…"
             };
             if ui
-                .selectable_label(self.capturing, label)
+                .add(egui::Button::new(label).selected(self.capturing))
                 .on_hover_text(
                     "PageUp/Down, Home, End, Insert, Grave or F1–F12. Choose Pause from the list.",
                 )
@@ -718,7 +717,7 @@ impl Overlay {
                 },
             );
             if ui
-                .selectable_label(self.pads.capture.is_some(), label)
+                .add(egui::Button::new(label).selected(self.pads.capture.is_some()))
                 .clicked()
             {
                 self.capturing = false;
@@ -790,13 +789,13 @@ impl Overlay {
         ui.weak("While the overlay is active, this key is reserved and may not reach the game.");
         if self.active && self.hotkey.is_none() {
             ui.colored_label(
-                egui::Color32::LIGHT_YELLOW,
+                crate::ui::theme::AMBER,
                 "This key could not be reserved system-wide. Try another key or use a controller.",
             );
         }
         if let Some(error) = &self.save_error {
             ui.colored_label(
-                egui::Color32::LIGHT_YELLOW,
+                crate::ui::theme::AMBER,
                 format!("Settings not saved: {error}"),
             );
         }

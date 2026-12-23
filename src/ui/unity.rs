@@ -1,18 +1,21 @@
 use super::{
-    highlight, lock_button,
+    bulk::{Action, Bulk},
+    lock_button,
     quick::{self, Quick, command, valid},
-    scan, submit,
+    scan, submit, theme, widgets,
 };
 use crate::{
     bridges::Session,
     detector::EngineKind,
-    state::{GameState, Locks, MATCH, SharedState, Target},
+    state::{GameState, Held, MATCH, SharedState, Target},
     translator::Translator,
 };
 use eframe::egui::{self, Ui};
 
 const TABS: usize = 4;
 const SEARCH: usize = 3;
+/// How many values a bulk lock may follow by name.
+const FOLLOWED: usize = 64;
 
 #[derive(Default)]
 pub(super) struct Inspector {
@@ -23,6 +26,7 @@ pub(super) struct Inspector {
     query: [String; TABS],
     lookup: String,
     class: String,
+    bulk: Bulk,
     /// The rows this connection was asked to send.
     view: Option<&'static str>,
 }
@@ -90,23 +94,29 @@ impl Inspector {
             return;
         };
         let mut state = state.lock().unwrap();
+        if self.tab == 0 && !state.unity.speed_available {
+            let reason = "The speed of this game cannot be changed. It was built without Unity's time scale, as it never uses it.";
+            let message = &state.unity.message;
+            widgets::banner(ui, if message.is_empty() { reason } else { message });
+            return;
+        }
         if self.tab == 0 {
             super::speed_bar(ui, session, &mut state, message);
         }
         let GameState {
-            unity: data, locks, ..
+            unity: data, held, ..
         } = &mut *state;
-        let mut send = |locks: &mut Locks, edit| *message = submit(session, locks, edit);
+        let mut send = |held: &mut Held, edit| *message = submit(session, &mut held.locks, edit);
         if !data.message.is_empty() {
-            super::status_banner(ui, &data.message);
+            widgets::banner(ui, &data.message);
         }
         if self.tab == 0 {
             ui.collapsing("Advanced · one-time scale and lock", |ui| {
                 let mut scale = data.scale;
                 let restore = command("scale", "", "Float", scale.to_string());
-                highlight(ui, locks.contains_key(&restore.key()), 34.);
+                theme::row(ui, 0, held.locks.contains_key(&restore.key()), 34.);
                 ui.horizontal(|ui| {
-                    lock_button(ui, locks, restore);
+                    lock_button(ui, &mut held.locks, restore, &mut quick.editor);
                     if ui
                         .add(
                             egui::Slider::new(&mut scale, (if unity { 0.0 } else { 0.05 })..=10.0)
@@ -114,7 +124,7 @@ impl Inspector {
                         )
                         .changed()
                     {
-                        send(locks, command("scale", "", "Float", scale.to_string()));
+                        send(held, command("scale", "", "Float", scale.to_string()));
                     }
                 });
                 ui.weak(if unreal {
@@ -133,13 +143,13 @@ impl Inspector {
             ui.weak("Player controllers, player states, pawns and one additional class, including their lists, maps and structs");
             ui.horizontal_wrapped(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.class)
+                    widgets::field(&mut self.class)
                         .hint_text("Short class name")
                         .char_limit(128),
                 );
                 if ui.button("Find class").clicked() && !self.class.trim().is_empty() {
                     send(
-                        locks,
+                        held,
                         command("lookup", self.class.trim(), "", String::new()),
                     );
                 }
@@ -154,7 +164,7 @@ impl Inspector {
             });
             ui.horizontal_wrapped(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.class)
+                    widgets::field(&mut self.class)
                         .hint_text(if godot {
                             "Part of a script, node or value name"
                         } else {
@@ -163,10 +173,7 @@ impl Inspector {
                         .char_limit(128),
                 );
                 if ui.button("Find in game").clicked() {
-                    send(
-                        locks,
-                        command("class", self.class.trim(), "", String::new()),
-                    );
+                    send(held, command("class", self.class.trim(), "", String::new()));
                 }
             });
         } else if self.tab == SEARCH {
@@ -178,30 +185,23 @@ impl Inspector {
             };
             let valid = |text: &str| Target::parse(text).is_some();
             if let Some(command) = bar.show(ui, &progress, valid, |_| ()) {
-                send(locks, command.edit(""));
+                send(held, command.edit(""));
             }
         } else if self.tab == 1 {
             ui.weak("PlayerPrefs edits are saved to disk. Back up your game preferences first.");
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.lookup).hint_text("Exact preference key"),
-                );
+                ui.add(widgets::field(&mut self.lookup).hint_text("Exact preference key"));
                 if ui.button("Look up").clicked() && !self.lookup.is_empty() {
-                    send(locks, command("lookup", &self.lookup, "", String::new()));
+                    send(held, command("lookup", &self.lookup, "", String::new()));
                 }
             });
         }
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            changed = ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.query[self.tab])
-                        .hint_text("Filter this list by name, class, translation or value")
-                        .desired_width(330.),
-                )
-                .changed();
+            let hint = "Filter this list by name, class, translation or value";
+            changed = widgets::search(ui, &mut self.query[self.tab], hint, 330.).changed();
             if self.tab < SEARCH && ui.button("Rescan").clicked() {
-                send(locks, command("scan", "", "", String::new()));
+                send(held, command("scan", "", "", String::new()));
             }
         });
         let needle = self.query[self.tab].trim().to_lowercase();
@@ -234,38 +234,64 @@ impl Inspector {
             })
             .collect();
         // An empty list may only mean that the filter hides everything.
-        ui.weak(if needle.is_empty() {
+        let label = if needle.is_empty() {
             format!("{total} values shown")
         } else {
             format!("{} of {total} values match the filter above", rows.len())
-        });
-        let mut scroll = egui::ScrollArea::vertical().id_salt(("unity", self.tab));
+        };
+        if let Some(action) = self.bulk.show(ui, &label, rows.len()) {
+            let edits = rows.iter().map(|(row, _)| {
+                // Following too many objects by name would slow the game down.
+                if action == Action::Lock && rows.len() <= FOLLOWED {
+                    return quick.lock_edit(data, held, row);
+                }
+                let (group, id) = quick.address(data, held, row);
+                command(&group, &id, &row.kind, row.value.clone())
+            });
+            let edits = edits.collect();
+            self.bulk.apply(&action, edits, held);
+        }
+        let mut scroll = widgets::list(ui, ("unity", self.tab));
         if changed {
             scroll = scroll.vertical_scroll_offset(0.);
         }
-        scroll.show_rows(ui, 76., rows.len(), |ui, range| {
+        scroll.show_rows(ui, 60., rows.len(), |ui, range| {
             for i in range {
                 let (row, label) = &rows[i];
                 ui.push_id((&row.group, &row.id), |ui| {
-                    let (action, id) = quick.address(data, row);
+                    let (action, id) = quick.address(data, held, row);
                     let now = command(&action, &id, &row.kind, row.value.clone());
-                    highlight(ui, locks.contains_key(&now.key()), 58.);
-                    ui.add(egui::Label::new(label).truncate())
-                        .on_hover_text(label);
-                    ui.horizontal_wrapped(|ui| {
-                        if valid(&row.kind, &row.value) {
-                            lock_button(ui, locks, now.clone());
-                        }
-                        quick.star_row(ui, data, row, locks);
-                        ui.weak(&row.kind);
-                        if let Some(edit) = quick.editor.show(ui, &now) {
-                            send(locks, edit);
-                        }
+                    theme::row(ui, i, held.locks.contains_key(&now.key()), 60.);
+                    ui.spacing_mut().item_spacing.y = 4.;
+                    // A phone has no room for the previous value beside the editor.
+                    let narrow = ui.available_width() < 560.;
+                    let previous = |ui: &mut Ui| {
                         if let Some(previous) = &row.previous {
                             scan::previous_label(ui, previous);
                         }
+                    };
+                    let line = egui::vec2(ui.available_width(), 24.);
+                    let layout = egui::Layout::right_to_left(egui::Align::Center);
+                    ui.allocate_ui_with_layout(line, layout, |ui| {
+                        if narrow {
+                            previous(ui);
+                        }
+                        quick::name_label(ui, ui.available_width(), label);
                     });
-                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.set_height(32.);
+                        if valid(&row.kind, &row.value) {
+                            quick.lock_row(ui, data, row, held, &now);
+                        }
+                        quick.star_row(ui, data, row, held);
+                        ui.weak(&row.kind);
+                        if let Some(edit) = quick.editor.show(ui, &now, &row.name) {
+                            send(held, edit);
+                        }
+                        if !narrow {
+                            previous(ui);
+                        }
+                    });
                 });
             }
         });

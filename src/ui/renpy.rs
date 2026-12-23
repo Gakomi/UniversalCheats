@@ -1,7 +1,8 @@
 use super::{
-    highlight, lock_button,
-    quick::{self, Quick},
-    scan, submit,
+    bulk::Bulk,
+    lock_button,
+    quick::{self, Quick, editor_width},
+    scan, submit, theme, widgets,
 };
 use crate::{
     bridges::{Edit, Session},
@@ -9,7 +10,7 @@ use crate::{
     state::{GameState, SharedState},
     translator::Translator,
 };
-use eframe::egui::{self, Ui};
+use eframe::egui::Ui;
 
 const SEARCH: usize = 2;
 
@@ -17,6 +18,7 @@ const SEARCH: usize = 2;
 pub(super) struct Inspector {
     tab: usize,
     searches: [String; SEARCH],
+    bulk: Bulk,
 }
 
 impl Inspector {
@@ -54,15 +56,16 @@ impl Inspector {
         }
         let search = &mut self.searches[self.tab];
         let changed = ui
-            .add(
-                egui::TextEdit::singleline(search)
-                    .id_salt(("store-search", self.tab))
-                    .hint_text("Search by name, English translation or value")
-                    .desired_width(f32::INFINITY),
-            )
-            .changed();
+            .horizontal(|ui| {
+                let width = (ui.available_width() - 40.).min(620.);
+                let hint = "Search by name, English translation or value";
+                ui.push_id(self.tab, |ui| widgets::search(ui, search, hint, width))
+                    .inner
+                    .changed()
+            })
+            .inner;
         let needle = search.trim().to_lowercase();
-        let GameState { store, locks, .. } = &mut *state;
+        let GameState { store, held, .. } = &mut *state;
         let rows: Vec<_> = store
             .iter()
             .filter(|(_, value)| value.is_boolean() == (self.tab == 1))
@@ -74,37 +77,55 @@ impl Inspector {
                 .then_some((key, label, value))
             })
             .collect();
-        ui.weak(format!("{} matching values", rows.len()));
-        let mut scroll = egui::ScrollArea::vertical().id_salt(("store", self.tab));
+        let label = format!("{} matching values", rows.len());
+        if let Some(action) = self.bulk.show(ui, &label, rows.len()) {
+            let edit = |(key, _, value): &(&String, String, &serde_json::Value)| Edit::Store {
+                key: (*key).clone(),
+                value: (*value).clone(),
+            };
+            self.bulk
+                .apply(&action, rows.iter().map(edit).collect(), held);
+        }
+        let locks = &mut held.locks;
+        let mut scroll = widgets::list(ui, ("store", self.tab));
         if changed {
             scroll = scroll.vertical_scroll_offset(0.);
         }
         let stacked = ui.available_width() < 560.;
-        let height = if stacked { 70. } else { 34. };
+        let height = if stacked { 66. } else { 32. };
         scroll.show_rows(ui, height, rows.len(), |ui, range| {
-            for (key, label, value) in &rows[range] {
+            for index in range {
+                let (key, label, value) = &rows[index];
                 let now = Edit::Store {
                     key: (*key).clone(),
                     value: (*value).clone(),
                 };
+                let mut edited = None;
                 ui.push_id(key, |ui| {
-                    highlight(ui, locks.contains_key(&now.key()), height);
-                    ui.horizontal_wrapped(|ui| {
-                        lock_button(ui, locks, now.clone());
+                    theme::row(ui, index, locks.contains_key(&now.key()), height);
+                    ui.horizontal(|ui| {
+                        ui.set_height(32.);
+                        ui.add_enabled_ui(quick::lockable(&now), |ui| {
+                            lock_button(ui, locks, now.clone(), &mut quick.editor);
+                        });
                         quick.star(ui, now.key());
                         let width = if stacked {
-                            // The rest of this line. The editor goes on the next one.
-                            ui.available_size_before_wrap().x - 1.
+                            ui.available_width()
                         } else {
-                            ui.available_width() - 300.
+                            ui.available_width() - editor_width(ui.max_rect().width())
                         };
-                        ui.add_sized([width.max(80.), 28.], egui::Label::new(label).truncate())
-                            .on_hover_text(label);
-                        if let Some(edit) = quick.editor.show(ui, &now) {
-                            *message = submit(session, locks, edit);
+                        quick::name_label(ui, width.max(80.), label);
+                        if !stacked {
+                            edited = quick.editor.show(ui, &now, key);
                         }
                     });
+                    if stacked {
+                        ui.horizontal(|ui| edited = quick.editor.show(ui, &now, key));
+                    }
                 });
+                if let Some(edit) = edited {
+                    *message = submit(session, locks, edit);
+                }
             }
         });
     }

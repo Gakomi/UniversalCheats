@@ -102,6 +102,9 @@ public final class TrainerActivity extends NativeActivity {
                 case "statusBarHeight":
                     int idBar = getResources().getIdentifier("status_bar_height", "dimen", "android");
                     return Math.max(topInset, idBar == 0 ? 0 : getResources().getDimensionPixelSize(idBar));
+                case "keyboardHeight":
+                    WindowInsets insets = getWindow().getDecorView().getRootWindowInsets();
+                    return insets == null ? 0 : insets.getInsets(WindowInsets.Type.ime()).bottom;
                 case "update":
                     return installPackage(getPackageName());
                 case "installRuntime":

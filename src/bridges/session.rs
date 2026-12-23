@@ -2,11 +2,15 @@ use super::{godot, injector, launcher, mailbox, mv_mz, provision, renpy, rgss, u
 use crate::{
     config::SharedSettings,
     detector::Game,
-    state::{ActorField, GameState, LockKey, Locks, SharedState},
+    state::{ActorField, GameState, Held, LockKey, Locks, PATH, SharedState},
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, io, thread, time::Duration};
+use std::{
+    collections::HashSet,
+    io, thread,
+    time::{Duration, Instant},
+};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot, watch},
@@ -71,11 +75,13 @@ const FREEZE_TICK: Duration = Duration::from_millis(120);
 // Bridges drain a bounded queue once per frame.
 const LOCK_BATCH: usize = 32;
 
-/// Freeze loop bookkeeping for one connection. Bridges clamp locked values
-/// every frame; this keeps them informed and re-sends any value that drifted.
+/// What one connection knows of the locks and followed values. Bridges clamp
+/// locked values every frame; this keeps them informed and re-sends any value
+/// that drifted. A new connection starts empty, so it gets everything again.
 #[derive(Default)]
 struct Freeze {
     sent: Locks,
+    tracked: HashSet<String>,
     drifted: HashSet<LockKey>,
 }
 
@@ -88,28 +94,71 @@ impl Freeze {
             edit: &'a Edit,
         }
         let encode = |op, edit: &Edit| serde_json::to_string(&Command { op, edit }).ok();
-        let state = state.lock().unwrap();
+        let track = |action: &str, path: &str, kind: &str, value: &str| {
+            serde_json::to_string(&Edit::Unity {
+                action: action.into(),
+                id: path.into(),
+                kind: kind.into(),
+                value: value.into(),
+            })
+            .ok()
+        };
+        let mut state = state.lock().unwrap();
+        let Held {
+            locks, followed, ..
+        } = &mut state.held;
         let mut out = Vec::new();
         self.sent.retain(|key, edit| {
-            if out.len() >= LOCK_BATCH || state.locks.contains_key(key) {
+            if out.len() >= LOCK_BATCH || locks.contains_key(key) {
                 return true;
             }
             out.extend(encode("unlock", edit));
             false
         });
-        for (key, edit) in &state.locks {
+        followed.retain(|path, value| {
+            let key = LockKey::Unity(PATH.into(), path.clone());
+            if out.len() >= LOCK_BATCH || self.sent.contains_key(&key) {
+                return true;
+            }
+            let wanted = value.pinned || locks.contains_key(&key);
+            if wanted && self.tracked.insert(path.clone()) {
+                // Name the object, as others may have the same path.
+                let (group, id) = match &value.picked {
+                    Some((group, id, _)) if group != "pref" => (group.as_str(), id.as_str()),
+                    _ => ("", ""),
+                };
+                out.extend(track("track", path, group, id));
+            }
+            wanted
+        });
+        self.tracked.retain(|path| {
+            if out.len() >= LOCK_BATCH || followed.contains_key(path) {
+                return true;
+            }
+            out.extend(track("untrack", path, "", ""));
+            false
+        });
+        for (key, edit) in &state.held.locks {
             if out.len() >= LOCK_BATCH {
                 break;
+            }
+            if !self.drifted.contains(key) && self.sent.get(key) == Some(edit) {
+                continue;
             }
             // A saved lock can name an actor who has not joined yet. Snapshots of
             // these engines hold every value, so wait until this one appears.
             if !matches!(key, LockKey::Unity(..)) && state.current(key).is_none() {
                 continue;
             }
-            if self.drifted.remove(key) || self.sent.get(key) != Some(edit) {
-                out.extend(encode("lock", edit));
-                self.sent.insert(key.clone(), edit.clone());
-            }
+            self.drifted.remove(key);
+            out.extend(encode("lock", edit));
+            self.sent.insert(key.clone(), edit.clone());
+        }
+        // An unlock must reach the bridge before edits made after it.
+        while out.len() < LOCK_BATCH
+            && let Some(edit) = state.held.outbox.pop_front()
+        {
+            out.extend(serde_json::to_string(&edit).ok());
         }
         out
     }
@@ -117,6 +166,10 @@ impl Freeze {
     fn observe(&mut self, state: &GameState) {
         self.drifted = state.drifted().cloned().collect();
     }
+}
+
+fn speed_command(speed: f32) -> String {
+    format!(r#"{{"cmd":"set_speed","speed":{speed}}}"#)
 }
 
 #[derive(Deserialize)]
@@ -128,7 +181,7 @@ enum Kind {
     Snapshot,
     Error,
     Waiting,
-    /// Sent by the Unreal mod while the game thread is busy.
+    /// The game's own thread is busy or paused, but the bridge is there.
     Beat,
 }
 
@@ -143,11 +196,53 @@ struct Incoming {
     message: Option<String>,
 }
 
+const LIVE: &str = "Connected · Live";
+/// Snapshots arrive several times per second.
+const QUIET: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
 struct Status {
     connected: bool,
     toggle: bool,
     text: String,
     edits: Option<mpsc::Sender<String>>,
+    /// The last message of the game, and the usual time between two of them.
+    heard: Option<Instant>,
+    interval: Duration,
+    /// Only the bridge answers, as the game does not go on.
+    paused: bool,
+}
+
+impl Status {
+    fn new(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    fn hear(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.heard.replace(now) {
+            let step = now - last;
+            // Pauses would hide how fast the connection is.
+            if step < QUIET {
+                self.interval = match self.interval {
+                    Duration::ZERO => step,
+                    usual => (usual * 7 + step) / 8,
+                };
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health {
+    /// Values arrive.
+    Live,
+    /// Connected, but no values yet or for a while.
+    Quiet,
+    Waiting,
 }
 
 pub struct Session {
@@ -164,9 +259,9 @@ impl Session {
         let (edits, _) = mpsc::channel(1);
         let (_, status) = watch::channel(Status {
             connected: true,
-            toggle: false,
-            text: "Connected".into(),
             edits: Some(edits),
+            heard: Some(Instant::now()),
+            ..Status::new(LIVE)
         });
         let (stop, stopped) = oneshot::channel();
         let worker = thread::spawn(|| {
@@ -186,8 +281,40 @@ impl Session {
     pub fn toggle(&self) -> bool {
         self.status.borrow().toggle
     }
+    #[cfg(all(test, target_os = "linux"))]
     pub fn status(&self) -> String {
         self.status.borrow().text.clone()
+    }
+    /// How the connection is doing, in a few words and in detail.
+    pub fn health(&self) -> (Health, String, String) {
+        let status = self.status.borrow();
+        let Some(heard) = status.heard.filter(|_| status.connected) else {
+            return (Health::Waiting, status.text.clone(), String::new());
+        };
+        if status.paused {
+            let detail = "The game is paused or loading. Switch to it or tap it: it applies changes and sends its values once it goes on.";
+            return (
+                Health::Quiet,
+                "Connected · Game paused".into(),
+                detail.into(),
+            );
+        }
+        let age = heard.elapsed();
+        let mut detail = format!("Last update {:.1} s ago", age.as_secs_f32());
+        if !status.interval.is_zero() {
+            detail += &format!(", usually every {} ms", status.interval.as_millis());
+        }
+        if age >= QUIET {
+            detail += ". The game may be loading, paused or minimized.";
+            let text = format!("Connected · No update for {} s", age.as_secs());
+            return (Health::Quiet, text, detail);
+        }
+        let health = if status.edits.is_some() {
+            Health::Live
+        } else {
+            Health::Quiet
+        };
+        (health, status.text.clone(), detail)
     }
     pub fn live(&self) -> bool {
         self.status.borrow().edits.is_some()
@@ -197,16 +324,16 @@ impl Session {
     }
     pub fn set_speed(&self, speed: f32) -> Result<(), String> {
         if !(0.25..=10.0).contains(&speed) {
-            return Err("Speed must be between 0.25× and 10×".into());
+            return Err("Speed must be between 0.25× and 10×.".into());
         }
-        self.enqueue(format!(r#"{{"cmd":"set_speed","speed":{speed}}}"#))
+        self.enqueue(speed_command(speed))
     }
     fn enqueue(&self, edit: String) -> Result<(), String> {
         self.status
             .borrow()
             .edits
             .as_ref()
-            .ok_or("Waiting for game state")?
+            .ok_or("Waiting for game state.")?
             .try_send(edit)
             .map_err(|e| format!("Edit not sent: {e}"))
     }
@@ -220,7 +347,7 @@ impl Session {
         match self.worker.take() {
             Some(w) => w
                 .join()
-                .map_err(|_| io::Error::other("Bridge worker stopped unexpectedly"))?,
+                .map_err(|_| io::Error::other("Bridge worker stopped unexpectedly."))?,
             None => Ok("Disconnected".into()),
         }
     }
@@ -393,12 +520,7 @@ pub(super) fn launch_and_connect(
     };
     *state.lock().unwrap() = GameState::default();
     let (stop, stopped) = oneshot::channel();
-    let (tx, status) = watch::channel(Status {
-        connected: false,
-        toggle: false,
-        text: "Waiting for game…".into(),
-        edits: None,
-    });
+    let (tx, status) = watch::channel(Status::new("Waiting for game…"));
     let settings = options.settings.clone();
     #[cfg(not(target_os = "android"))]
     let memory = (mode == Mode::Memory)
@@ -486,12 +608,7 @@ pub(super) fn attach(
         .build()?;
     let guard = std::net::TcpListener::bind(("127.0.0.1", rgss::PORT))?;
     let (stop, stopped) = oneshot::channel();
-    let (tx, status) = watch::channel(Status {
-        connected: false,
-        toggle: false,
-        text: "Attaching…".into(),
-        edits: None,
-    });
+    let (tx, status) = watch::channel(Status::new("Attaching…"));
     *state.lock().unwrap() = GameState::default();
     let worker = thread::Builder::new()
         .name("attached-game".into())
@@ -528,12 +645,7 @@ pub(super) fn listen(
         .block_on(TcpListener::bind(("127.0.0.1", port)))
         .map_err(|e| io::Error::other(format!("Cannot bind 127.0.0.1:{port}: {e}")))?;
     let (stop, stopped) = oneshot::channel();
-    let (tx, status) = watch::channel(Status {
-        connected: false,
-        toggle: false,
-        text: "Waiting for game…".into(),
-        edits: None,
-    });
+    let (tx, status) = watch::channel(Status::new("Waiting for game…"));
     *state.lock().unwrap() = GameState::default();
     let token = token.to_owned();
     let worker = thread::Builder::new()
@@ -578,7 +690,6 @@ async fn serve_memory(
     token: &str,
     launch: Option<&str>,
 ) -> io::Result<String> {
-    use std::time::Instant;
     let mut processes = sysinfo::System::new();
     let mut ended: Option<Instant> = None;
     loop {
@@ -593,7 +704,10 @@ async fn serve_memory(
                 memory_exchange(process, state, status, token, launch.is_none()).await;
                 // Addresses, pins and locks must never migrate to a successor.
                 if launch.is_some() {
-                    *state.lock().unwrap() = GameState::default();
+                    let mut state = state.lock().unwrap();
+                    let speed = state.held.speed;
+                    *state = GameState::default();
+                    state.held.speed = speed;
                 }
                 // One that ends right away was a launcher or is starting again.
                 // Then the monitor decides, which waits longer.
@@ -631,6 +745,9 @@ async fn serve_files(
     }
 }
 
+/// How long a Ren'Py game may take to load its scripts again.
+const RELOAD: Duration = Duration::from_secs(12);
+
 async fn serve(
     listener: TcpListener,
     path: String,
@@ -639,14 +756,21 @@ async fn serve(
     mode: Mode,
     settings: SharedSettings,
 ) -> io::Result<String> {
+    let mut played = false;
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = if played && mode == Mode::RenPy {
+            // The script connects once per start. Reloading it is another start.
+            match tokio::time::timeout(RELOAD, listener.accept()).await {
+                Ok(connection) => connection?,
+                Err(_) => return Ok("Ren'Py disconnected.".into()),
+            }
+        } else {
+            listener.accept().await?
+        };
         if matches!(mode, Mode::RenPy | Mode::Rgss | Mode::Godot) {
             if let Some(lines) = rgss::authenticate(stream, &path).await {
                 exchange(lines, &state, &status, None).await;
-                if mode == Mode::RenPy {
-                    return Ok("Ren'Py disconnected.".into());
-                }
+                played = true;
             }
             continue;
         }
@@ -668,11 +792,28 @@ async fn exchange<S, E>(
 {
     let (edits, mut commands) = mpsc::channel::<String>(128);
     status.send_modify(|s| {
-        s.connected = true;
-        s.text = "Connected · Load a save or start a game".into();
-        s.edits = None;
+        *s = Status {
+            connected: true,
+            toggle: s.toggle,
+            heard: Some(Instant::now()),
+            ..Status::new("Connected · Load a save or start a game")
+        };
     });
+    {
+        // Objects have other numbers after a restart, so only locks by name
+        // still mean the same value. Unsent edits are stale.
+        let held = &mut state.lock().unwrap().held;
+        held.outbox.clear();
+        held.locks.retain(|key, _| match key {
+            LockKey::Unity(action, _) => [PATH, "pref", "scale"].contains(&action.as_str()),
+            _ => true,
+        });
+        for value in held.followed.values_mut() {
+            value.picked = None;
+        }
+    }
     let mut live = false;
+    let mut greeted = false;
     let mut freeze = Freeze::default();
     // The bridge script starts out listening for the default key.
     let mut hotkey = crate::config::ToggleKey::default();
@@ -701,6 +842,10 @@ async fn exchange<S, E>(
                 if socket.send(text).await.is_err() { break; }
             }
             frame = socket.next() => {
+                let was_live = live;
+                if matches!(frame, Some(Ok(_))) {
+                    status.send_modify(Status::hear);
+                }
                 match frame {
                     Some(Ok(data)) => match serde_json::from_str(&data) {
                         Ok(Incoming {kind: Kind::Overlay,..}) => status.send_modify(|s| s.toggle = !s.toggle),
@@ -710,22 +855,18 @@ async fn exchange<S, E>(
                             state.unity = unity;
                             freeze.observe(&state);
                             drop(state);
-                            if !live {
-                                status.send_modify(|s| { s.text = "Live".into(); s.edits = Some(edits.clone()); });
-                                live = true;
-                            }
+                            status.send_modify(|s| s.paused = false);
+                            live = true;
                         }
                         Ok(Incoming { kind: Kind::Snapshot, state: Some(snapshot), .. }) => {
                             let mut state = state.lock().unwrap();
                             state.replace(snapshot);
                             freeze.observe(&state);
                             drop(state);
-                            if !live {
-                                status.send_modify(|s| { s.text = "Live".into(); s.edits = Some(edits.clone()); });
-                                live = true;
-                            }
+                            status.send_modify(|s| s.paused = false);
+                            live = true;
                         }
-                        Ok(Incoming { kind: Kind::Beat, .. }) => {}
+                        Ok(Incoming { kind: Kind::Beat, .. }) => status.send_modify(|s| s.paused = true),
                         Ok(Incoming { kind: Kind::Waiting, .. }) => {
                             live = false;
                             status.send_modify(|s| { s.text = "Waiting for game data…".into(); s.edits = None; });
@@ -741,11 +882,23 @@ async fn exchange<S, E>(
                     },
                     Some(Err(_)) | None => break,
                 }
+                if live && !was_live {
+                    status.send_modify(|s| { s.text = LIVE.into(); s.edits = Some(edits.clone()); });
+                    // The game starts at its own speed.
+                    let speed = state.lock().unwrap().held.speed;
+                    if !std::mem::replace(&mut greeted, true)
+                        && let Some(speed) = speed.filter(|s| *s != 1.)
+                        && socket.send(speed_command(speed)).await.is_err()
+                    {
+                        break;
+                    }
+                }
             }
         }
     }
     status.send_modify(|s| {
         s.connected = false;
+        s.paused = false;
         s.text = "Connection lost · waiting for game…".into();
         s.edits = None;
     });
@@ -757,12 +910,7 @@ async fn rgss_tcp_protocol() {
     use tokio_util::codec::{Framed, LinesCodec};
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (tx, mut rx) = watch::channel(Status {
-        connected: false,
-        toggle: false,
-        text: String::new(),
-        edits: None,
-    });
+    let (tx, mut rx) = watch::channel(Status::default());
     let state = SharedState::default();
     let server = tokio::spawn(serve(
         listener,
@@ -784,12 +932,12 @@ async fn rgss_tcp_protocol() {
         sender.send(serde_json::to_string(&Edit::Item { id: 5, value: 9 }).unwrap()).await.unwrap();
         assert_eq!(client.next().await.unwrap().unwrap(), r#"{"type":"item","id":5,"value":9}"#);
         let lock = r#"{"op":"lock","type":"gold","value":42}"#;
-        state.lock().unwrap().locks.insert(LockKey::Gold, Edit::Gold { value: 42 });
+        state.lock().unwrap().held.locks.insert(LockKey::Gold, Edit::Gold { value: 42 });
         assert_eq!(client.next().await.unwrap().unwrap(), lock);
         // Drift re-sends the lock, and the snapshot must not erase it.
         client.send(r#"{"type":"snapshot","state":{"gold":7,"actors":{},"items":{},"switches":{},"variables":{}}}"#).await.unwrap();
         assert_eq!(client.next().await.unwrap().unwrap(), lock);
-        state.lock().unwrap().locks.clear();
+        state.lock().unwrap().held.locks.clear();
         sender.send(serde_json::to_string(&Edit::Gold { value: 1 }).unwrap()).await.unwrap();
         assert_eq!(client.next().await.unwrap().unwrap(), r#"{"op":"unlock","type":"gold","value":42}"#);
         assert_eq!(client.next().await.unwrap().unwrap(), r#"{"type":"gold","value":1}"#);
@@ -803,12 +951,7 @@ async fn loopback_protocol() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let settings = SharedSettings::default();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let (tx, mut rx) = watch::channel(Status {
-        connected: false,
-        toggle: false,
-        text: String::new(),
-        edits: None,
-    });
+    let (tx, mut rx) = watch::channel(Status::default());
     let state = SharedState::default();
     let server = tokio::spawn(serve(
         listener,
@@ -834,4 +977,92 @@ async fn loopback_protocol() {
         drop(rx.wait_for(|s| s.edits.is_none()).await.unwrap());
     }).await.unwrap();
     server.abort();
+}
+
+/// A game that restarts gets its speed, locks and pinned values again.
+#[tokio::test]
+async fn a_new_connection_gets_everything_again() {
+    use crate::state::Followed;
+    use tokio::net::TcpStream;
+    use tokio_util::codec::{Framed, LinesCodec};
+    const SNAPSHOT: &str = r#"{"type":"unity","unity":{"scale":1.0,"rows":[],"message":""}}"#;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = watch::channel(Status::default());
+    let state = SharedState::default();
+    let value = |action: &str, id: &str| Edit::Unity {
+        action: action.into(),
+        id: id.into(),
+        kind: "Int".into(),
+        value: "5".into(),
+    };
+    {
+        let held = &mut state.lock().unwrap().held;
+        held.speed = Some(2.);
+        for (path, pinned) in [("Player.hp", false), ("Player.name", true)] {
+            let picked = Some(("field".into(), format!("7:{path}"), 7));
+            held.followed
+                .insert(path.into(), Followed { pinned, picked });
+        }
+        for edit in [value(PATH, "Player.hp"), value("field", "9:mp")] {
+            held.locks.insert(edit.key(), edit);
+        }
+    }
+    let server = tokio::spawn(serve(
+        listener,
+        "/session".into(),
+        state.clone(),
+        tx,
+        Mode::Godot,
+        Default::default(),
+    ));
+    let track = |id: &str| {
+        format!(r#"{{"type":"unity","action":"track","id":"{id}","kind":"","value":""}}"#)
+    };
+    let lock =
+        r#"{"op":"lock","type":"unity","action":"path","id":"Player.hp","kind":"Int","value":"5"}"#;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..2 {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let mut client = Framed::new(stream, LinesCodec::new());
+            client.send("/session").await.unwrap();
+            client.send(SNAPSHOT).await.unwrap();
+            // The row number of another run could now be another object, so it is
+            // neither used to find a value nor locked.
+            for expected in [
+                speed_command(2.),
+                track("Player.hp"),
+                track("Player.name"),
+                lock.into(),
+            ] {
+                assert_eq!(client.next().await.unwrap().unwrap(), expected);
+            }
+            assert!(!rx.borrow().paused);
+            client.send(r#"{"type":"beat"}"#).await.unwrap();
+            drop(rx.wait_for(|s| s.paused).await.unwrap());
+            client.send(SNAPSHOT).await.unwrap();
+            drop(rx.wait_for(|s| !s.paused).await.unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    drop(rx.wait_for(|s| !s.connected).await.unwrap());
+    server.abort();
+
+    // Unlock first, then stop following, then send edits in small batches.
+    let mut freeze = Freeze::default();
+    assert_eq!(freeze.commands(&state).len(), 3);
+    {
+        let held = &mut state.lock().unwrap().held;
+        held.locks.clear();
+        held.outbox
+            .extend((0..40).map(|_| value(PATH, "Player.name")));
+    }
+    let commands = freeze.commands(&state);
+    assert_eq!(commands.len(), LOCK_BATCH);
+    assert_eq!(commands[0], lock.replace("lock", "unlock"));
+    assert_eq!(commands[1], track("Player.hp").replace("track", "untrack"));
+    assert_eq!(state.lock().unwrap().held.followed.len(), 1);
+    assert_eq!(freeze.commands(&state).len(), 10);
+    assert!(freeze.commands(&state).is_empty());
 }

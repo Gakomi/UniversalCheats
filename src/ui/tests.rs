@@ -1,0 +1,688 @@
+//! Draws whole screens and clicks through them.
+use super::*;
+use crate::{
+    detector::{Engine, UnityBackend},
+    state::{Actor, Named, UnityRow},
+};
+
+/// Draws the trainer on a Steam Deck. Returns every visible text with its
+/// place, after checking that nothing sticks out on the right.
+fn deck_frame(
+    ctx: &egui::Context,
+    trainer: &mut Trainer,
+    click: Option<egui::Pos2>,
+) -> Vec<(String, egui::Rect)> {
+    let size = egui::vec2(1280., 800.) / DECK_ZOOM;
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let mut texts = Vec::new();
+    // Press, release, and one frame to show the result.
+    for step in 0..3 {
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        if let Some(pos) = click.filter(|_| step < 2) {
+            input.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: step == 0,
+                    modifiers: Default::default(),
+                },
+            ];
+        }
+        texts.clear();
+        for egui::epaint::ClippedShape { clip_rect, shape } in
+            ctx.run(input, |ctx| trainer.render(ctx)).shapes
+        {
+            let (rect, text) = match shape {
+                egui::Shape::Text(text) => (
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                    text.galley.text().to_owned(),
+                ),
+                egui::Shape::Rect(shape) => (shape.rect, String::new()),
+                _ => continue,
+            };
+            if !clip_rect.intersects(rect) || !rect.is_finite() {
+                continue;
+            }
+            // Text fields scroll their content, so only the field must fit.
+            let field = clip_rect.width() < 400.;
+            let right = if field {
+                clip_rect.right()
+            } else {
+                rect.right()
+            };
+            let limit = if field {
+                screen
+            } else {
+                clip_rect.intersect(screen)
+            }
+            .right()
+                + 1.;
+            assert!(right <= limit, "{text:?} {rect:?} past {limit}");
+            if !text.is_empty() {
+                texts.push((text, rect));
+            }
+        }
+    }
+    texts
+}
+
+#[test]
+fn deck_launcher_and_settings_fit() {
+    let ctx = egui::Context::default();
+    let mut trainer = Trainer::new(None);
+    trainer.install_style(&ctx);
+    trainer.show_settings = true;
+    trainer.scanning = None;
+    let texts = deck_frame(&ctx, &mut trainer, None);
+    assert!(trainer.compact);
+    assert!(texts.iter().any(|(text, _)| text.contains("Speed Toggle")));
+    assert!(
+        texts
+            .iter()
+            .any(|(text, _)| text.contains("Press Controller Button"))
+    );
+}
+
+#[test]
+fn deck_game_panels_fit() {
+    let long = "とても長い名前 A very long name that does not fit into one line ".repeat(4);
+    let row = |group: &str, kind: &str, value: &str| UnityRow {
+        id: format!("{group}{kind}"),
+        group: group.into(),
+        owner: if group == "match" { group } else { &long }.into(),
+        class_name: long.clone(),
+        instance: 123_456,
+        name: if group == "match" { "0012F4A8" } else { &long }.into(),
+        kind: kind.into(),
+        value: value.into(),
+        previous: (group == "match").then(|| value.into()),
+    };
+    let rpg = &[
+        "Party & Gold",
+        "Items",
+        "Switches",
+        "Variables",
+        "Search by Value",
+    ][..];
+    let unity = &[
+        "Speed & TimeScale",
+        "PlayerPrefs",
+        "Class & Object Inspector",
+    ][..];
+    for (engine, scripts, tabs) in [
+        (EngineKind::RpgMaker(Engine::MV), Scripts::Unavailable, rpg),
+        (
+            EngineKind::RenPy,
+            Scripts::Unavailable,
+            &["Store Variables", "Flags (Booleans)", "Search by Value"],
+        ),
+        (EngineKind::Unity(UnityBackend::Mono), Scripts::Unity, unity),
+        (
+            EngineKind::Unreal,
+            Scripts::Unreal,
+            &["Speed & TimeScale", "Globals"],
+        ),
+        (
+            EngineKind::Godot {
+                major: 4,
+                csharp: false,
+            },
+            Scripts::Godot,
+            &[
+                "Speed & TimeScale",
+                "Autoloads & Globals",
+                "Search by Value",
+            ],
+        ),
+        (EngineKind::WolfRpg, Scripts::Memory, &["Search by Value"]),
+        (
+            EngineKind::GenericMemory,
+            Scripts::Memory,
+            &["Search by Value"],
+        ),
+    ] {
+        let ctx = egui::Context::default();
+        let mut trainer = Trainer::new(None);
+        trainer.install_style(&ctx);
+        trainer.scanning = None;
+        let game = Game {
+            root: long.trim().into(),
+            executable: Some(PathBuf::from(long.trim())),
+            engine,
+            has_anticheat: false,
+            scripts,
+        };
+        trainer.quick = Quick::new(&game, String::new());
+        trainer.game = Some(game);
+        // The launcher with this game selected, then the connected game.
+        deck_frame(&ctx, &mut trainer, None);
+        trainer.session = Some(Session::test());
+        {
+            let mut state = trainer.state.lock().unwrap();
+            state.gold = 99_999_999;
+            state.unity.scale = 1.;
+            state.unity.speed_available =
+                !matches!(engine, EngineKind::WolfRpg | EngineKind::GenericMemory);
+            state.unity.matches = 123_456;
+            state.unity.message = long.clone();
+            for group in ["pref", "field", "global", "match"] {
+                for (kind, value) in [
+                    ("Int", "-2147483648"),
+                    ("Bool", "true"),
+                    ("String", long.as_str()),
+                ] {
+                    state.unity.rows.push(row(group, kind, value));
+                }
+            }
+            for id in 1..4 {
+                state.actors.insert(
+                    id,
+                    Actor {
+                        name: long.clone(),
+                        level: 99,
+                        hp: 999_999,
+                        mp: 999_999,
+                        exp: 999_999_999,
+                        stats: [999_999; 8],
+                    },
+                );
+                let name = || long.clone();
+                state.items.insert(
+                    id,
+                    Named {
+                        name: name(),
+                        value: 99,
+                    },
+                );
+                state.switches.insert(
+                    id,
+                    Named {
+                        name: name(),
+                        value: true,
+                    },
+                );
+                let value = serde_json::json!({ "text": long });
+                state.variables.insert(
+                    id,
+                    Named {
+                        name: name(),
+                        value,
+                    },
+                );
+                let value: [serde_json::Value; 3] = [long.as_str().into(), true.into(), 5.into()];
+                let value = value[id as usize - 1].clone();
+                state.store.insert(format!("{id} {long}"), value);
+            }
+        }
+        let click = |trainer: &mut Trainer, title: &str| {
+            let texts = deck_frame(&ctx, trainer, None);
+            // "🔒" is not "🔒 Lock All Shown".
+            let place = texts
+                .iter()
+                .find(|(text, _)| text == title)
+                .or_else(|| texts.iter().find(|(text, _)| text.starts_with(title)));
+            let (_, place) = place.unwrap_or_else(|| panic!("no {title} in {texts:?}"));
+            deck_frame(&ctx, trainer, Some(place.center()))
+        };
+        for tab in tabs {
+            let mut texts = click(&mut trainer, tab);
+            if tab == &tabs[0] && engine != EngineKind::GenericMemory {
+                for label in ["Speed Hack", "1×", "1.5×", "2×", "3×", "5×", "10×"] {
+                    assert!(
+                        texts.iter().any(|(text, _)| text == label),
+                        "{engine:?}: {label}"
+                    );
+                }
+            }
+            let snapshot = !matches!(engine, EngineKind::Unity(_) | EngineKind::Godot { .. })
+                && !matches!(engine, EngineKind::WolfRpg | EngineKind::GenericMemory);
+            if *tab == "Search by Value" && snapshot {
+                texts = click(&mut trainer, "Unknown Initial Value");
+            }
+            let rows = texts.iter().any(|(text, _)| text.contains("とても長い"));
+            assert!(rows, "{engine:?} {tab} is empty");
+            if texts.iter().any(|(text, _)| text == "☆") {
+                click(&mut trainer, "☆");
+            }
+        }
+        for path in trainer.quick.paths() {
+            // The game now sends the pinned values under their paths.
+            let mut row = row("path", "String", &long);
+            row.id = path;
+            trainer.state.lock().unwrap().unity.rows.push(row);
+        }
+        // One value from each tab, with the longest name and a lock.
+        let texts = click(&mut trainer, "★ Quick (");
+        let rows = texts.iter().filter(|(text, _)| text == "★").count();
+        assert!((1..=tabs.len()).contains(&rows), "{engine:?} {texts:?}");
+        assert!(!texts.iter().any(|(text, _)| text.contains("right now")));
+        click(&mut trainer, "🔒");
+        assert_eq!(trainer.state.lock().unwrap().held.locks.len(), 1);
+        click(&mut trainer, "Add");
+        trainer.disconnect();
+        let texts = click(&mut trainer, "★ Quick (");
+        assert!(texts.iter().any(|(text, _)| text == "★"));
+    }
+}
+
+#[test]
+fn glyphs_of_buttons_have_a_font() {
+    let ctx = egui::Context::default();
+    crate::fonts::install(&ctx);
+    let mut found = false;
+    let _ = ctx.run(Default::default(), |ctx| {
+        let font = egui::TextStyle::Button.resolve(&ctx.style());
+        found = ctx.fonts(|f| f.has_glyphs(&font, "🔒🔓★☆↑↓≠↺−×●…"));
+    });
+    assert!(found);
+}
+
+/// Paints triangles the way a graphics card would.
+fn paint(
+    primitives: &[egui::ClippedPrimitive],
+    textures: &std::collections::HashMap<egui::TextureId, egui::ColorImage>,
+    size: [usize; 2],
+    scale: f32,
+) -> egui::ColorImage {
+    let mut out = egui::ColorImage::filled(size, Color32::BLACK);
+    for primitive in primitives {
+        let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive else {
+            continue;
+        };
+        let texture = &textures[&mesh.texture_id];
+        let clip = primitive.clip_rect * scale;
+        for corners in mesh.indices.chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[corners[i] as usize]);
+            let [pa, pb, pc] = [a, b, c].map(|v| v.pos.to_vec2() * scale);
+            let cross = |u: egui::Vec2, v: egui::Vec2| u.x * v.y - u.y * v.x;
+            let area = cross(pb - pa, pc - pa);
+            if area == 0. {
+                continue;
+            }
+            let bounds = egui::Rect::from_points(&[pa, pb, pc].map(|p| p.to_pos2()))
+                .intersect(clip)
+                .intersect(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(size[0] as f32, size[1] as f32),
+                ));
+            if !bounds.is_positive() {
+                continue;
+            }
+            for y in bounds.top() as usize..bounds.bottom().ceil() as usize {
+                for x in bounds.left() as usize..bounds.right().ceil() as usize {
+                    let p = egui::vec2(x as f32 + 0.5, y as f32 + 0.5);
+                    let parts = [
+                        cross(pb - p, pc - p) / area,
+                        cross(pc - p, pa - p) / area,
+                        cross(pa - p, pb - p) / area,
+                    ];
+                    if parts.iter().any(|w| *w < 0.) || !clip.contains(p.to_pos2()) {
+                        continue;
+                    }
+                    let mix = |of: &dyn Fn(&egui::epaint::Vertex) -> f32| {
+                        of(&a) * parts[0] + of(&b) * parts[1] + of(&c) * parts[2]
+                    };
+                    let texel = sample(texture, mix(&|v| v.uv.x), mix(&|v| v.uv.y));
+                    let pixel = &mut out.pixels[y * size[0] + x];
+                    let source: [f32; 4] = std::array::from_fn(|i| {
+                        mix(&|v| v.color.to_array()[i].into()) * texel[i] / 255.
+                    });
+                    let back = pixel.to_array();
+                    let [r, g, b, a] = std::array::from_fn(|i| {
+                        (source[i] + f32::from(back[i]) * (1. - source[3] / 255.)).round() as u8
+                    });
+                    *pixel = Color32::from_rgba_premultiplied(r, g, b, a);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn sample(texture: &egui::ColorImage, u: f32, v: f32) -> [f32; 4] {
+    let [w, h] = texture.size;
+    let (x, y) = (u * w as f32 - 0.5, v * h as f32 - 0.5);
+    let mut out = [0.; 4];
+    for (dx, dy) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.)] {
+        let weight = (1. - (x - x.floor() - dx).abs()) * (1. - (y - y.floor() - dy).abs());
+        let at = |v: f32, most: usize| (v.max(0.) as usize).min(most - 1);
+        let texel = texture.pixels[at(y.floor() + dy, h) * w + at(x.floor() + dx, w)];
+        for (sum, part) in out.iter_mut().zip(texel.to_array()) {
+            *sum += weight * f32::from(part);
+        }
+    }
+    out
+}
+
+/// A connected game with the values of a usual save.
+fn demo(engine: EngineKind, title: &str, scripts: Scripts) -> Trainer {
+    let mut trainer = Trainer::new(None);
+    trainer.scanning = None;
+    let game = Game {
+        root: PathBuf::from("/games").join(title),
+        executable: Some(PathBuf::from("/games").join(title).join("Game.exe")),
+        engine,
+        has_anticheat: false,
+        scripts,
+    };
+    trainer.quick = Quick::new(&game, title.into());
+    trainer.game = Some(game);
+    trainer.session = Some(Session::test());
+    let mut state = trainer.state.lock().unwrap();
+    state.gold = 48_250;
+    for (id, name, level) in [(1, "Reid", 24), (2, "Priscilla", 22), (3, "Gale", 23)] {
+        let actor = Actor {
+            name: name.into(),
+            level,
+            hp: 1_240,
+            mp: 312,
+            exp: 48_210,
+            stats: [1_400, 350, 88, 74, 91, 66, 52, 40],
+        };
+        state.actors.insert(id, actor);
+    }
+    let items = "Potion,High Potion,Elixir,Antidote,Iron Key,Bomb,Phoenix Feather,Tent";
+    for (id, name) in (1..).zip(items.split(',')) {
+        let (name, value) = (name.into(), id * 3 % 17);
+        state.items.insert(id, Named { name, value });
+    }
+    let variables = [
+        ("Chapter", serde_json::json!(4)),
+        ("Priscilla Affection", serde_json::json!(35)),
+        ("Reputation", serde_json::json!(1_200)),
+        ("Player Name", serde_json::json!("Reid")),
+        ("Party Order", serde_json::json!([1, 3, 2])),
+        ("Playtime", serde_json::json!(512.5)),
+        ("Door Open", serde_json::json!(true)),
+    ];
+    for (id, (name, value)) in (1..).zip(variables) {
+        if !value.is_array() {
+            let key = name.to_lowercase().replace(' ', "_");
+            state.store.insert(key, value.clone());
+        }
+        state.variables.insert(
+            id,
+            Named {
+                name: name.into(),
+                value,
+            },
+        );
+    }
+    for (id, name, kind, value) in [
+        (1, "gold", "Int", "48250"),
+        (2, "health", "Float", "86.5"),
+        (3, "affection", "Int", "35"),
+        (4, "isInvincible", "Bool", "false"),
+        (5, "playerName", "String", "Reid"),
+        (6, "stamina", "Byte", "100"),
+    ] {
+        for group in ["global", "field", "match"] {
+            state.unity.rows.push(UnityRow {
+                id: format!("{id}"),
+                group: group.into(),
+                owner: "Player".into(),
+                class_name: "PlayerStats".into(),
+                instance: 1,
+                name: name.into(),
+                kind: kind.into(),
+                value: value.into(),
+                previous: Some("40".into()),
+            });
+        }
+    }
+    state.unity.scale = 1.;
+    state.unity.speed_available = true;
+    state.unity.matches = 6;
+    drop(state);
+    trainer
+}
+
+/// Clicks a text and draws the result, `size` in points.
+fn shot(
+    ctx: &egui::Context,
+    trainer: &mut Trainer,
+    size: egui::Vec2,
+    scale: f32,
+    clicks: &[&str],
+) -> egui::ColorImage {
+    let mut textures = std::collections::HashMap::new();
+    let mut events = Vec::new();
+    let mut clicks = clicks.iter();
+    ctx.set_pixels_per_point(scale);
+    // The first frames only measure, and the last ones have no pointer.
+    let mut last = 0;
+    for step in 0.. {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events: std::mem::take(&mut events),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| trainer.render(ctx));
+        for (id, delta) in output.textures_delta.set {
+            let egui::ImageData::Color(part) = delta.image;
+            let Some([left, top]) = delta.pos else {
+                textures.insert(id, (*part).clone());
+                continue;
+            };
+            let whole: &mut egui::ColorImage = textures.get_mut(&id).unwrap();
+            for (y, row) in part.pixels.chunks(part.size[0]).enumerate() {
+                let start = (top + y) * whole.size[0] + left;
+                whole.pixels[start..start + row.len()].copy_from_slice(row);
+            }
+        }
+        if step < 2 || last > 0 && step < last {
+            continue;
+        }
+        let next = clicks.next();
+        if next.is_none() && last == 0 {
+            events.push(egui::Event::PointerGone);
+            last = step + 2;
+            continue;
+        }
+        let Some(title) = next else {
+            let pixels = [(size.x * scale) as usize, (size.y * scale) as usize];
+            return paint(
+                &ctx.tessellate(output.shapes, scale),
+                &textures,
+                pixels,
+                scale,
+            );
+        };
+        let place = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text)
+                if text.galley.text() == *title
+                    || title.ends_with('(') && text.galley.text().starts_with(title) =>
+            {
+                Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+            }
+            _ => None,
+        });
+        let pos = place.unwrap_or_else(|| panic!("no {title}"));
+        for pressed in [true, false] {
+            events.push(egui::Event::PointerMoved(pos));
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+#[ignore = "draws the screens into the folder UNIVERSALCHEATS_SHOTS, to look at them"]
+fn draw_screens() {
+    use eframe::icon_data::IconDataExt;
+    let folder = PathBuf::from(std::env::var_os("UNIVERSALCHEATS_SHOTS").unwrap());
+    let desktop = (egui::vec2(1280., 860.), 1.25, "desktop");
+    let deck = (egui::vec2(1280., 800.) / DECK_ZOOM, DECK_ZOOM, "deck");
+    let phone = (egui::vec2(411., 860.), 2., "phone");
+    let mv = EngineKind::RpgMaker(Engine::MV);
+    let unity = EngineKind::Unity(UnityBackend::Mono);
+    let godot = EngineKind::Godot {
+        major: 4,
+        csharp: false,
+    };
+    type Screen<'a> = (&'a str, EngineKind, Scripts, &'a [&'a str]);
+    let screens: &[Screen] = &[
+        ("party", mv, Scripts::Unavailable, &["Party & Gold", "🔒"]),
+        (
+            "variables",
+            mv,
+            Scripts::Unavailable,
+            &["Variables", "🔒", "☆"],
+        ),
+        (
+            "scan",
+            mv,
+            Scripts::Unavailable,
+            &["Search by Value", "Unknown Initial Value"],
+        ),
+        (
+            "renpy",
+            EngineKind::RenPy,
+            Scripts::Unavailable,
+            &["Store Variables", "🔒"],
+        ),
+        (
+            "unity",
+            unity,
+            Scripts::Unity,
+            &["Class & Object Inspector", "🔒"],
+        ),
+        ("unity-scan", unity, Scripts::Unity, &["Search by Value"]),
+        ("unity-speed", unity, Scripts::Unity, &["Speed & TimeScale"]),
+        ("godot", godot, Scripts::Godot, &["Autoloads & Globals"]),
+        (
+            "memory",
+            EngineKind::GenericMemory,
+            Scripts::Memory,
+            &["Search by Value"],
+        ),
+        (
+            "quick",
+            mv,
+            Scripts::Unavailable,
+            &[
+                "Party & Gold",
+                "☆",
+                "Variables",
+                "☆",
+                "☆",
+                "☆",
+                "★ Quick (",
+                "🔒",
+            ],
+        ),
+        ("home", mv, Scripts::Unavailable, &[]),
+        ("settings", mv, Scripts::Unavailable, &["Settings"]),
+    ];
+    let only = std::env::var("UNIVERSALCHEATS_SHOT").unwrap_or_default();
+    for (size, scale, device) in [desktop, deck, phone] {
+        for (name, engine, scripts, clicks) in screens {
+            let name = format!("{device}-{name}");
+            if !name.contains(&only) {
+                continue;
+            }
+            let ctx = egui::Context::default();
+            let mut trainer = demo(*engine, "Star Voyage", scripts.clone());
+            trainer.install_style(&ctx);
+            if matches!(*clicks, [] | ["Settings"]) {
+                trainer.session = None;
+                trainer.recent.games = [
+                    (mv, "Star Voyage", 2.),
+                    (EngineKind::RenPy, "Summer Letters", 1.),
+                    (unity, "Hollow Depths", 1.5),
+                    (EngineKind::Unreal, "Dragon Sword", 1.),
+                    (godot, "Pixel Farm", 3.),
+                    (EngineKind::WolfRpg, "Mad Father", 1.),
+                    (EngineKind::GenericMemory, "Old Quest", 1.),
+                ]
+                .map(|(engine, title, speed)| {
+                    let path = format!("/games/{title}");
+                    let game = serde_json::json!({"path": path, "engine": engine, "title": title, "speed": speed});
+                    serde_json::from_value(game).unwrap()
+                })
+                .into();
+            }
+            let image = shot(&ctx, &mut trainer, size, scale, clicks);
+            let data = egui::IconData {
+                width: image.size[0] as u32,
+                height: image.size[1] as u32,
+                rgba: image.as_raw().to_vec(),
+            };
+            let file = folder.join(name + ".png");
+            std::fs::write(file, data.to_png_bytes().unwrap()).unwrap();
+        }
+    }
+}
+
+/// Beside a game in split screen, or on a phone held sideways.
+#[test]
+fn low_screens_scroll_to_the_values_and_back() {
+    let ctx = egui::Context::default();
+    let unity = EngineKind::Unity(UnityBackend::Mono);
+    let mut trainer = demo(unity, "Star Voyage", Scripts::Unity);
+    trainer.install_style(&ctx);
+    let size = egui::vec2(411., 560.);
+    shot(&ctx, &mut trainer, size, 1., &["Class & Object Inspector"]);
+    let mut texts = |from: [f32; 2], wheel: f32| {
+        let mut texts = Vec::new();
+        for step in 0..20 {
+            let delta = egui::vec2(0., if step == 1 { wheel } else { 0. });
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: vec![
+                    egui::Event::PointerMoved(from.into()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            };
+            let shapes = ctx.run(input, |ctx| trainer.render(ctx)).shapes;
+            texts = shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => {
+                        let place = text.galley.rect.translate(text.pos.to_vec2());
+                        let seen = shape.clip_rect.contains(place.center());
+                        seen.then(|| (text.galley.text().to_owned(), place))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        texts
+    };
+    let values = |texts: &[(String, egui::Rect)]| {
+        let values = texts
+            .iter()
+            .filter(|(text, _)| text.contains("PlayerStats"));
+        values.map(|(_, place)| place.top()).collect::<Vec<_>>()
+    };
+    // The wheel also scrolls the list if the pointer gets above it.
+    let before = texts([200., 215.], 0.);
+    assert!(before.iter().any(|(text, _)| text == "Disconnect"));
+    let below = texts([200., 215.], -2000.);
+    let tops = values(&below);
+    assert!(tops.len() >= 3, "{below:?}");
+    // There is always something else to pull down again.
+    let list = tops.iter().copied().fold(f32::MAX, f32::min);
+    let strip = below.iter().map(|(_, place)| place.top());
+    let strip = strip.filter(|top| *top > 40. && *top < list).count();
+    assert!(strip > 0, "{below:?}");
+    let back = texts([200., 215.], 2000.);
+    assert!(
+        back.iter().any(|(text, _)| text == "Disconnect"),
+        "{back:?}"
+    );
+}

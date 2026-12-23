@@ -32,7 +32,7 @@ pub use launcher::LaunchOptions;
 #[cfg(target_os = "linux")]
 pub use launcher::{Runner, proton_scripts};
 pub use recovery::{has_backup, restore_backup};
-pub use session::{Edit, Session};
+pub use session::{Edit, Health, Session};
 use std::io;
 pub use wolf_labels::{DatabaseLabel, database_labels};
 

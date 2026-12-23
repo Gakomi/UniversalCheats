@@ -1,27 +1,27 @@
 //! The ★ Quick tab. It holds the pinned values of every engine and keeps them
 //! for the next session.
-use super::{highlight, lock_button, stat_labels, submit};
+use super::{
+    bulk::Bulk,
+    lock_button,
+    rpgmaker::{lockable_variable, stat_labels},
+    share::Share,
+    submit, theme,
+    widgets::{self, chip},
+};
 use crate::{
     bridges::{Edit, Session},
-    config::QuickList,
+    config::{QuickList, Unsaved},
     detector::{EngineKind, Game},
     state::{
-        ActorField, GameState, LockKey, Locks, MATCH, PATH, QuickEntry, SharedState, UnityRow,
-        UnityState,
+        ActorField, Followed, GameState, Held, LockKey, MATCH, PATH, QuickEntry, SharedState,
+        UnityRow, UnityState, toggle_lock,
     },
     translator::Translator,
 };
-use eframe::egui::{self, Color32, RichText, Ui};
+use eframe::egui::{self, RichText, Ui, containers::menu::MenuButton};
 use serde_json::Value;
-use std::{
-    collections::{HashMap, VecDeque},
-    time::{Duration, Instant},
-};
+use std::collections::{BTreeMap, HashMap};
 
-const STAR: Color32 = Color32::from_rgb(255, 205, 96);
-/// Commands sent per frame. The session and the bridges queue a limited number.
-const BATCH: usize = 16;
-const SAVE_DELAY: Duration = Duration::from_millis(500);
 const PREFS: &str = "PlayerPrefs/";
 
 pub(super) const MEMORY_KINDS: [(&str, &str, &str); 7] = [
@@ -68,7 +68,7 @@ pub(super) fn valid(kind: &str, value: &str) -> bool {
 /// Whether a value can be held without damaging it.
 pub(super) fn lockable(now: &Edit) -> bool {
     match now {
-        Edit::Variable { value, .. } => super::lockable_variable(value),
+        Edit::Variable { value, .. } => lockable_variable(value),
         Edit::Unity { kind, value, .. } => valid(kind, value),
         _ => true,
     }
@@ -99,7 +99,7 @@ pub(super) fn text(now: &Edit) -> String {
     }
 }
 
-fn is_number(now: &Edit) -> bool {
+pub(super) fn is_number(now: &Edit) -> bool {
     match now {
         Edit::Store { value, .. } | Edit::Variable { value, .. } => value.is_number(),
         Edit::Unity { kind, .. } => !matches!(kind.as_str(), "Bool" | "String"),
@@ -109,7 +109,7 @@ fn is_number(now: &Edit) -> bool {
 
 /// `now` set to the number in `text` plus `step`, or to `text` itself. The value
 /// keeps its type. `None` if it cannot hold that.
-fn with(now: &Edit, text: &str, step: i64) -> Option<Edit> {
+pub(super) fn with(now: &Edit, text: &str, step: i64) -> Option<Edit> {
     /// The range in which JavaScript numbers are exact.
     const LARGEST: i64 = 9_007_199_254_740_991;
     let trimmed = text.trim();
@@ -152,6 +152,124 @@ fn with(now: &Edit, text: &str, step: i64) -> Option<Edit> {
     Some(edit)
 }
 
+/// The quick buttons beside a number.
+#[derive(Debug, PartialEq)]
+struct Amounts {
+    steps: &'static [(&'static str, i64)],
+    most: Option<i64>,
+}
+
+const LARGE: &[(&str, i64)] = &[("+100", 100), ("+1,000", 1_000), ("+10,000", 10_000)];
+const SMALL: &[(&str, i64)] = &[("+1", 1), ("+10", 10)];
+
+/// Small steps for levels, affection and the like, large ones for the rest.
+fn amounts(now: &Edit, name: &str) -> Amounts {
+    let (steps, most) = match now {
+        Edit::Actor { field, .. } => match field {
+            ActorField::Level => (SMALL, None),
+            ActorField::Exp => (LARGE, None),
+            ActorField::Hp | ActorField::Mp => (&LARGE[..2], Some(9_999)),
+        },
+        Edit::Stat { .. } => (SMALL, Some(999)),
+        Edit::Item { .. } => (SMALL, Some(99)),
+        Edit::Unity { kind, .. } if kind == "Byte" => (SMALL, Some(255)),
+        Edit::Unity { kind, .. } if kind == "SByte" => (SMALL, Some(127)),
+        Edit::Unity { kind, .. } if kind == "Short" => (LARGE, Some(32_767)),
+        Edit::Unity { kind, .. } if kind == "UShort" => (LARGE, Some(65_535)),
+        _ => {
+            let name = name.to_lowercase();
+            let small = [
+                "level",
+                "lvl",
+                "affection",
+                "affinity",
+                "love",
+                "friend",
+                "trust",
+                "heart",
+                "relation",
+                "rank",
+                "skill",
+                "好感",
+                "レベル",
+            ]
+            .iter()
+            .any(|word| name.contains(word));
+            if small {
+                (SMALL, None)
+            } else {
+                (LARGE, Some(999_999))
+            }
+        }
+    };
+    Amounts { steps, most }
+}
+
+fn grouped(number: i64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The width of an editor with and without room for the quick buttons.
+const WIDE: f32 = 500.;
+const NARROW: f32 = 292.;
+
+/// The space to keep free for the editor in a row of this width.
+pub(super) fn editor_width(row: f32) -> f32 {
+    if row >= 940. { WIDE } else { NARROW }
+}
+
+impl Amounts {
+    /// Returns the edit of the button that was chosen. They count from `draft`.
+    fn show(&self, ui: &mut Ui, now: &Edit, draft: &str, inline: bool) -> Option<Edit> {
+        let mut next = None;
+        let mut buttons = |ui: &mut Ui| {
+            for (label, step) in self.steps {
+                let edit = with(now, draft, *step);
+                if ui.add_enabled(edit.is_some(), chip(*label)).clicked() {
+                    next = edit;
+                }
+            }
+            if let Some(most) = self.most {
+                let edit = with(now, &most.to_string(), 0);
+                let label = if inline {
+                    "Max".into()
+                } else {
+                    format!("Max ({})", grouped(most))
+                };
+                if ui
+                    .add_enabled(edit.is_some(), chip(label))
+                    .on_hover_text(format!("Set to {}", grouped(most)))
+                    .clicked()
+                {
+                    next = edit;
+                }
+            }
+        };
+        if inline {
+            buttons(ui);
+        } else {
+            MenuButton::from_button(chip("+…"))
+                .ui(ui, |ui| buttons(ui))
+                .0
+                .on_hover_text("Add an amount");
+        }
+        next
+    }
+}
+
+/// The quick buttons of a field that has no room for them.
+pub(super) fn amount_menu(ui: &mut Ui, now: &Edit) -> Option<Edit> {
+    amounts(now, "").show(ui, now, &text(now), false)
+}
+
 /// The input field of any value. Keeps what was typed until it is applied.
 #[derive(Default)]
 pub(super) struct Editor(HashMap<LockKey, String>);
@@ -161,20 +279,39 @@ impl Editor {
         self.0.clear();
     }
 
-    /// Returns the edit to send.
-    pub(super) fn show(&mut self, ui: &mut Ui, now: &Edit) -> Option<Edit> {
+    /// What was typed for this value, if the game can store it.
+    pub(super) fn take(&mut self, now: &Edit) -> Option<Edit> {
+        let typed = with(now, self.0.get(&now.key())?, 0)?;
+        self.0.remove(&now.key());
+        Some(typed)
+    }
+
+    /// Returns the edit to send. `name` tells which quick buttons to offer.
+    pub(super) fn show(&mut self, ui: &mut Ui, now: &Edit, name: &str) -> Option<Edit> {
         if let Some(mut on) = flag(now) {
-            let changed = ui.checkbox(&mut on, "").changed();
+            let title = if on { "On" } else { "Off" };
+            let changed = ui.checkbox(&mut on, title).changed();
             return changed.then(|| with(now, &on.to_string(), 0)).flatten();
         }
-        if with(now, &text(now), 0).is_none() && !is_number(now) {
+        let number = is_number(now);
+        if !number && with(now, &text(now), 0).is_none() {
             // Lists and objects are edited as JSON in the Variables tab.
             ui.add(egui::Label::new(RichText::new(text(now)).monospace()).truncate());
             return None;
         }
+        let inline = ui.available_size_before_wrap().x >= WIDE - 40.;
         let key = now.key();
+        let typed = self.0.contains_key(&key);
         let mut draft = self.0.get(&key).cloned().unwrap_or_else(|| text(now));
-        let mut field = egui::TextEdit::singleline(&mut draft).desired_width(124.);
+        let mut next = None;
+        let mut step = |ui: &mut Ui, label: &str, hint: &str, draft: &str, step| {
+            if number && ui.add(chip(label)).on_hover_text(hint).clicked() {
+                next = with(now, draft, step);
+            }
+        };
+        step(ui, "−", "One less", &draft, -1);
+        let width = if number { 96. } else { 160. };
+        let mut field = widgets::field(&mut draft).desired_width(width);
         if matches!(now, Edit::Store { .. }) {
             // The most the Ren'Py bridge accepts.
             field = field.char_limit(256);
@@ -183,26 +320,27 @@ impl Editor {
         if field.changed() {
             self.0.insert(key.clone(), draft.clone());
         }
-        let mut next = None;
-        if is_number(now) {
-            for (label, step) in [("−", -1), ("+", 1)] {
-                if ui.button(label).clicked() {
-                    next = with(now, &draft, step);
-                }
-            }
-        }
+        step(ui, "+", "One more", &draft, 1);
         let parsed = with(now, &draft, 0);
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if ui
-            .add_enabled(parsed.is_some(), egui::Button::new("Set"))
-            .clicked()
-            || enter
-        {
+        let set = if typed && parsed.is_some() {
+            widgets::primary("Set").corner_radius(theme::RADIUS - 2)
+        } else {
+            chip("Set")
+        };
+        if ui.add_enabled(parsed.is_some(), set).clicked() || enter {
             next = parsed;
         }
-        let discard = self.0.contains_key(&key)
+        // A phone has no room for these and the button to discard.
+        if number
+            && (inline || !typed)
+            && let Some(edit) = amounts(now, name).show(ui, now, &draft, inline)
+        {
+            next = Some(edit);
+        }
+        let discard = typed
             && ui
-                .small_button("↺")
+                .add(chip("↺"))
                 .on_hover_text("Discard the new value")
                 .clicked();
         if discard || next.is_some() {
@@ -221,21 +359,25 @@ pub(super) fn tab<T: PartialEq>(
     title: &str,
 ) {
     let selected = !quick.open && *current == page;
-    if ui.selectable_label(selected, title).clicked() {
+    if widgets::tab(ui, selected, title).clicked() {
         *current = page;
         quick.open = false;
     }
 }
 
-fn star(ui: &mut Ui, mut pinned: bool) -> bool {
+fn star(ui: &mut Ui, pinned: bool) -> bool {
     let (glyph, hint) = if pinned {
         ("★", "Remove from the Quick tab")
     } else {
         ("☆", "Pin to the Quick tab")
     };
-    ui.toggle_value(&mut pinned, RichText::new(glyph).color(STAR))
+    widgets::toggle(ui, pinned, glyph, theme::AMBER)
         .on_hover_text(hint)
-        .changed()
+        .clicked()
+}
+
+fn path_key(path: &str) -> LockKey {
+    LockKey::Unity(PATH.into(), path.into())
 }
 
 /// The name under which a bridge finds a value again after a restart.
@@ -342,14 +484,14 @@ pub(super) struct Quick {
     pub open: bool,
     pub editor: Editor,
     engine: Option<EngineKind>,
+    title: String,
     list: QuickList,
-    unsaved: Option<Instant>,
-    /// This connection knows the pinned values.
-    following: bool,
-    outbox: VecDeque<Edit>,
-    /// Objects picked from a list in this session, by path.
-    picked: HashMap<String, i64>,
+    unsaved: Unsaved,
+    /// Whether the game was there at the last look.
+    connected: bool,
     form: Form,
+    bulk: Bulk,
+    share: Share,
     note: String,
 }
 
@@ -360,13 +502,15 @@ impl Drop for Quick {
 }
 
 impl Quick {
-    pub(super) fn new(game: &Game) -> Self {
+    /// `title` names the game in shared lists.
+    pub(super) fn new(game: &Game, title: String) -> Self {
         let (list, problem) = QuickList::open(game);
         let mut quick = Self::default();
         // Saved values are what the user came for.
         quick.open = !list.entries.is_empty();
         quick.list = list;
         quick.engine = Some(game.engine);
+        quick.title = title;
         quick.note = problem.unwrap_or_default();
         quick
     }
@@ -376,9 +520,8 @@ impl Quick {
             0 => "★ Quick".into(),
             n => format!("★ Quick ({n})"),
         };
-        let title = RichText::new(title).color(STAR).strong();
-        if ui
-            .selectable_label(self.open, title)
+        let title = RichText::new(title).color(theme::AMBER);
+        if widgets::tab(ui, self.open, title)
             .on_hover_text("Your pinned values, saved for this game")
             .clicked()
         {
@@ -386,12 +529,8 @@ impl Quick {
         }
     }
 
-    fn changed(&mut self) {
-        self.unsaved = Some(Instant::now());
-    }
-
     fn save(&mut self) {
-        if self.unsaved.take().is_some()
+        if self.unsaved.take()
             && let Err(e) = self.list.save()
         {
             self.note = format!("The list was not saved: {e}");
@@ -399,80 +538,53 @@ impl Quick {
         }
     }
 
-    /// Saves shortly after the last change, as the game may take us down.
     pub(super) fn save_when_due(&mut self, ctx: &egui::Context) {
-        let Some(since) = self.unsaved else { return };
-        if since.elapsed() >= SAVE_DELAY {
+        if self.unsaved.due(ctx) {
             self.save();
-        } else {
-            ctx.request_repaint_after(SAVE_DELAY);
         }
     }
 
-    /// Holds the saved locks in a session that has just started.
-    pub(super) fn restore_locks(&self, state: &SharedState) {
-        let mut state = state.lock().unwrap();
-        for lock in self.list.entries.iter().filter_map(|e| e.lock.as_ref()) {
-            state.locks.insert(lock.key(), lock.clone());
+    /// Follows the pinned values and holds the saved locks in a session that has
+    /// just started.
+    pub(super) fn restore(&self, state: &SharedState) {
+        let held = &mut state.lock().unwrap().held;
+        for entry in &self.list.entries {
+            follow_entry(held, entry);
+            if let Some(lock) = &entry.lock {
+                held.locks.insert(lock.key(), lock.clone());
+            }
         }
     }
 
     /// Notes which pinned values are locked in this session.
     pub(super) fn remember_locks(&mut self, state: &SharedState) {
-        let locks = &state.lock().unwrap().locks;
-        let mut changed = false;
+        let locks = &state.lock().unwrap().held.locks;
         for entry in &mut self.list.entries {
             let lock = locks.get(&entry.key);
             if !entry.is_address() && entry.lock.as_ref() != lock {
                 entry.lock = lock.cloned();
-                changed = true;
+                self.unsaved.mark();
             }
-        }
-        if changed {
-            self.changed();
         }
     }
 
-    /// Keeps the list and the running game up to date with each other.
+    /// Keeps the list up to date with the running game.
     pub(super) fn sync(&mut self, session: Option<&Session>, state: &SharedState) {
         let Some(session) = session else { return };
         self.remember_locks(state);
-        if !session.live() {
-            if self.following && self.engine == Some(EngineKind::GenericMemory) {
-                self.end_session();
-            }
-            self.following = false;
-            self.outbox.clear();
-            return;
-        }
-        if !self.following {
-            self.following = true;
-            for entry in &self.list.entries {
-                if let LockKey::Unity(action, path) = &entry.key
-                    && action == PATH
-                {
-                    self.outbox
-                        .push_back(command("track", path, "", String::new()));
-                }
-            }
-        }
-        for _ in 0..BATCH {
-            let Some(edit) = self.outbox.front() else {
-                break;
-            };
-            if session.send(edit.clone()).is_err() {
-                break;
-            }
-            self.outbox.pop_front();
+        let live = session.live();
+        if std::mem::replace(&mut self.connected, live)
+            && !live
+            && self.engine == Some(EngineKind::GenericMemory)
+        {
+            self.end_session();
         }
     }
 
     /// Forgets everything that belongs to the running game.
     pub(super) fn end_session(&mut self) {
         self.list.entries.iter_mut().for_each(QuickEntry::unbind);
-        self.following = false;
-        self.outbox.clear();
-        self.picked.clear();
+        self.connected = false;
         self.editor.clear();
         self.save();
     }
@@ -481,22 +593,28 @@ impl Quick {
         self.list.entries.iter().position(|e| e.key == *key)
     }
 
-    fn remove(&mut self, index: usize) -> QuickEntry {
-        self.changed();
+    fn remove(&mut self, index: usize, held: &mut Held) -> QuickEntry {
+        self.unsaved.mark();
         let entry = self.list.entries.remove(index);
         match &entry.key {
+            // The session stops following it, unless it is still locked.
             LockKey::Unity(action, path) if action == PATH => {
-                self.picked.remove(path);
-                self.outbox
-                    .push_back(command("untrack", path, "", String::new()));
+                if let Some(value) = held.followed.get_mut(path) {
+                    value.pinned = false;
+                }
             }
             LockKey::Unity(action, id) if action == MATCH && !id.is_empty() => {
-                self.outbox
+                held.outbox
                     .push_back(command("pin", id, &entry.kind, "false".into()));
             }
             _ => (),
         }
         entry
+    }
+
+    fn push(&mut self, entry: QuickEntry) {
+        self.list.entries.push(entry);
+        self.unsaved.mark();
     }
 
     /// The ★ of a value whose key stays the same in every session.
@@ -505,43 +623,103 @@ impl Quick {
         if star(ui, position.is_some()) {
             match position {
                 Some(index) => {
-                    self.remove(index);
+                    self.list.entries.remove(index);
+                    self.unsaved.mark();
                 }
-                None => {
-                    self.list.entries.push(QuickEntry::new(key));
-                    self.changed();
-                }
+                None => self.push(QuickEntry::new(key)),
             }
         }
     }
 
-    /// The path under which this row is pinned. Other objects can have the same
-    /// path, apart from the number at its end.
-    fn pinned_path(&self, data: &UnityState, row: &UnityRow) -> Option<&String> {
-        let path = path_of(self.engine?, row);
-        self.list.entries.iter().find_map(|entry| {
-            let LockKey::Unity(action, id) = &entry.key else {
-                return None;
-            };
-            let fits = action == PATH
-                && id
-                    .strip_prefix(&path)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(" ["));
-            let object = || match data.row(PATH, id) {
-                Some(found) => Some(found.instance),
-                None => self.picked.get(id).copied(),
-            };
-            (fits && object() == Some(row.instance)).then_some(id)
-        })
+    /// The path under which the game follows this row. Other objects can have
+    /// the same path, apart from the number at its end.
+    fn path<'a>(
+        &self,
+        data: &UnityState,
+        followed: &'a BTreeMap<String, Followed>,
+        row: &UnityRow,
+    ) -> Option<&'a String> {
+        let base = path_of(self.engine?, row);
+        followed
+            .range(base.clone()..)
+            .take_while(|(path, _)| path.starts_with(&base))
+            .find(|(path, value)| {
+                let object = match data.row(PATH, path) {
+                    Some(found) => Some(found.instance),
+                    None => value.picked.as_ref().map(|picked| picked.2),
+                };
+                let rest = &path[base.len()..];
+                (rest.is_empty() || rest.starts_with(" [")) && object == Some(row.instance)
+            })
+            .map(|(path, _)| path)
     }
 
-    /// Action and ID for edits and locks of a row. A pinned value uses its path
-    /// everywhere, so that it cannot be locked twice.
-    pub(super) fn address(&self, data: &UnityState, row: &UnityRow) -> (String, String) {
-        match self.pinned_path(data, row) {
+    /// Action and ID for edits and locks of a row. A followed value uses its
+    /// path everywhere, so that it cannot be locked twice.
+    pub(super) fn address(
+        &self,
+        data: &UnityState,
+        held: &Held,
+        row: &UnityRow,
+    ) -> (String, String) {
+        match self.path(data, &held.followed, row) {
             Some(path) => (PATH.into(), path.clone()),
             None => (row.group.clone(), row.id.clone()),
         }
+    }
+
+    /// Follows a row by its path from now on. Memory addresses have none.
+    fn follow(&self, data: &UnityState, held: &mut Held, row: &UnityRow) -> Option<String> {
+        let engine = self
+            .engine
+            .filter(|e| !matches!(e, EngineKind::WolfRpg | EngineKind::GenericMemory))?;
+        if let Some(path) = self.path(data, &held.followed, row) {
+            return Some(path.clone());
+        }
+        let base = path_of(engine, row);
+        let path = std::iter::once(base.clone())
+            .chain((2..).map(|n| format!("{base} [{n}]")))
+            .find(|path| !held.followed.contains_key(path))?;
+        let value = Followed {
+            pinned: false,
+            picked: Some((row.group.clone(), row.id.clone(), row.instance)),
+        };
+        held.followed.insert(path.clone(), value);
+        Some(path)
+    }
+
+    /// The edit that locks a row. It holds after a scene change as well.
+    pub(super) fn lock_edit(&self, data: &UnityState, held: &mut Held, row: &UnityRow) -> Edit {
+        let (action, id) = match self.follow(data, held, row) {
+            Some(path) => (PATH.into(), path),
+            None => (row.group.clone(), row.id.clone()),
+        };
+        command(&action, &id, &row.kind, row.value.clone())
+    }
+
+    /// The 🔒 of a value inside the game. `now` has the address of the row.
+    pub(super) fn lock_row(
+        &mut self,
+        ui: &mut Ui,
+        data: &UnityState,
+        row: &UnityRow,
+        held: &mut Held,
+        now: &Edit,
+    ) {
+        let locked = held.locks.contains_key(&now.key());
+        if !super::lock_toggle(ui, locked) {
+            return;
+        }
+        let mut edit = now.clone();
+        if !locked {
+            edit = self.lock_edit(data, held, row);
+            if let (Edit::Unity { value, .. }, Some(Edit::Unity { value: typed, .. })) =
+                (&mut edit, self.editor.take(now))
+            {
+                *value = typed;
+            }
+        }
+        toggle_lock(&mut held.locks, edit);
     }
 
     /// The ★ of a value inside the game.
@@ -550,73 +728,41 @@ impl Quick {
         ui: &mut Ui,
         data: &UnityState,
         row: &UnityRow,
-        locks: &mut Locks,
+        held: &mut Held,
     ) {
-        let own = LockKey::Unity(row.group.clone(), row.id.clone());
-        let rename = |locks: &mut Locks, from: &LockKey, to: &LockKey| {
-            if let (Some(lock), LockKey::Unity(action, id)) = (locks.remove(from), to)
-                && let Edit::Unity { kind, value, .. } = lock
-            {
-                locks.insert(to.clone(), command(action, id, &kind, value));
-            }
-        };
-        if matches!(
-            self.engine,
-            Some(EngineKind::WolfRpg | EngineKind::GenericMemory)
-        ) {
-            let position = self.position(&own);
-            if star(ui, position.is_some()) {
-                if let Some(index) = position {
-                    self.remove(index);
-                } else {
-                    let index = self.list.entries.len();
-                    self.list.entries.push(QuickEntry::new(own));
-                    self.bind(index, row);
-                }
-            }
+        let (action, id) = self.address(data, held, row);
+        let position = self.position(&LockKey::Unity(action, id));
+        if !star(ui, position.is_some()) {
             return;
         }
-        let pinned = self.pinned_path(data, row).cloned();
-        if !star(ui, pinned.is_some()) {
-            return;
-        }
-        if let Some(path) = pinned {
-            let key = LockKey::Unity(PATH.into(), path);
-            if let Some(index) = self.position(&key) {
-                self.remove(index);
+        if let Some(index) = position {
+            self.remove(index, held);
+        } else if let Some(path) = self.follow(data, held, row) {
+            held.followed.entry(path.clone()).or_default().pinned = true;
+            let own = LockKey::Unity(row.group.clone(), row.id.clone());
+            if let Some(typed) = self.editor.0.remove(&own) {
+                self.editor.0.insert(path_key(&path), typed);
             }
-            rename(locks, &key, &own);
-            return;
+            self.push(QuickEntry::new(path_key(&path)));
+        } else {
+            let own = LockKey::Unity(row.group.clone(), row.id.clone());
+            self.push(QuickEntry::new(own));
+            self.bind(self.list.entries.len() - 1, row, held);
         }
-        let Some(engine) = self.engine else { return };
-        let base = path_of(engine, row);
-        let key = |path: &str| LockKey::Unity(PATH.into(), path.into());
-        let path = std::iter::once(base.clone())
-            .chain((2..).map(|n| format!("{base} [{n}]")))
-            .find(|path| self.position(&key(path)).is_none())
-            .unwrap();
-        // Name the object, as others may have the same path.
-        let object = if row.group == "pref" { "" } else { &row.id };
-        self.outbox
-            .push_back(command("track", &path, &row.group, object.into()));
-        self.picked.insert(path.clone(), row.instance);
-        rename(locks, &own, &key(&path));
-        self.list.entries.push(QuickEntry::new(key(&path)));
-        self.changed();
     }
 
     /// Gives an entry of a WOLF RPG game its address in this session.
-    fn bind(&mut self, index: usize, row: &UnityRow) {
+    fn bind(&mut self, index: usize, row: &UnityRow, held: &mut Held) {
         let entry = &mut self.list.entries[index];
         entry.key = LockKey::Unity(MATCH.into(), row.id.clone());
         entry.kind.clone_from(&row.kind);
-        self.outbox
+        held.outbox
             .push_back(command("pin", &row.id, &row.kind, "true".into()));
-        self.changed();
+        self.unsaved.mark();
     }
 
     /// Offers saved WOLF RPG entries which have no address yet.
-    pub(super) fn bind_menu(&mut self, ui: &mut Ui, row: &UnityRow) {
+    pub(super) fn bind_menu(&mut self, ui: &mut Ui, row: &UnityRow, held: &mut Held) {
         if self
             .position(&LockKey::Unity(MATCH.into(), row.id.clone()))
             .is_some()
@@ -633,7 +779,7 @@ impl Quick {
                 }
             }
             if let Some(index) = chosen {
-                self.bind(index, row);
+                self.bind(index, row, held);
             }
         })
         .response
@@ -677,7 +823,7 @@ impl Quick {
                     }
                 }
                 if chosen {
-                    self.changed();
+                    self.unsaved.mark();
                 }
             });
         });
@@ -692,46 +838,57 @@ impl Quick {
         message: &mut String,
     ) {
         let Some(engine) = self.engine else { return };
-        self.form(ui, engine);
-        if !self.note.is_empty() {
-            super::status_banner(ui, &self.note);
-        }
         let mut state = state.lock().unwrap();
+        let state: &mut GameState = &mut state;
+        let live = session.filter(|s| s.live());
+        self.form(ui, engine, &mut state.held, session.is_some());
+        if !self.note.is_empty() {
+            widgets::banner(ui, &self.note);
+        }
         state.names = self.names();
         if self.list.entries.is_empty() {
             ui.weak("Choose ☆ next to any value to pin it here, or add one above. The list is saved for this game.");
             return;
         }
-        let live = session.filter(|s| s.live());
         ui.weak(match (engine, live) {
             (EngineKind::WolfRpg | EngineKind::GenericMemory, _) => "Addresses change at every start, so only names and types are saved. Scan for the value, then choose Bind… next to the result.",
             (_, None) => "Saved for this game. Values appear once it is connected, and locked ones are held again.",
             _ => "Saved for this game, including names and locks.",
         });
+        if live.is_some() {
+            let entries = &self.list.entries;
+            let chosen = self
+                .bulk
+                .show(ui, &format!("{} values", entries.len()), entries.len());
+            if let Some(action) = chosen {
+                let rows: Vec<_> = entries
+                    .iter()
+                    .filter_map(|e| state.current(&e.key))
+                    .collect();
+                self.bulk.apply(&action, rows, &mut state.held);
+            }
+        }
         if !state.unity.message.is_empty() {
-            super::status_banner(ui, &state.unity.message);
+            widgets::banner(ui, &state.unity.message);
         }
         let stacked = ui.available_width() < 820.;
         let height = if stacked { 68. } else { 34. };
         let mut removed = None;
-        egui::ScrollArea::vertical()
-            .id_salt("quick")
-            .auto_shrink(false)
-            .show_rows(ui, height, self.list.entries.len(), |ui, range| {
-                for index in range {
-                    let row = ui.push_id(index, |ui| {
-                        self.row(ui, index, stacked, live, &mut state, translator, message)
-                    });
-                    if row.inner {
-                        removed = Some(index);
-                    }
+        widgets::list(ui, "quick").show_rows(ui, height, self.list.entries.len(), |ui, range| {
+            for index in range {
+                let row = ui.push_id(index, |ui| {
+                    self.row(ui, index, stacked, live, state, translator, message)
+                });
+                if row.inner {
+                    removed = Some(index);
                 }
-            });
+            }
+        });
         if let Some(index) = removed {
-            // Without its row, a lock on a path could not be found again.
-            let entry = self.remove(index);
+            let entry = self.remove(index, &mut state.held);
+            // Without its row, this lock would be hard to find again.
             if matches!(entry.key, LockKey::Unity(..)) {
-                state.locks.remove(&entry.key);
+                state.held.locks.remove(&entry.key);
             }
         }
     }
@@ -752,33 +909,32 @@ impl Quick {
         let entry = &mut self.list.entries[index];
         let key = entry.key.clone();
         let now = live.and_then(|_| state.current(&key));
-        let locked = state.locks.contains_key(&key) || live.is_none() && entry.lock.is_some();
-        highlight(ui, locked, if stacked { 66. } else { 32. });
+        let held = state.held.locks.get(&key).cloned();
+        let locked = held.is_some() || live.is_none() && entry.lock.is_some();
+        theme::row(ui, index, locked, if stacked { 66. } else { 32. });
         let mut removed = false;
-        let mut changed = false;
         let mut unbind = false;
         ui.horizontal(|ui| {
             ui.set_height(32.);
             // A lock can wait for its value, but only a value can be locked.
-            match (&now, state.locks.get(&key).cloned()) {
+            match (&now, held) {
                 (Some(now), None) if lockable(now) => {
-                    lock_button(ui, &mut state.locks, now.clone());
+                    lock_button(ui, &mut state.held.locks, now.clone(), editor);
                 }
-                (_, Some(held)) => lock_button(ui, &mut state.locks, held),
+                (_, Some(held)) => lock_button(ui, &mut state.held.locks, held, editor),
                 _ => {
-                    ui.add_enabled_ui(false, |ui| ui.selectable_label(locked, "🔒"));
+                    ui.add_enabled_ui(false, |ui| widgets::toggle(ui, locked, "🔒", theme::AMBER));
                 }
             }
             removed = star(ui, true);
             let name = describe(state, engine, &key, translator);
-            changed = ui
-                .add(
-                    egui::TextEdit::singleline(&mut entry.label)
-                        .hint_text("Name")
-                        .char_limit(64)
-                        .desired_width(170.),
-                )
-                .changed();
+            let label = widgets::field(&mut entry.label)
+                .hint_text("Name")
+                .char_limit(64)
+                .desired_width(150.);
+            if ui.add(label).changed() {
+                self.unsaved.mark();
+            }
             if translator.enabled
                 && let Some(english) = translator.english(&entry.label)
             {
@@ -787,35 +943,56 @@ impl Quick {
             let width = if stacked {
                 ui.available_width()
             } else {
-                ui.available_width() - 330.
+                ui.available_width() - editor_width(ui.max_rect().width())
             };
             name_label(ui, width.max(60.), &name);
             if !stacked {
-                unbind = value(ui, editor, &key, now.as_ref(), live, state, message);
+                unbind = value(
+                    ui,
+                    editor,
+                    &entry.label,
+                    &name,
+                    now.as_ref(),
+                    live,
+                    state,
+                    &key,
+                    message,
+                );
             }
         });
         if stacked {
+            let name = describe(state, engine, &key, translator);
             ui.horizontal(|ui| {
                 ui.set_height(30.);
-                unbind = value(ui, editor, &key, now.as_ref(), live, state, message);
+                unbind = value(
+                    ui,
+                    editor,
+                    &entry.label,
+                    &name,
+                    now.as_ref(),
+                    live,
+                    state,
+                    &key,
+                    message,
+                );
             });
         }
         if unbind {
-            let entry = &mut self.list.entries[index];
             if let LockKey::Unity(_, id) = &key {
-                self.outbox
+                state
+                    .held
+                    .outbox
                     .push_back(command("pin", id, &entry.kind, "false".into()));
             }
-            state.locks.remove(&key);
+            state.held.locks.remove(&key);
             entry.unbind();
-        }
-        if changed || unbind {
-            self.changed();
+            self.unsaved.mark();
         }
         removed
     }
 
-    fn form(&mut self, ui: &mut Ui, engine: EngineKind) {
+    /// Adding values by hand, and sharing the list.
+    fn form(&mut self, ui: &mut Ui, engine: EngineKind, held: &mut Held, connected: bool) {
         let kinds = forms(engine);
         let mut add = false;
         ui.horizontal_wrapped(|ui| {
@@ -838,7 +1015,7 @@ impl Quick {
                 let width = if hint.len() > 12 { 300. } else { 120. };
                 fields.push(
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.form.text)
+                        widgets::field(&mut self.form.text)
                             .hint_text(hint)
                             .char_limit(256)
                             .desired_width(width),
@@ -847,7 +1024,7 @@ impl Quick {
             }
             fields.push(
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.form.label)
+                    widgets::field(&mut self.form.label)
                         .hint_text("Name, such as Gold")
                         .char_limit(64)
                         .desired_width(150.),
@@ -855,7 +1032,16 @@ impl Quick {
             );
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             add = ui.button("Add").clicked() || enter && fields.iter().any(|f| f.lost_focus());
+            ui.separator();
+            self.share
+                .buttons(ui, engine, &self.title, &self.list.entries);
         });
+        if let Some(result) = self.share.take(ui, engine) {
+            self.note = match result {
+                Ok(entries) => self.merge(engine, entries, held, connected),
+                Err(note) => note,
+            };
+        }
         if !add {
             return;
         }
@@ -879,15 +1065,11 @@ impl Quick {
             self.note = "This value is already in the list.".into();
             return;
         }
-        if let LockKey::Unity(action, path) = &entry.key
-            && action == PATH
-        {
-            self.outbox
-                .push_back(command("track", path, "", String::new()));
-        }
         entry.label = label;
-        self.list.entries.push(entry);
-        self.changed();
+        if connected {
+            follow_entry(held, &entry);
+        }
+        self.push(entry);
         self.form = Form {
             kind: self.form.kind,
             ..Default::default()
@@ -895,20 +1077,112 @@ impl Quick {
     }
 }
 
+fn follow_entry(held: &mut Held, entry: &QuickEntry) {
+    if let LockKey::Unity(action, path) = &entry.key
+        && action == PATH
+    {
+        held.followed.entry(path.clone()).or_default().pinned = true;
+    }
+}
+
+impl Quick {
+    /// Adds the entries of a shared list that are new here. Returns what
+    /// happened.
+    fn merge(
+        &mut self,
+        engine: EngineKind,
+        entries: Vec<QuickEntry>,
+        held: &mut Held,
+        connected: bool,
+    ) -> String {
+        let (mut added, mut known, mut unusable) = (0, 0, 0);
+        for mut entry in entries {
+            if !fits(engine, &entry) {
+                unusable += 1;
+                continue;
+            }
+            let same = |old: &QuickEntry| {
+                // Addresses have only a name and a type.
+                old.key == entry.key && (!entry.is_address() || old.label == entry.label)
+            };
+            if self.list.entries.iter().any(same) {
+                known += 1;
+                continue;
+            }
+            entry.lock.take_if(|lock| !lockable(lock));
+            if connected {
+                follow_entry(held, &entry);
+                if let Some(lock) = &entry.lock {
+                    held.locks.insert(lock.key(), lock.clone());
+                }
+            }
+            self.push(entry);
+            added += 1;
+        }
+        let mut note = format!("Imported {added} values.");
+        if known > 0 {
+            note += &format!(" {known} were already in the list.");
+        }
+        if unusable > 0 {
+            note += &format!(" {unusable} do not fit this game.");
+        }
+        note
+    }
+}
+
+/// Whether this engine could have created the entry. Shared lists can hold
+/// anything.
+fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
+    match (&entry.key, engine) {
+        (LockKey::Store(name), EngineKind::RenPy) => {
+            typed_key(engine, 0, name).is_ok_and(|key| key == entry.key)
+        }
+        (
+            LockKey::Gold
+            | LockKey::Actor(..)
+            | LockKey::Item(_)
+            | LockKey::Switch(_)
+            | LockKey::Variable(_),
+            EngineKind::RpgMaker(_),
+        ) => true,
+        (LockKey::Stat(_, index), EngineKind::RpgMaker(_)) => *index < 8,
+        (LockKey::Unity(action, id), EngineKind::WolfRpg | EngineKind::GenericMemory) => {
+            action == MATCH
+                && id.is_empty()
+                && !entry.label.is_empty()
+                && MEMORY_KINDS.iter().any(|kind| kind.0 == entry.kind)
+        }
+        (LockKey::Unity(action, path), _) => {
+            action == PATH
+                && path.len() <= 256
+                && !path.chars().any(char::is_control)
+                && match path.strip_prefix(PREFS) {
+                    Some(key) => matches!(engine, EngineKind::Unity(_)) && !key.is_empty(),
+                    None => typed_key(engine, 0, path).is_ok_and(|key| key == entry.key),
+                }
+        }
+        _ => false,
+    }
+}
+
 /// The current value. Returns whether to take back a WOLF RPG address.
+#[allow(clippy::too_many_arguments)]
 fn value(
     ui: &mut Ui,
     editor: &mut Editor,
-    key: &LockKey,
+    label: &str,
+    name: &str,
     now: Option<&Edit>,
     live: Option<&Session>,
     state: &mut GameState,
+    key: &LockKey,
     message: &mut String,
 ) -> bool {
     let unbound = matches!(key, LockKey::Unity(action, id) if action == MATCH && id.is_empty());
     if let (Some(session), Some(now)) = (live, now) {
-        if let Some(edit) = editor.show(ui, now) {
-            *message = submit(session, &mut state.locks, edit);
+        let name = if label.is_empty() { name } else { label };
+        if let Some(edit) = editor.show(ui, now, name) {
+            *message = submit(session, &mut state.held.locks, edit);
         }
     } else if live.is_some() {
         ui.weak(if unbound {
@@ -929,7 +1203,7 @@ fn value(
 /// A name that takes a fixed width, so that the values line up.
 pub(super) fn name_label(ui: &mut Ui, width: f32, name: &str) {
     let layout = egui::Layout::left_to_right(egui::Align::Center);
-    ui.allocate_ui_with_layout(egui::vec2(width, 28.), layout, |ui| {
+    ui.allocate_ui_with_layout(egui::vec2(width, 24.), layout, |ui| {
         ui.set_width(width);
         ui.add(egui::Label::new(name).truncate())
             .on_hover_text(name);
@@ -1053,6 +1327,18 @@ fn edits_keep_the_type_of_the_value() {
     ] {
         assert_eq!(with(&now, text, step), next, "{now:?} {text}");
     }
+}
+
+#[test]
+fn a_lock_takes_what_was_typed() {
+    let gold = Edit::Gold { value: 1 };
+    let mut editor = Editor::default();
+    assert_eq!(editor.take(&gold), None);
+    editor.0.insert(LockKey::Gold, "7x".into());
+    assert_eq!(editor.take(&gold), None);
+    editor.0.insert(LockKey::Gold, "7".into());
+    assert_eq!(editor.take(&gold), Some(Edit::Gold { value: 7 }));
+    assert!(editor.0.is_empty());
 }
 
 #[test]

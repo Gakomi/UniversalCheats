@@ -6,7 +6,7 @@ use std::io::{self, Write};
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "Unsupported or damaged RGSS Scripts file",
+        "Unsupported or damaged RGSS Scripts file.",
     )
 }
 

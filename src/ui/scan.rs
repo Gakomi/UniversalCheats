@@ -1,9 +1,12 @@
 //! Value search: the controls of all engines, and the results of RPG Maker and
 //! Ren'Py, whose snapshots hold every value.
 use super::{
-    highlight, lock_button,
-    quick::{self, Quick},
-    submit,
+    bulk::Bulk,
+    lock_button,
+    quick::{self, Quick, editor_width},
+    rpgmaker::editable_stat,
+    submit, theme,
+    widgets::{self, chip},
 };
 use crate::{
     bridges::{Edit, Session},
@@ -13,6 +16,8 @@ use crate::{
 };
 use eframe::egui::{self, Ui};
 
+/// The width of the previous value beside the current one.
+const PREVIOUS: f32 = 130.;
 /// Results that the bridges send with a snapshot.
 const SHOWN: usize = 500;
 
@@ -37,6 +42,7 @@ impl Command {
 #[derive(Default)]
 pub(super) struct Bar {
     number: String,
+    pub bulk: Bulk,
 }
 
 pub(super) struct Progress {
@@ -66,7 +72,7 @@ impl Bar {
         ui.horizontal_wrapped(|ui| {
             types(ui);
             let field = ui.add(
-                egui::TextEdit::singleline(&mut self.number)
+                widgets::field(&mut self.number)
                     .hint_text("100, 500 or 25.5")
                     .char_limit(32)
                     .desired_width(120.),
@@ -112,7 +118,7 @@ impl Bar {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Next Scan");
+            ui.label(egui::RichText::new("Next Scan").color(theme::CYAN));
             for (compare, title, hint) in [
                 (Compare::Exact, "Exact Value", "Equal to the number above"),
                 (
@@ -140,7 +146,7 @@ impl Bar {
                     && results > 0
                     && (compare != Compare::Exact || Target::parse(&number(self)).is_some());
                 if ui
-                    .add_enabled(ready, egui::Button::new(title))
+                    .add_enabled(ready, chip(title))
                     .on_hover_text(hint)
                     .clicked()
                 {
@@ -160,7 +166,7 @@ pub(super) fn shown(results: usize, rows: usize) -> usize {
 
 fn searched(engine: EngineKind, key: &LockKey) -> bool {
     match key {
-        LockKey::Stat(_, index) => super::editable_stat(engine.rpg_version(), *index),
+        LockKey::Stat(_, index) => editable_stat(engine.rpg_version(), *index),
         // Ren'Py games have only store values.
         LockKey::Gold => engine != EngineKind::RenPy,
         _ => true,
@@ -199,48 +205,57 @@ pub(super) fn show(
         ui.weak("Nothing matches. Start again with First Scan or Unknown Initial Value.");
     }
     let results = state.scan.previous.len();
+    if results > 0
+        && let Some(action) = bar.bulk.show(ui, &format!("{results} shown"), results)
+    {
+        let keys = state.scan.previous.keys();
+        let rows = keys.filter_map(|key| state.current(key)).collect();
+        bar.bulk.apply(&action, rows, &mut state.held);
+    }
     let stacked = ui.available_width() < 820.;
     let height = if stacked { 68. } else { 34. };
-    egui::ScrollArea::vertical()
-        .id_salt("scan")
-        .auto_shrink(false)
-        .show_rows(ui, height, results, |ui, range| {
-            let results = state.scan.previous.iter();
-            let shown: Vec<_> = results
-                .skip(range.start)
-                .take(range.len())
-                .map(|(key, previous)| (key.clone(), *previous))
-                .collect();
-            for (key, previous) in shown {
-                let name = quick::describe(state, Some(engine), &key, translator);
-                let now = state.current(&key);
-                let locks = &mut state.locks;
-                ui.push_id(&key, |ui| {
-                    highlight(ui, locks.contains_key(&key), height - 2.);
-                    ui.horizontal(|ui| {
-                        ui.set_height(32.);
-                        if let Some(now) = &now {
-                            lock_button(ui, locks, now.clone());
-                        }
-                        quick.star(ui, key.clone());
-                        let width = ui.available_width() - if stacked { 0. } else { 430. };
-                        quick::name_label(ui, width.max(60.), &name);
-                        if !stacked {
-                            result(ui, quick, session, locks, now.as_ref(), previous, message);
-                        }
-                    });
-                    if stacked {
-                        ui.horizontal(|ui| {
-                            ui.set_height(30.);
-                            result(ui, quick, session, locks, now.as_ref(), previous, message);
-                        });
+    widgets::list(ui, "scan").show_rows(ui, height, results, |ui, range| {
+        let results = state.scan.previous.iter();
+        let shown: Vec<_> = results
+            .enumerate()
+            .skip(range.start)
+            .take(range.len())
+            .map(|(index, (key, previous))| (index, key.clone(), *previous))
+            .collect();
+        for (index, key, previous) in shown {
+            let name = quick::describe(state, Some(engine), &key, translator);
+            let now = state.current(&key);
+            let now = now.as_ref();
+            let locks = &mut state.held.locks;
+            ui.push_id(&key, |ui| {
+                theme::row(ui, index, locks.contains_key(&key), height - 2.);
+                ui.horizontal(|ui| {
+                    ui.set_height(32.);
+                    if let Some(now) = now {
+                        lock_button(ui, locks, now.clone(), &mut quick.editor);
+                    }
+                    quick.star(ui, key.clone());
+                    // The previous value has a place of its own.
+                    let editor = editor_width(ui.max_rect().width() - PREVIOUS) + PREVIOUS;
+                    let width = ui.available_width() - if stacked { 0. } else { editor };
+                    quick::name_label(ui, width.max(60.), &name);
+                    if !stacked {
+                        result(ui, quick, session, locks, now, previous, &name, message);
                     }
                 });
-            }
-        });
+                if stacked {
+                    ui.horizontal(|ui| {
+                        ui.set_height(30.);
+                        result(ui, quick, session, locks, now, previous, &name, message);
+                    });
+                }
+            });
+        }
+    });
 }
 
 /// The current and the previous value.
+#[allow(clippy::too_many_arguments)]
 fn result(
     ui: &mut Ui,
     quick: &mut Quick,
@@ -248,13 +263,14 @@ fn result(
     locks: &mut Locks,
     now: Option<&Edit>,
     previous: f64,
+    name: &str,
     message: &mut String,
 ) {
     let Some(now) = now else {
         ui.weak("Not in the game right now");
         return;
     };
-    if let Some(edit) = quick.editor.show(ui, now) {
+    if let Some(edit) = quick.editor.show(ui, now, name) {
         *message = submit(session, locks, edit);
     }
     previous_label(

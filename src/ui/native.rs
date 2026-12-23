@@ -1,5 +1,9 @@
 //! The "Native Android Apps" tab: choose, patch, install and start a game.
-use super::{DETAIL_PATH, MINT, metadata, status_banner};
+use super::{
+    launcher::metadata,
+    theme,
+    widgets::{self, banner, primary},
+};
 use crate::{
     android_native::{
         axml,
@@ -26,7 +30,6 @@ use std::{
     time::Duration,
 };
 
-const RED: Color32 = Color32::from_rgb(244, 132, 120);
 /// Android copies the APKs once more, and the cache should not fill up.
 const SPARE: u64 = 200 << 20;
 
@@ -66,7 +69,16 @@ enum Step {
 pub enum Action {
     /// The selection changed.
     Clear,
-    Connect(Box<(Game, Session, String)>),
+    Connect(Box<Connected>),
+}
+
+/// A patched game that is starting.
+pub struct Connected {
+    pub game: Game,
+    pub session: Session,
+    pub title: String,
+    /// What to tell the user until the game answers.
+    pub handoff: String,
 }
 
 pub struct Native {
@@ -78,6 +90,8 @@ pub struct Native {
     query: String,
     all: bool,
     selected: Option<Selected>,
+    /// Start the selected app once it is checked.
+    launch: bool,
     backed_up: bool,
     /// Open the game in split screen.
     beside: bool,
@@ -100,6 +114,7 @@ impl Default for Native {
             query: String::new(),
             all: false,
             selected: None,
+            launch: false,
             backed_up: false,
             beside: false,
             deleting: None,
@@ -115,10 +130,10 @@ fn folders() -> Result<Folders, String> {
     Ok(Folders {
         data: crate::APP_DATA
             .get()
-            .ok_or("Android app storage unavailable")?
+            .ok_or("Android app storage unavailable.")?
             .join("native"),
         cache: android_ui::cache_dir()
-            .ok_or("Android cache directory unavailable")?
+            .ok_or("Android cache directory unavailable.")?
             .join("patched_apks"),
     })
 }
@@ -187,21 +202,15 @@ fn build(
 
 fn badge(kind: Option<&Found>) -> (&str, Color32) {
     match kind {
-        None => ("Checking…", DETAIL_PATH),
-        Some(Ok(kind @ Kind::Supported(_))) => (kind.label(), MINT),
-        Some(Ok(kind)) => (kind.label(), DETAIL_PATH),
-        Some(Err(e)) if e == inspector::BLOCKED => ("Blocked: anti-cheat or multiplayer", RED),
-        Some(Err(e)) if e == inspector::PROTECTED => ("Protected by Google Play", RED),
-        Some(Err(_)) => ("Unreadable APK", RED),
+        None => ("Checking…", theme::MUTED),
+        Some(Ok(Kind::Supported(engine))) => (engine.label(), theme::engine(*engine)),
+        Some(Ok(kind)) => (kind.label(), theme::MUTED),
+        Some(Err(e)) if e == inspector::BLOCKED => {
+            ("Blocked: anti-cheat or multiplayer", theme::ROSE)
+        }
+        Some(Err(e)) if e == inspector::PROTECTED => ("Protected by Google Play", theme::ROSE),
+        Some(Err(_)) => ("Unreadable APK", theme::ROSE),
     }
-}
-
-fn is_unity(kind: Option<&Found>) -> bool {
-    matches!(kind, Some(Ok(Kind::Detected(EngineKind::Unity(_)))))
-}
-
-fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).color(Color32::BLACK).strong()).fill(MINT)
 }
 
 impl Native {
@@ -211,6 +220,21 @@ impl Native {
 
     fn app(&self, package: &str) -> Option<&App> {
         self.apps.iter().find(|app| app.package == package)
+    }
+
+    /// Shows an app, and starts it if it is still patched.
+    pub fn choose(&mut self, package: &str, launch: bool) {
+        if !self.idle() {
+            return;
+        }
+        self.status.clear();
+        self.backed_up = false;
+        self.browser = None;
+        self.launch = launch;
+        self.selected = Some(Selected::App(package.into()));
+        if self.started && self.scan.is_none() && self.app(package).is_none() {
+            self.refresh();
+        }
     }
 
     fn refresh(&mut self) {
@@ -234,6 +258,9 @@ impl Native {
                     if let Some(Selected::App(package)) = &self.selected
                         && self.app(package).is_none()
                     {
+                        if std::mem::take(&mut self.launch) {
+                            self.status = "This game is no longer installed.".into();
+                        }
                         self.selected = None;
                     }
                     self.pending = pending;
@@ -440,7 +467,12 @@ impl Native {
             "Starting {}. Return to UniversalCheats to change values.",
             app.name
         );
-        Ok(Action::Connect(Box::new((game, session, handoff))))
+        Ok(Action::Connect(Box::new(Connected {
+            game,
+            session,
+            title: app.name.clone(),
+            handoff,
+        })))
     }
 
     pub fn show(
@@ -460,6 +492,7 @@ impl Native {
         } else if self.selected.is_some() {
             if ui.button("← All apps").clicked() {
                 self.selected = None;
+                self.launch = false;
                 self.backed_up = false;
                 self.status.clear();
                 return Some(Action::Clear);
@@ -470,7 +503,7 @@ impl Native {
             self.list(ui);
         }
         if !self.status.is_empty() {
-            status_banner(ui, &self.status);
+            banner(ui, &self.status);
         }
         action
     }
@@ -505,7 +538,7 @@ impl Native {
     /// Games that were uninstalled, but whose new version is not installed yet.
     fn waiting(&mut self, ui: &mut Ui) {
         for job in self.pending.clone() {
-            status_banner(
+            banner(
                 ui,
                 &format!(
                     "{} is not installed. Its {} is ready.",
@@ -566,7 +599,7 @@ impl Native {
             }
         });
         ui.add(
-            egui::TextEdit::singleline(&mut self.query)
+            widgets::field(&mut self.query)
                 .hint_text("Search by name or package")
                 .desired_width(f32::INFINITY),
         );
@@ -584,11 +617,10 @@ impl Native {
             })
             .collect();
         let mut tapped = None;
-        let (mut shown, mut unity) = (0, 0);
+        let mut shown = 0;
         for app in found {
             let kind = self.kinds.get(&app.package);
             if supported && !matches!(kind, Some(Ok(Kind::Supported(_)))) {
-                unity += usize::from(is_unity(kind));
                 continue;
             }
             shown += 1;
@@ -596,15 +628,9 @@ impl Native {
                 tapped = Some(app.package.clone());
             }
         }
-        if unity > 0 {
-            ui.weak(format!(
-                "{unity} Unity {} hidden. Unity games cannot be patched on Android.",
-                if unity == 1 { "game" } else { "games" }
-            ));
-        }
         if shown == 0 && self.scan.is_none() {
             ui.weak(if supported {
-                "No supported games found. RPG Maker MV/MZ, Ren'Py and Godot 3/4 games can be patched."
+                "No supported games found. RPG Maker MV/MZ, Ren'Py, Unity and Godot 3/4 games can be patched."
             } else {
                 "No apps found."
             });
@@ -612,6 +638,7 @@ impl Native {
         if let Some(package) = tapped {
             dispatch("notifications", "", "");
             self.selected = Some(Selected::App(package));
+            self.launch = false;
             self.backed_up = false;
             self.status.clear();
         }
@@ -710,7 +737,7 @@ impl Native {
         };
         ui.label(RichText::new(&app.name).size(18.).strong());
         let (label, color) = badge(kind.as_ref());
-        ui.colored_label(color, label);
+        widgets::pill(ui, label, color);
         metadata(ui, "Package", &app.package);
         if !app.version.is_empty() {
             metadata(ui, "Version", &app.version);
@@ -726,24 +753,26 @@ impl Native {
                 return None;
             }
             Some(Err(reason)) => {
-                status_banner(ui, &reason);
+                banner(ui, &reason);
                 return None;
             }
             Some(Ok(Kind::Supported(engine))) => engine,
             Some(Ok(kind)) => {
-                status_banner(
+                banner(
                     ui,
                     &format!(
-                        "{} cannot be patched on Android. Supported: RPG Maker MV/MZ, Ren'Py and Godot 3/4.",
+                        "{} cannot be patched on Android. Supported: RPG Maker MV/MZ, Ren'Py, Unity and Godot 3/4.",
                         kind.label()
                     ),
                 );
                 return None;
             }
         };
+        self.launch &= app.mine;
         if app.mine {
             let mut action = None;
-            if ui.add(primary("Launch & Connect")).clicked() {
+            let launch = ui.add(primary("Launch & Connect")).clicked();
+            if launch || std::mem::take(&mut self.launch) {
                 self.status.clear();
                 match self.connect(&app, engine, state, settings) {
                     Ok(connect) => action = Some(connect),
@@ -779,7 +808,7 @@ impl Native {
     }
 
     fn confirm_backup(&mut self, ui: &mut Ui, old: &str) {
-        status_banner(
+        banner(
             ui,
             &format!(
                 "Back up your saves first! The signatures differ, so Android has to uninstall {old}. This deletes its save data. Use the game's cloud save or export, or copy its save files."
@@ -805,17 +834,17 @@ fn row(ui: &mut Ui, app: &App, kind: Option<&Found>) -> egui::Response {
             },
         );
     };
-    add(&app.name, 15., true, Color32::WHITE);
+    add(&app.name, 15., true, theme::BRIGHT);
     let (label, color) = badge(kind);
     add(&format!("\n{label}"), 12.5, true, color);
     if app.mine {
-        add(" · Patched", 12.5, true, Color32::LIGHT_YELLOW);
+        add(" · Patched", 12.5, true, theme::AMBER);
     }
     add(
         &format!("\n{} · {}", app.package, app.version),
         11.5,
         false,
-        DETAIL_PATH,
+        theme::MUTED,
     );
     ui.add(
         egui::Button::new(text)

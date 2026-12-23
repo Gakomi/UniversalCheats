@@ -1,12 +1,11 @@
 use super::{
-    highlight, lock_button,
     quick::{self, MEMORY_KINDS as KINDS, Quick, command, valid},
-    scan, submit,
+    scan, submit, theme, widgets,
 };
 use crate::{
     bridges::{DatabaseLabel, Edit, Session, database_labels},
     detector::{EngineKind, Game},
-    state::{Locks, MATCH, SharedState, UnityRow, UnityState},
+    state::{Held, MATCH, SharedState, UnityRow, UnityState},
     translator::Translator,
 };
 use eframe::egui::{self, RichText, Ui};
@@ -67,10 +66,10 @@ impl Inspector {
         };
         let state = &mut *state;
         state.names = quick.names();
-        let (data, locks) = (&state.unity, &mut state.locks);
-        let mut send = |locks: &mut Locks, edit| *message = submit(session, locks, edit);
+        let (data, held) = (&state.unity, &mut state.held);
+        let mut send = |held: &mut Held, edit| *message = submit(session, &mut held.locks, edit);
         if !data.message.is_empty() {
-            super::status_banner(ui, &data.message);
+            widgets::banner(ui, &data.message);
         }
         // Pinned and locked values are sent as well.
         let rows: Vec<_> = data.rows.iter().filter(|row| row.owner == MATCH).collect();
@@ -81,7 +80,7 @@ impl Inspector {
         };
         let mut live = !data.paused;
         if ui.checkbox(&mut live, "Live refresh").changed() {
-            send(locks, command("live", "", "", live.to_string()));
+            send(held, command("live", "", "", live.to_string()));
         }
         let all = (
             "All",
@@ -103,18 +102,26 @@ impl Inspector {
                 .on_hover_text("Type for the next first scan. Start with i32.");
         };
         if let Some(command) = bar.show(ui, &progress, |text| valid(kind, text), types) {
-            send(locks, command.edit(kind));
+            send(held, command.edit(kind));
         }
-        egui::ScrollArea::vertical()
-            .id_salt("wolf")
-            .auto_shrink(false)
-            .show_rows(ui, 34., rows.len(), |ui, range| {
-                for row in &rows[range] {
-                    ui.push_id(&row.id, |ui| {
-                        result(ui, quick, data, row, translator, locks, &mut send);
-                    });
-                }
-            });
+        if !rows.is_empty()
+            && let Some(action) = bar
+                .bulk
+                .show(ui, &format!("{} shown", rows.len()), rows.len())
+        {
+            let edits = rows.iter().map(|row| edit_of(row)).collect();
+            bar.bulk.apply(&action, edits, held);
+        }
+        widgets::list(ui, "wolf").show_rows(ui, 34., rows.len(), |ui, range| {
+            for index in range {
+                let row = rows[index];
+                let locked = held.locks.contains_key(&edit_of(row).key());
+                theme::row(ui, index, locked, 32.);
+                ui.push_id(&row.id, |ui| {
+                    result(ui, quick, data, row, translator, held, &mut send);
+                });
+            }
+        });
     }
 
     /// Lists the database. Returns the names on screen, so that only those are
@@ -123,7 +130,7 @@ impl Inspector {
         ui.weak("Names from the game's database. They do not show where a value is stored: find the value first, choose ☆, then name it here.");
         let changed = ui
             .add(
-                egui::TextEdit::singleline(&mut self.query)
+                widgets::field(&mut self.query)
                     .hint_text("Search names, tables or translations")
                     .desired_width(330.),
             )
@@ -143,9 +150,7 @@ impl Inspector {
             })
             .collect();
         ui.weak(format!("{} of {} names", shown.len(), self.database.len()));
-        let mut scroll = egui::ScrollArea::vertical()
-            .id_salt("wolf-labels")
-            .auto_shrink(false);
+        let mut scroll = widgets::list(ui, "wolf-labels");
         if changed {
             scroll = scroll.vertical_scroll_offset(0.);
         }
@@ -177,6 +182,11 @@ impl Inspector {
     }
 }
 
+/// What sets this row to its value.
+fn edit_of(row: &UnityRow) -> Edit {
+    command(MATCH, &row.id, &row.kind, row.value.clone())
+}
+
 /// One search result, which has an address instead of a name.
 fn result(
     ui: &mut Ui,
@@ -184,23 +194,23 @@ fn result(
     data: &UnityState,
     row: &UnityRow,
     translator: &Translator,
-    locks: &mut Locks,
-    send: &mut impl FnMut(&mut Locks, Edit),
+    held: &mut Held,
+    send: &mut impl FnMut(&mut Held, Edit),
 ) {
-    let now = command(MATCH, &row.id, &row.kind, row.value.clone());
-    highlight(ui, locks.contains_key(&now.key()), 32.);
+    let now = edit_of(row);
     ui.horizontal(|ui| {
         ui.set_height(32.);
         if valid(&row.kind, &row.value) {
-            lock_button(ui, locks, now.clone());
+            quick.lock_row(ui, data, row, held, &now);
         }
-        quick.star_row(ui, data, row, locks);
+        quick.star_row(ui, data, row, held);
         ui.monospace(&row.name);
         ui.weak(quick::kind_label(&row.kind));
-        if let Some(edit) = quick.editor.show(ui, &now) {
-            send(locks, edit);
+        let name = quick.label(row).unwrap_or_default().to_owned();
+        if let Some(edit) = quick.editor.show(ui, &now, &name) {
+            send(held, edit);
         }
-        quick.bind_menu(ui, row);
+        quick.bind_menu(ui, row, held);
         if let Some(previous) = &row.previous {
             scan::previous_label(ui, previous);
         }

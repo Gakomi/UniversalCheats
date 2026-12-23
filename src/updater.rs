@@ -1,4 +1,5 @@
 //! Fetch release metadata automatically; replace binaries only after an explicit click.
+use crate::ui::{theme, widgets};
 use eframe::egui;
 use semver::Version;
 use sha2::{Digest, Sha256};
@@ -31,7 +32,7 @@ fn select(url: &reqwest::Url, current: &str) -> Result<Option<Version>> {
     let tag = url
         .as_str()
         .strip_prefix(&format!("{RELEASES}/tag/v"))
-        .ok_or("Unexpected GitHub release redirect")?
+        .ok_or("Unexpected GitHub release redirect.")?
         .split(['?', '#'])
         .next()
         .unwrap();
@@ -61,7 +62,7 @@ fn asset_digest(html: &str, version: &Version) -> Result<String> {
         .and_then(|row| row.split_once("sha256:"))
         .and_then(|(_, value)| value.get(..64))
         .filter(|value| value.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("Missing GitHub checksum for this platform")?;
+        .ok_or("Missing GitHub checksum for this platform.")?;
     Ok(digest.to_ascii_lowercase())
 }
 
@@ -73,11 +74,11 @@ fn verify(header: &[u8], sha: Sha256, received: u64, size: u64, expected: &str) 
     #[cfg(target_os = "android")]
     let magic = b"PK\x03\x04";
     if received != size || !header.starts_with(magic) {
-        return Err("Incomplete or invalid update file".into());
+        return Err("Incomplete or invalid update file.".into());
     }
     let digest: String = sha.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if expected != digest {
-        return Err("Update checksum mismatch".into());
+        return Err("Update checksum mismatch.".into());
     }
     Ok(())
 }
@@ -101,7 +102,7 @@ async fn download(
     let size = response
         .content_length()
         .filter(|n| (4..=256 * 1024 * 1024).contains(n))
-        .ok_or("Missing or unexpected download size")?;
+        .ok_or("Missing or unexpected download size.")?;
     let mut stage = tempfile::NamedTempFile::new_in(dir)?;
     let mut sha = Sha256::new();
     let mut header = Vec::new();
@@ -109,7 +110,7 @@ async fn download(
     while let Some(chunk) = response.chunk().await? {
         received += chunk.len() as u64;
         if received > size {
-            return Err("Update exceeds expected size".into());
+            return Err("Update exceeds expected size.".into());
         }
         header.extend_from_slice(&chunk[..(4 - header.len()).min(chunk.len())]);
         sha.update(&chunk);
@@ -145,7 +146,7 @@ async fn worker(
         .read_timeout(Duration::from_secs(45))
         .build()?;
     if let Some(update) = update {
-        let dir = dir.ok_or("Update directory unavailable")?;
+        let dir = dir.ok_or("Update directory unavailable.")?;
         fs::create_dir_all(&dir)?;
         return Ok(Outcome::Staged(
             download(&client, &update, &dir, &progress).await?,
@@ -305,7 +306,7 @@ impl Updater {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
             let result = match rx.try_recv() {
                 Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Update worker stopped".into())),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Update worker stopped.".into())),
                 Err(mpsc::TryRecvError::Empty) => None,
             };
             if let Some(result) = result {
@@ -318,9 +319,10 @@ impl Updater {
         }
         if let Some(update) = self.available.clone() {
             egui::Frame::new()
-                .fill(egui::Color32::from_rgb(25, 70, 95))
+                .fill(theme::tint(theme::CYAN, 36))
+                .stroke(egui::Stroke::new(1_f32, theme::CYAN))
                 .inner_margin(8)
-                .corner_radius(6)
+                .corner_radius(theme::RADIUS)
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(format!(
@@ -339,7 +341,7 @@ impl Updater {
                             );
                         } else if self.pending.is_none() {
                             if ui
-                                .add_enabled(idle, egui::Button::new("Update Now"))
+                                .add_enabled(idle, widgets::primary("Update Now"))
                                 .clicked()
                             {
                                 self.start(Some(update));

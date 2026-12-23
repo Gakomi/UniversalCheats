@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -189,12 +189,17 @@ pub struct UnityRow {
     pub previous: Option<String>,
 }
 
+fn yes() -> bool {
+    true
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub struct UnityState {
     /// Pausing periodic snapshots does not suspend background value locks.
     #[serde(default)]
     pub paused: bool,
-    #[serde(default)]
+    /// Bridges for games that always have a speed do not mention it.
+    #[serde(default = "yes")]
     pub speed_available: bool,
     pub scale: f32,
     pub rows: Vec<UnityRow>,
@@ -222,12 +227,37 @@ pub struct Named<T> {
     pub value: T,
 }
 
+/// A Unity, Unreal or Godot value that the game finds by its path, so that it
+/// is still known after a scene change, a reconnect or a restart.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Followed {
+    /// In the Quick tab. Other values are only followed while they are locked.
+    pub pinned: bool,
+    /// Group, row and object it was picked from. Only good for this connection.
+    pub picked: Option<(String, String, i64)>,
+}
+
+/// What the trainer wants the game to keep. Every new connection gets it again,
+/// also while the trainer is hidden.
+#[derive(Default)]
+pub struct Held {
+    pub locks: Locks,
+    /// By path.
+    pub followed: BTreeMap<String, Followed>,
+    pub speed: Option<f32>,
+    /// Picked in the speed bar, to be saved for this game.
+    pub chosen_speed: Option<f32>,
+    /// Edits to send once, in small batches.
+    pub outbox: VecDeque<Edit>,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub struct GameState {
     pub speed: Option<f32>,
-    /// Trainer-side only. Snapshots from the game never contain locks.
+    /// Trainer-side only, like all fields that are skipped here. Snapshots from
+    /// the game never contain them.
     #[serde(skip)]
-    pub locks: Locks,
+    pub held: Held,
     /// Quick labels or WOLF RPG database names on screen, for translation.
     #[serde(skip)]
     pub names: Vec<String>,
@@ -248,7 +278,7 @@ impl GameState {
     /// Replace the game's values and keep what belongs to the trainer.
     pub fn replace(&mut self, snapshot: Self) {
         *self = Self {
-            locks: std::mem::take(&mut self.locks),
+            held: std::mem::take(&mut self.held),
             names: std::mem::take(&mut self.names),
             scan: std::mem::take(&mut self.scan),
             ..snapshot
@@ -257,9 +287,25 @@ impl GameState {
 
     /// Locks whose value is present in this snapshot but no longer holds.
     pub fn drifted(&self) -> impl Iterator<Item = &LockKey> {
-        self.locks
+        // Thousands of rows and locks can meet here several times per second.
+        let rows: HashMap<_, _> = if self.held.locks.is_empty() {
+            HashMap::new()
+        } else {
+            let rows = self.unity.rows.iter();
+            rows.map(|r| ((&*r.group, &*r.id), &*r.value)).collect()
+        };
+        self.held
+            .locks
             .iter()
-            .filter(|(key, edit)| self.current(key).is_some_and(|now| !same_value(&now, edit)))
+            .filter(move |(key, edit)| match (key, edit) {
+                (LockKey::Unity(action, id), Edit::Unity { kind, value, .. })
+                    if action != "scale" =>
+                {
+                    rows.get(&(&**action, &**id))
+                        .is_some_and(|now| !same_text(kind, now, value))
+                }
+                _ => self.current(key).is_some_and(|now| !same_value(&now, edit)),
+            })
             .map(|(key, _)| key)
     }
 
@@ -419,18 +465,21 @@ fn same_value(a: &Edit, b: &Edit) -> bool {
     match (a, b) {
         (Edit::Variable { value: a, .. }, Edit::Variable { value: b, .. })
         | (Edit::Store { value: a, .. }, Edit::Store { value: b, .. }) => same(a, b),
-        (Edit::Unity { value: a, .. }, Edit::Unity { kind, value: b, .. }) => {
-            fn equal<T: std::str::FromStr + PartialEq>(a: &str, b: &str) -> bool {
-                a.parse::<T>()
-                    .is_ok_and(|a| b.parse::<T>().is_ok_and(|b| a == b))
-            }
-            match kind.as_str() {
-                "Float" => equal::<f32>(a, b),
-                "Double" => equal::<f64>(a, b),
-                "Bool" => a.eq_ignore_ascii_case(b),
-                _ => a == b,
-            }
-        }
+        (Edit::Unity { value: a, .. }, Edit::Unity { kind, value: b, .. }) => same_text(kind, a, b),
+        _ => a == b,
+    }
+}
+
+/// The same for values that bridges send as text.
+fn same_text(kind: &str, a: &str, b: &str) -> bool {
+    fn equal<T: std::str::FromStr + PartialEq>(a: &str, b: &str) -> bool {
+        a.parse::<T>()
+            .is_ok_and(|a| b.parse::<T>().is_ok_and(|b| a == b))
+    }
+    match kind {
+        "Float" => equal::<f32>(a, b),
+        "Double" => equal::<f64>(a, b),
+        "Bool" => a.eq_ignore_ascii_case(b),
         _ => a == b,
     }
 }
@@ -453,7 +502,7 @@ fn locks_survive_snapshots_and_report_drift() {
         },
     ];
     for edit in edits {
-        toggle_lock(&mut state.locks, edit);
+        toggle_lock(&mut state.held.locks, edit);
     }
     let mut snapshot = GameState {
         gold: 499,
@@ -465,8 +514,8 @@ fn locks_survive_snapshots_and_report_drift() {
     state.replace(snapshot);
     // Item 9 is missing from the game, so there is nothing to restore.
     assert_eq!(state.drifted().collect::<Vec<_>>(), [&LockKey::Gold]);
-    toggle_lock(&mut state.locks, Edit::Gold { value: 1 });
-    assert_eq!(state.locks.len(), 3);
+    toggle_lock(&mut state.held.locks, Edit::Gold { value: 1 });
+    assert_eq!(state.held.locks.len(), 3);
 }
 
 #[test]

@@ -4,11 +4,11 @@ use crate::{
     detector::Game,
     state::{Compare, SharedState, Target, UnityRow},
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::Deserialize;
 use std::{
     cmp::Ordering,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     io,
     ops::Range,
     path::Path,
@@ -503,12 +503,13 @@ impl Engine {
     }
 
     /// Writes only inside memory which the game itself can write to now.
-    fn write(&self, slot: Slot, value: [u8; 8]) -> bool {
-        self.process.regions().is_ok_and(|regions| {
-            regions
-                .iter()
-                .any(|r| r.start <= slot.address && slot.end() <= r.end)
-        }) && self.process.write(slot.address, &value[..slot.kind.size()])
+    /// `regions` is that memory, looked up once for several writes in a row.
+    fn write(&self, slot: Slot, value: [u8; 8], regions: &mut Option<Vec<Range<u64>>>) -> bool {
+        regions
+            .get_or_insert_with(|| self.process.regions().unwrap_or_default())
+            .iter()
+            .any(|r| r.start <= slot.address && slot.end() <= r.end)
+            && self.process.write(slot.address, &value[..slot.kind.size()])
     }
 
     /// Finds a number, or without one copies the memory to compare it later.
@@ -610,7 +611,11 @@ impl Engine {
         }
     }
 
-    fn command(&mut self, command: Command) -> io::Result<()> {
+    fn command(
+        &mut self,
+        command: Command,
+        regions: &mut Option<Vec<Range<u64>>>,
+    ) -> io::Result<()> {
         self.message.clear();
         match command.action.as_str() {
             "find" => self.first(&command.kind, command.value.trim())?,
@@ -638,7 +643,7 @@ impl Engine {
                     self.message = "This number does not fit the value's type.".into();
                     return Ok(());
                 };
-                if !self.write(slot, value) {
+                if !self.write(slot, value, regions) {
                     self.message = "The game has released this memory. Scan again.".into();
                 } else if command.op.as_deref() == Some("lock") {
                     self.locks.insert(slot, value);
@@ -811,13 +816,14 @@ impl Search {
 impl Engine {
     /// Puts locked values back. While nothing changed, this only reads them.
     fn hold(&self) {
+        let mut regions = None;
         for (&slot, &value) in &self.locks {
             let size = slot.kind.size();
             if self
                 .read(slot)
                 .is_some_and(|now| now[..size] != value[..size])
             {
-                self.write(slot, value);
+                self.write(slot, value, &mut regions);
             }
         }
     }
@@ -840,12 +846,13 @@ impl Engine {
             })
             .take(SHOWN)
             .collect();
-        let others = self
+        let shown: HashSet<_> = matches.iter().map(|(slot, _)| *slot).collect();
+        let others: BTreeSet<_> = self
             .pins
             .iter()
             .chain(self.locks.keys())
-            .filter(|slot| !matches.iter().any(|(s, _)| s == *slot))
-            .collect::<BTreeSet<_>>();
+            .filter(|slot| !shown.contains(slot))
+            .collect();
         let rows: Vec<_> = matches
             .iter()
             .map(|(slot, previous)| (slot, Some(*previous)))
@@ -921,22 +928,28 @@ pub(super) async fn run(process: Process, stream: DuplexStream, _token: &str, wo
         let mut show = false;
         tokio::select! {
             line = lines.next() => {
-                let Some(Ok(line)) = line else { return };
-                if let Ok(command) = serde_json::from_str(&line) {
-                    if engine.command(command).is_err() { return; }
-                } else {
-                    #[cfg(target_os = "linux")]
-                    if let Some(runner) = runner.as_mut()
-                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
-                        && value["cmd"] == "set_speed"
-                        && let Some(speed) = value["speed"].as_f64()
-                        && (0.25..=10.).contains(&speed)
-                    {
-                        match runner.set(speed as f32).await {
-                            Ok(speed) => { engine.speed = speed; engine.message.clear(); }
-                            Err(e) => engine.message = format!("Proton-SpeedHack: {e}"),
+                let mut regions = None;
+                let mut next = Some(line);
+                // One answer is enough for everything that has arrived.
+                while let Some(line) = next {
+                    let Some(Ok(line)) = line else { return };
+                    if let Ok(command) = serde_json::from_str(&line) {
+                        if engine.command(command, &mut regions).is_err() { return; }
+                    } else {
+                        #[cfg(target_os = "linux")]
+                        if let Some(runner) = runner.as_mut()
+                            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
+                            && value["cmd"] == "set_speed"
+                            && let Some(speed) = value["speed"].as_f64()
+                            && (0.25..=10.).contains(&speed)
+                        {
+                            match runner.set(speed as f32).await {
+                                Ok(speed) => { engine.speed = speed; engine.message.clear(); }
+                                Err(e) => engine.message = format!("Proton-SpeedHack: {e}"),
+                            }
                         }
                     }
+                    next = lines.next().now_or_never();
                 }
                 show = true;
             }

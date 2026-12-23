@@ -222,10 +222,10 @@ impl Translator {
                     #[cfg(target_os = "android")]
                     let base = crate::APP_DATA
                         .get()
-                        .ok_or_else(|| io::Error::other("No app directory"))?;
+                        .ok_or_else(|| io::Error::other("No app directory."))?;
                     #[cfg(not(target_os = "android"))]
                     let base = dirs::config_dir()
-                        .ok_or_else(|| io::Error::other("No config directory"))?
+                        .ok_or_else(|| io::Error::other("No config directory."))?
                         .join("UniversalCheats");
                     let cache_file = base.join("translation_cache.json");
                     let models_dir = base.join("models");
@@ -313,7 +313,7 @@ fn load(file: &Path) -> io::Result<Cache> {
 fn save(file: &Path, cache: &Cache) -> io::Result<()> {
     let dir = file
         .parent()
-        .ok_or_else(|| io::Error::other("Missing config directory"))?;
+        .ok_or_else(|| io::Error::other("Missing config directory."))?;
     fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(&mut tmp, cache)?;

@@ -65,7 +65,7 @@ impl Installation {
                 index,
                 index
                     .parent()
-                    .ok_or_else(|| io::Error::other("Missing HTML directory"))?,
+                    .ok_or_else(|| io::Error::other("Missing HTML directory."))?,
                 true,
             ),
             _ => return Err(io::Error::other("Live editing requires MV or MZ.")),

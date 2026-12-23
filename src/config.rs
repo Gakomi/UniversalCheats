@@ -1,11 +1,15 @@
 //! User settings shared by the UI, the overlay input loop and the bridges.
-use crate::{detector::Game, state::QuickEntry};
+use crate::{
+    detector::{EngineKind, Game},
+    state::QuickEntry,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 pub type SharedSettings = Arc<Mutex<AppSettings>>;
@@ -212,7 +216,7 @@ impl AppSettings {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        self.write(&Self::path().ok_or_else(|| io::Error::other("No config directory"))?)
+        self.write(&Self::path().ok_or_else(|| io::Error::other("No config directory."))?)
     }
 
     fn read(path: &Path) -> Self {
@@ -250,6 +254,134 @@ fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer_pretty(&mut file, value)?;
     file.persist(path)?;
     Ok(())
+}
+
+/// Saves shortly after the last change, as the game may take us down.
+#[derive(Default)]
+pub struct Unsaved(Option<Instant>);
+
+impl Unsaved {
+    const DELAY: Duration = Duration::from_millis(500);
+
+    pub fn mark(&mut self) {
+        self.0 = Some(Instant::now());
+    }
+
+    /// Whether there was a change. It counts as saved from here on.
+    pub fn take(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+
+    /// Whether to save now. Asks for another frame if it is too early.
+    pub fn due(&self, ctx: &eframe::egui::Context) -> bool {
+        let Some(since) = self.0 else { return false };
+        if since.elapsed() < Self::DELAY {
+            ctx.request_repaint_after(Self::DELAY);
+            return false;
+        }
+        true
+    }
+}
+
+/// A game on the home screen, with the choices made for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Recent {
+    /// What was selected: an executable, a folder or `app:<package>`.
+    pub path: PathBuf,
+    pub engine: EngineKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_id: Option<u32>,
+    /// Set again when the game connects.
+    #[serde(default = "normal")]
+    pub speed: f32,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    pub runner: crate::bridges::Runner,
+    /// Launch options for Linux.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub options: String,
+}
+
+fn normal() -> f32 {
+    1.
+}
+
+/// The games launched last, newest first, saved as `recent_games.json`.
+#[derive(Default)]
+pub struct RecentGames {
+    pub games: Vec<Recent>,
+    path: Option<PathBuf>,
+    unsaved: Unsaved,
+}
+
+impl RecentGames {
+    pub const LIMIT: usize = 8;
+
+    pub fn load() -> Self {
+        Self::open(folder().map(|dir| dir.join("recent_games.json")))
+    }
+
+    fn open(path: Option<PathBuf>) -> Self {
+        let mut games: Vec<Recent> = match path.as_ref().map(fs::read) {
+            Some(Ok(bytes)) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                eprintln!("Recent games not loaded: {e}");
+                Vec::new()
+            }),
+            _ => Vec::new(),
+        };
+        games.retain(|game| (0.25..=10.).contains(&game.speed));
+        games.truncate(Self::LIMIT);
+        Self {
+            games,
+            path,
+            unsaved: Unsaved::default(),
+        }
+    }
+
+    /// Moves a launched game to the front. Its title and speed are kept.
+    pub fn launched(&mut self, mut game: Recent) {
+        if let Some(old) = self.games.iter().position(|g| g.path == game.path) {
+            let old = self.games.remove(old);
+            (game.title, game.speed) = (old.title, old.speed);
+        }
+        self.games.insert(0, game);
+        self.games.truncate(Self::LIMIT);
+        self.unsaved.mark();
+    }
+
+    /// For a change to `games`.
+    pub fn changed(&mut self) {
+        self.unsaved.mark();
+    }
+
+    pub fn set_speed(&mut self, path: &Path, speed: f32) {
+        if let Some(game) = self.games.iter_mut().find(|g| g.path == path) {
+            game.speed = speed;
+            self.unsaved.mark();
+        }
+    }
+
+    pub fn save_when_due(&mut self, ctx: &eframe::egui::Context) {
+        if self.unsaved.due(ctx) {
+            self.save();
+        }
+    }
+
+    pub fn save(&mut self) {
+        if self.unsaved.take()
+            && let Some(path) = &self.path
+            && let Err(e) = write_json(path, &self.games)
+        {
+            eprintln!("Recent games not saved: {e}");
+        }
+    }
+}
+
+impl Drop for RecentGames {
+    fn drop(&mut self) {
+        self.save();
+    }
 }
 
 /// The pinned values of one game, saved as `quick_lists/<hash>.json`. The hash
@@ -322,6 +454,81 @@ impl QuickList {
             }),
         )
     }
+}
+
+/// A list for another player or computer. It names the game but not its folder,
+/// which can hold the name of the user.
+#[derive(Serialize, Deserialize)]
+struct Shared {
+    format: String,
+    version: u32,
+    engine: String,
+    title: String,
+    entries: Vec<QuickEntry>,
+}
+
+const FORMAT: &str = "UniversalCheats Quick List";
+/// Far more than anyone pins by hand.
+const ENTRIES: usize = 1000;
+
+/// The list as a file to share. Addresses are left out, as in saved lists.
+pub fn export_list(
+    engine: EngineKind,
+    title: &str,
+    entries: &[QuickEntry],
+) -> serde_json::Result<String> {
+    let mut entries = entries.to_vec();
+    entries.iter_mut().for_each(QuickEntry::unbind);
+    serde_json::to_string_pretty(&Shared {
+        format: FORMAT.into(),
+        version: 1,
+        engine: engine.family().into(),
+        title: title.into(),
+        entries,
+    })
+}
+
+/// Reads a shared list. The file can come from anyone, so everything the user
+/// interface could not have created itself is refused.
+pub fn import_list(engine: EngineKind, path: &Path) -> Result<Vec<QuickEntry>, String> {
+    use io::Read;
+    let mut text = String::new();
+    fs::File::open(path)
+        .and_then(|file| file.take((1 << 20) + 1).read_to_string(&mut text))
+        .map_err(|e| format!("Cannot read the file: {e}"))?;
+    if text.len() > 1 << 20 {
+        return Err("This file is too large for a Quick list.".into());
+    }
+    parse_list(engine, &text)
+}
+
+fn parse_list(engine: EngineKind, text: &str) -> Result<Vec<QuickEntry>, String> {
+    let mut list = serde_json::from_str::<Shared>(text)
+        .ok()
+        .filter(|list| list.format == FORMAT)
+        .ok_or("This is not a Quick list of UniversalCheats.")?;
+    if list.version != 1 {
+        return Err("This list needs a newer version of UniversalCheats.".into());
+    }
+    if list.engine != engine.family() {
+        return Err(format!(
+            "This list is for a {} game, but this game uses {}.",
+            list.engine.chars().take(40).collect::<String>(),
+            engine.family()
+        ));
+    }
+    list.entries.truncate(ENTRIES);
+    for entry in &mut list.entries {
+        entry.unbind();
+        entry.label = entry
+            .label
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        entry.lock.take_if(|lock| lock.key() != entry.key);
+    }
+    Ok(list.entries)
 }
 
 /// Steam games keep their list when the library moves.
@@ -421,6 +628,79 @@ fn quick_lists_are_kept_per_game() {
     .unwrap();
     let (list, _) = open("Engine", "/games/a");
     assert_eq!(list.entries, [QuickEntry::new(LockKey::Gold)]);
+}
+
+#[test]
+fn recent_games_keep_their_choices() {
+    use crate::detector::Engine;
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("recent_games.json");
+    let open = || RecentGames::open(Some(file.clone()));
+    let game = |n: u32| Recent {
+        path: format!("/games/{n}/Game.exe").into(),
+        engine: EngineKind::RpgMaker(Engine::MZ),
+        title: format!("Game {n}"),
+        steam_id: (n == 1).then_some(480),
+        speed: 1.,
+        #[cfg(target_os = "linux")]
+        runner: Default::default(),
+        options: String::new(),
+    };
+    let mut recent = open();
+    for n in 0..10 {
+        recent.launched(game(n));
+    }
+    assert_eq!(recent.games.len(), RecentGames::LIMIT);
+    let five = &game(5).path;
+    recent.set_speed(five, 2.5);
+    recent.games[4].title = "My game".into();
+    // Launching it again moves it to the front.
+    recent.launched(game(5));
+    assert_eq!(recent.games.len(), RecentGames::LIMIT);
+    recent.save();
+    let again = open();
+    assert_eq!(again.games, recent.games);
+    let first = &again.games[0];
+    assert_eq!((first.title.as_str(), first.speed), ("My game", 2.5));
+    fs::write(&file, "[{}]").unwrap();
+    assert!(open().games.is_empty());
+}
+
+#[test]
+fn shared_lists_are_checked() {
+    use crate::{bridges::Edit, detector::Engine, state::LockKey};
+    let engine = EngineKind::RpgMaker(Engine::MZ);
+    let mut gold = QuickEntry::new(LockKey::Gold);
+    gold.label = "Money".into();
+    gold.lock = Some(Edit::Gold { value: 999 });
+    let entries = [gold, QuickEntry::new(LockKey::Variable(42))];
+    let text = export_list(engine, "My Game", &entries).unwrap();
+    assert_eq!(parse_list(engine, &text).unwrap(), entries);
+    // Versions of one engine share their kinds of values.
+    assert!(parse_list(EngineKind::RpgMaker(Engine::XP), &text).is_ok());
+    let error = parse_list(EngineKind::RenPy, &text).unwrap_err();
+    assert!(error.contains("RPG Maker") && error.contains("Ren'Py"));
+    for broken in [
+        "",
+        "[]",
+        "{}",
+        &text.replace(FORMAT, "Other"),
+        &text.replace("\"version\": 1", "\"version\": 2"),
+    ] {
+        assert!(parse_list(engine, broken).is_err(), "{broken}");
+    }
+    let other = text.replace("\"value\": 999", "\"value\": 999, \"x\": 1");
+    assert_eq!(parse_list(engine, &other).unwrap()[0], entries[0]);
+    // The lock belongs to another value.
+    let other = text.replace("\"type\": \"gold\"", "\"type\": \"item\", \"id\": 1");
+    assert_eq!(parse_list(engine, &other).unwrap()[0].lock, None);
+    let long = text.replace("Money", &"x".repeat(500));
+    assert_eq!(parse_list(engine, &long).unwrap()[0].label.len(), 64);
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("list.json");
+    fs::write(&file, " ".repeat(2 << 20)).unwrap();
+    assert!(import_list(engine, &file).unwrap_err().contains("large"));
+    assert!(import_list(engine, temp.path()).is_err());
 }
 
 #[test]

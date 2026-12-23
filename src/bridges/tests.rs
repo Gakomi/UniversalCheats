@@ -45,7 +45,7 @@ fn lock_until(
 ) {
     let start = std::time::Instant::now();
     for edit in edits {
-        crate::state::toggle_lock(&mut state.lock().unwrap().locks, edit);
+        crate::state::toggle_lock(&mut state.lock().unwrap().held.locks, edit);
     }
     while !held(&state.lock().unwrap()) {
         assert!(
@@ -55,7 +55,7 @@ fn lock_until(
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    state.lock().unwrap().locks.clear();
+    state.lock().unwrap().held.locks.clear();
 }
 
 #[cfg(target_os = "linux")]
@@ -300,13 +300,13 @@ fn godot_round_trip() {
     send("view", "global", "", "");
     wait("nested value", &|d| has(d, "stats[\"vit\"]", "12"));
     let vit = edit("stats[\"vit\"]", "55");
-    crate::state::toggle_lock(&mut state.lock().unwrap().locks, vit.clone());
+    crate::state::toggle_lock(&mut state.lock().unwrap().held.locks, vit.clone());
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(2) {
         wait("nested lock", &|d| has(d, "stats[\"vit\"]", "55"));
         std::thread::sleep(Duration::from_millis(20));
     }
-    crate::state::toggle_lock(&mut state.lock().unwrap().locks, vit);
+    crate::state::toggle_lock(&mut state.lock().unwrap().held.locks, vit);
     for (name, value) in [
         ("gold", "43"),
         ("ratio", "0.123456789"),
@@ -517,7 +517,7 @@ fn unreal_mock_containers() {
     });
     // The mock removed the last entry of a list and of a map.
     for lock in locks {
-        crate::state::toggle_lock(&mut state.lock().unwrap().locks, lock);
+        crate::state::toggle_lock(&mut state.lock().unwrap().held.locks, lock);
     }
     wait("missing entries", &|d| d.rows.len() == PATHS.len() - 2);
     std::thread::sleep(Duration::from_millis(400));
@@ -1415,4 +1415,182 @@ fn official_ue4ss_loads_under_wine() {
     }
     fs::remove_file(bin.join("quit")).unwrap();
     assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
+}
+
+/// Patches a real Unity app, runs it on a test device and changes it live.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires openssl, adb with a test device, and UNIVERSALCHEATS_APK pointing to a Unity APK that is not installed there"]
+fn patched_unity_app_round_trip() {
+    use crate::{
+        android_native::{inspector, patch::tests::sign_with_openssl},
+        state::{Followed, LockKey, PATH, SharedState, UnityRow, UnityState},
+    };
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+    let _lock = PORT_LOCK.lock().unwrap();
+    let adb = |args: &[&str]| {
+        let out = Command::new("adb").args(args).output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        String::from_utf8_lossy(&text).trim().to_owned()
+    };
+    // Parts of a split app are separated by colons.
+    let sources = std::env::var("UNIVERSALCHEATS_APK").unwrap();
+    let sources: Vec<_> = sources.split(':').map(PathBuf::from).collect();
+    let inspector::Kind::Supported(engine) = inspector::inspect(&sources).unwrap().kind else {
+        panic!("not a supported game");
+    };
+    let token = native::token().unwrap();
+    let changes = native::changes(&sources, &token).unwrap();
+    let package = &changes.package;
+    assert_eq!(adb(&["shell", "pm", "path", package]), "", "already there");
+    let temp = tempfile::tempdir().unwrap();
+    let mut install = vec!["install-multiple".to_owned()];
+    for (i, (source, files)) in sources.iter().zip(&changes.files).enumerate() {
+        let target = temp.path().join(format!("{i}.apk"));
+        sign_with_openssl(temp.path(), source, &target, files);
+        install.push(target.display().to_string());
+    }
+    /// The app came from this test, so it may go again.
+    struct Installed<'a>(&'a str);
+    impl Drop for Installed<'_> {
+        fn drop(&mut self) {
+            if std::env::var_os("UNIVERSALCHEATS_KEEP").is_none() {
+                let _ = Command::new("adb").args(["uninstall", self.0]).output();
+            }
+        }
+    }
+    let _installed = Installed(package);
+    let install: Vec<_> = install.iter().map(String::as_str).collect();
+    let result = adb(&install);
+    assert!(result.contains("Success"), "{result}");
+    adb(&["reverse", "tcp:18492", "tcp:18492"]);
+    let state = SharedState::default();
+    let mut session = native::connect(engine, &token, state.clone(), Default::default()).unwrap();
+    let start_game = || {
+        adb(&[
+            "shell",
+            "monkey",
+            "-p",
+            package,
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "1",
+        ])
+    };
+    let wait = |what: &str, seconds: u64, done: &dyn Fn(&UnityState) -> bool| {
+        let start = Instant::now();
+        while !session.live() || !done(&state.lock().unwrap().unity) {
+            if start.elapsed() > Duration::from_secs(seconds) {
+                let data = &state.lock().unwrap().unity;
+                panic!(
+                    "{what}: {}, scale {}, {} rows, {} matches, {:?}\n{}",
+                    session.status(),
+                    data.scale,
+                    data.rows.len(),
+                    data.matches,
+                    data.message,
+                    adb(&[
+                        "logcat",
+                        "-d",
+                        "-t",
+                        "200",
+                        "-s",
+                        "UniversalCheats",
+                        "AndroidRuntime",
+                        "DEBUG",
+                        "linker"
+                    ])
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("{what}: {:.1} s", start.elapsed().as_secs_f32());
+    };
+    let send = |action: &str, id: &str, kind: &str, value: &str| {
+        session.send(unity_edit(action, id, kind, value)).unwrap()
+    };
+    start_game();
+    wait("connected", 120, &|_| true);
+    let normal = state.lock().unwrap().unity.scale;
+    state.lock().unwrap().held.speed = Some(2.);
+    session.set_speed(2.).unwrap();
+    // Some games never use the time scale and come without it.
+    let speed = state.lock().unwrap().unity.speed_available;
+    if speed {
+        wait("speed 2x", 10, &|d| d.scale == 2.);
+        session.set_speed(1.).unwrap();
+        wait("speed 1x", 10, &|d| d.scale == 1.);
+    } else {
+        eprintln!("no speed control");
+    }
+    eprintln!("time scale at the start: {normal}");
+    // Some title screens hold no values, so press their button to play.
+    let play = || {
+        if let Ok(place) = std::env::var("UNIVERSALCHEATS_TAP") {
+            adb(&["shell", "input", "tap", &place]);
+            std::thread::sleep(Duration::from_secs(4));
+        }
+    };
+    play();
+    send("view", "field", "", "");
+    wait("fields", 60, &|d| d.rows.iter().any(|r| r.group == "field"));
+    let number = |r: &&UnityRow| r.group == "field" && r.kind == "Int" && r.value != "1234";
+    let rows = state.lock().unwrap().unity.rows.clone();
+    for row in rows.iter().take(12) {
+        eprintln!(
+            "  {}/{}.{} = {} ({})",
+            row.owner, row.class_name, row.name, row.value, row.kind
+        );
+    }
+    let row = rows.iter().find(number).expect("no number").clone();
+    let path = format!("{}/{}.{}", row.owner, row.class_name, row.name);
+    eprintln!("{} fields, using {path} = {}", rows.len(), row.value);
+    // Lock it the way the trainer does.
+    let edit = unity_edit(PATH, &path, &row.kind, "1234");
+    {
+        let held = &mut state.lock().unwrap().held;
+        let picked = Some((row.group.clone(), row.id.clone(), row.instance));
+        held.followed.insert(
+            path.clone(),
+            Followed {
+                pinned: true,
+                picked,
+            },
+        );
+        held.locks.insert(edit.key(), edit.clone());
+    }
+    let locked = |d: &UnityState| d.row(PATH, &path).is_some_and(|r| r.value == "1234");
+    wait("locked", 20, &locked);
+    send("view", "match", "", "");
+    send("find", "", "", "1234");
+    wait("exact scan", 60, &|d| !d.searching && d.matches > 0);
+    send("filter", "", "unchanged", "");
+    wait("next scan", 60, &|d| !d.searching && d.matches > 0);
+    send("find", "", "", "");
+    wait("unknown value", 90, &|d| !d.searching && d.matches > 1);
+    // Both come back by themselves in the next run of the game.
+    adb(&["shell", "am", "force-stop", package]);
+    let start = Instant::now();
+    while session.connected() && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!session.connected());
+    start_game();
+    wait("speed after a restart", 120, &|d| !speed || d.scale == 2.);
+    play();
+    wait("lock after a restart", 60, &locked);
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .held
+            .locks
+            .contains_key(&LockKey::Unity(PATH.into(), path.clone()))
+    );
+    session.disconnect().unwrap();
+    let running = adb(&["shell", "pidof", package]);
+    assert!(!running.is_empty(), "the game did not survive");
 }

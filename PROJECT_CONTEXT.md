@@ -1,4 +1,4 @@
-# UniversalCheats · v0.3.6
+# UniversalCheats · v0.4.0
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -19,6 +19,33 @@ Steam scans omit games that fail detection. Manual selection shows the error.
 `src/bridges/mod.rs` checks the stored flag and rescans before dispatching
 through `Bridge`. Keep this check ahead of any installation, recovery or
 process launch. Both the UI and desktop `--wrap` path use this entry point.
+
+## Interface
+
+- `src/ui.rs` holds `Trainer`, the header, speed bar, tab bar and render loop.
+  `src/ui/` has one module per page or task: `launcher.rs` (home screen, recent
+  games), `quick.rs`, `scan.rs`, `rpgmaker.rs`, `renpy.rs`, `unity.rs` (also
+  Unreal and Godot), `wolfrpg.rs` (also generic), `native.rs` (Android apps),
+  `bulk.rs` (whole lists) and `share.rs` (list files).
+- Take every color from `theme.rs` and every shared control from `widgets.rs`.
+  `theme::engine` gives each engine its own color. `text_stays_readable` checks
+  the contrast of all of them. `theme::row` draws stripes, hover and lock tint.
+- `src/ui/tests.rs` lays out every page at Deck size (`deck_*`). `draw_screens`
+  renders them to PNG for a look at desktop, Deck and phone sizes.
+- `Held` in `state.rs` is everything to send to a game again: locks, followed
+  paths, speed and an `outbox` of edits. The session drains it, not the UI,
+  because nothing is drawn while the overlay is hidden. `Freeze` sends all of
+  it on every new connection. Edits still waiting and locks by row ID are
+  dropped then, as old IDs could name other objects.
+- Bulk locks of up to 64 rows follow the path; larger ones use row IDs.
+- `RecentGames` in `config.rs` saves 8 games with runner, options and speed.
+  Only a speed picked in the speed bar is saved, not the shortcut's.
+- `Session::health` turns the time since the last message into the status pill.
+  A bridge whose game thread is busy or paused sends `beat` messages, which the
+  pill shows as "Game paused".
+- `widgets::list` holds the values of every page. Without room for it, as in
+  split screen on a phone, the page itself scrolls. On Android
+  `above_keyboard` moves the page up while the keyboard covers the open field.
 
 ## Live speed control
 
@@ -82,7 +109,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   meanwhile, which showing or hiding the overlay does. `global-hotkey` then
   ignores the next press. `recover_hotkey` asks the X server for the real key
   state and registers the key again, on the same connection.
-- `GameState::locks` maps a `LockKey` to the `Edit` that restores the value.
+- `GameState::held.locks` maps a `LockKey` to the `Edit` that restores the value.
   Apply game snapshots with `GameState::replace`; assigning over the state
   would erase the locks. Disconnect and game selection reset the state.
 - `Freeze` in `bridges/session.rs` ticks every 120 ms. It sends `op: lock` and
@@ -327,10 +354,12 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   editor of all panels. `QuickList` in `config.rs` saves it as
   `quick_lists/<hash>.json`, where the hash covers the engine label and the
   Steam AppID or root folder. Writes are atomic and follow a change after half
-  a second. An unreadable file is renamed to `.json.damaged`. Tests never use
+  a second. An unreadable file is renamed to `.json.damaged`. `share.rs` exports
+  and imports lists with their engine as files in the user's download folder;
+  imports only add entries. Tests never use
   the real folder: `folder()` returns `None` in them.
 - An entry is a `LockKey`, a label and the locked `Edit`. `restore_locks` puts
-  the locks into `GameState::locks` right after a launch, and `sync` copies
+  the locks into `Held::locks` right after a launch, and `sync` copies
   changes back every frame. Changing the serialized form of `LockKey` or `Edit`
   breaks saved lists.
 - Row IDs of Unity, Unreal and Godot change with every start. Pinned values use
@@ -406,17 +435,27 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   dialogs itself because only a visible app may.
 - `src/android/apk_inspector.rs` detects engines from ZIP names of the base
   and split APKs. Any anti-cheat or multiplayer marker blocks the whole app;
-  `libpairipcore.so` is refused. Unity is detected only, it has no Android
-  loader. `axml.rs` edits the binary manifest (loopback permissions, cleartext).
+  `libpairipcore.so` is refused. Unity needs a starter from `STARTERS` (`libmain.so`,
+  else `libgame.so`) and a clear IL2CPP or Mono backend. `axml.rs` edits the binary manifest (loopback permissions, cleartext).
 - `src/android/apk_patch.rs` appends new entries, a central directory and a v2
-  signature. Original bytes stay in place, so a saved tail and SHA-256 restore
+  signature. Libraries are stored uncompressed on 16 KB boundaries. Original bytes stay in place, so a saved tail and SHA-256 restore
   the exact original. `jobs.rs` keeps APKs in `<cache>/patched_apks/<package>/`
   and tokens and tails in `<app data>/native/`. It resumes interrupted installs.
   Everything needed to continue or go back must be on disk before uninstalling.
 - `bridges/native.rs` adds the bridge per engine: a plugin entry and CSP
-  exception for MV/MZ, a generated `.rpyc` for Ren'Py and `override.cfg` for
-  Godot. An installed copy cannot change, so its token is fixed and its bridge
+  exception for MV/MZ, a generated `.rpyc` for Ren'Py, `override.cfg` for
+  Godot and native libraries for Unity. An installed copy cannot change, so its token is fixed and its bridge
   keeps reconnecting. `session::listen` accepts it without touching game files.
+- `android/unity_bridge_native/` is the C++ bridge for Unity on Android. Read its
+  README before changing it: it lists the traps of IL2CPP and Mono.
+  `android/build.sh` builds it for `arm64-v8a` and `armeabi-v7a` and `build.rs`
+  embeds it. The patcher moves the starter to `libuniversalcheats_main.so`, puts
+  a forwarder in its place that loads the bridge first, and writes the token
+  over its placeholder.
+- That bridge works inside `UnitySynchronizationContext.ExecuteTasks`, or
+  `il2cpp_runtime_invoke` if no frame arrives there (Unity 7 beta). It speaks
+  the protocol of the C# plugin with the same row IDs and paths. Keep both in
+  step. `speed_available` is false if the game was built without `timeScale`.
 - Windows games on Android:
   `android_proton.rs` and `android_ui.rs` verify, unpack and stage pinned WCPs.
   `android_runtime.rs` discovers official APKs and verifies GitHub digests.
@@ -425,6 +464,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   intents and permissions) and `BridgeService` (notification and wake lock).
   GameNative or Winlator manages the container and runs the game.
   Test app switching, background lifetime and file restoration on a device.
+- `assets/logo.svg` is the source of the header logo `logo.png`.
 - `assets/icon.svg` is the source for desktop PNG/ICO and Android adaptive
   foreground assets. `lib.rs` sets the eframe icon and `build.rs` embeds the
   Windows resources. See `assets/README.md` for rendering commands.
@@ -462,6 +502,11 @@ cargo test --locked bridges::tests::end_to_end -- --ignored
 RENPY_SDK=/path/to/renpy-sdk cargo test --locked --lib renpy_ -- --ignored --test-threads=1
 # Optional check of patched APKs with Google's apksigner:
 APKSIGNER=/path/to/apksigner UNIVERSALCHEATS_APK=/path/to/game.apk cargo test --locked --lib official_tool -- --ignored
+# Native Unity bridge with mock IL2CPP and Mono, 64 and 32 bits (about 5 minutes):
+tests/unity_native/run.sh
+# Optional real Unity APK on a connected device or emulator. Patches, installs and
+# drives a copy, then removes it. The game must not be installed:
+UNIVERSALCHEATS_APK=/path/to/unity.apk cargo test --locked --lib patched_unity_app -- --ignored --nocapture
 # Android code (needs the NDK environment of android/build.sh):
 cargo clippy --locked --target aarch64-linux-android --lib -- -D warnings
 # Optional Unity protocol and lifecycle test (Linux, .NET SDK 8, mock engine):

@@ -38,9 +38,9 @@ fn asset<'a>(html: &'a str, repo: &str, tag: &str, prefix: &str) -> io::Result<(
     });
     let apk = matches
         .next()
-        .ok_or_else(|| io::Error::other("Official APK or SHA-256 not found"))?;
+        .ok_or_else(|| io::Error::other("Official APK or SHA-256 not found."))?;
     if matches.next().is_some() {
-        return Err(io::Error::other("Multiple runtime APKs match"));
+        return Err(io::Error::other("Multiple runtime APKs match."));
     }
     Ok(apk)
 }
@@ -50,7 +50,7 @@ pub fn fetch(pkg: &str, cache: &Path, progress: &AtomicU8) -> io::Result<()> {
         "app.gamenative" => ("utkarshdalal/GameNative", "gamenative-v"),
         "com.winlator.cmod" => ("coffincolors/winlator", "Winlator-Cmod-v"),
         "com.winlator" => ("brunodev85/winlator", "Winlator_"),
-        _ => return Err(io::Error::other("Unknown runtime")),
+        _ => return Err(io::Error::other("Unknown runtime.")),
     };
     let dir = cache.join("runtimes");
     fs::create_dir_all(&dir)?;
@@ -80,7 +80,7 @@ pub fn fetch(pkg: &str, cache: &Path, progress: &AtomicU8) -> io::Result<()> {
                         && s.bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                 })
-                .ok_or("Unexpected runtime release redirect")?;
+                .ok_or("Unexpected runtime release redirect.")?;
             let html = client
                 .get(format!("{releases}/expanded_assets/{tag}"))
                 .send()
@@ -114,21 +114,21 @@ pub fn fetch(pkg: &str, cache: &Path, progress: &AtomicU8) -> io::Result<()> {
             let size = response
                 .content_length()
                 .filter(|n| (4..=LIMIT).contains(n))
-                .ok_or("Invalid runtime APK size")?;
+                .ok_or("Invalid runtime APK size.")?;
             let mut file = tempfile::NamedTempFile::new_in(&dir)?;
             let mut sha = Sha256::new();
             let mut total = 0;
             while let Some(chunk) = response.chunk().await? {
                 total += chunk.len() as u64;
                 if total > size {
-                    return Err("Runtime APK exceeds expected size".into());
+                    return Err("Runtime APK exceeds expected size.".into());
                 }
                 file.write_all(&chunk)?;
                 sha.update(&chunk);
                 progress.store((total * 99 / size) as u8, Ordering::Relaxed);
             }
             if total != size || digest(sha) != expected {
-                return Err("Runtime APK checksum mismatch".into());
+                return Err("Runtime APK checksum mismatch.".into());
             }
             file.persist(dest)?;
             progress.store(100, Ordering::Relaxed);
