@@ -1,0 +1,57 @@
+name: Publish with locally signed Android APK
+
+on:
+  push:
+    branches: ['signed-release/v*/*']
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Match the desktop builds to the release tag
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^signed-release/(v[0-9]+\.[0-9]+\.[0-9]+)/([0-9]+)$ ]]
+          tag=${BASH_REMATCH[1]}
+          run=${BASH_REMATCH[2]}
+          sha=$(git rev-parse "refs/tags/$tag^{commit}")
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" |
+            jq -e --arg sha "$sha" --arg tag "$tag" '
+              .head_sha == $sha and .head_branch == $tag and .event == "push"
+              and .path == ".github/workflows/release.yml" and .status == "completed"'
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ steps.source.outputs.run }}
+          github-token: ${{ github.token }}
+          pattern: universal_cheats-*-x86_64*
+          merge-multiple: true
+          path: dist
+      - name: Verify the signed package and desktop files
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          test -s dist/universal_cheats-linux-x86_64
+          test -s dist/universal_cheats-windows-x86_64.exe
+          bash android/verify-release.sh universal_cheats-android-arm64.apk "$TAG"
+      - name: Publish all three downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          gh release create "$TAG" --verify-tag --title "UniversalCheats $TAG" \
+            --generate-notes --notes "Android: v0.3.5 introduces a persistent signing key. Older APKs have different signatures. Back up your private app data before uninstalling an older version." \
+            dist/universal_cheats-linux-x86_64 dist/universal_cheats-windows-x86_64.exe \
+            universal_cheats-android-arm64.apk

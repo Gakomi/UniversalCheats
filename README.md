@@ -294,6 +294,8 @@ bash android/build.sh
 
 Output: `target/release/apk/universal_cheats.apk`. The build fetches a SHA-256-pinned AndroidX Core archive for FileProvider. Release builds require GitHub Actions secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD`. Keep the same signing key across releases and back it up securely. The v0.3.3 and v0.3.4 APKs used different certificates. Updating either in place requires its original key.
 
+Starting with v0.3.5, `android/verify-release.sh` checks the release certificate, package, version and ABI. If CI has no signing secrets, build the tagged APK locally with the same release key. To publish alongside the completed desktop artifacts, create a temporary branch from `main` named `signed-release/<tag>/<release-run-id>`, add only the signed `universal_cheats-android-arm64.apk` at its root, and push the branch. The recovery workflow verifies the original run against the tag before creating the release. Delete the temporary branch after verifying the downloads. Never commit signing keys or passwords.
+
 ## Adding UniversalCheats as a Non-Steam Game
 
 ### Build or download the binary
