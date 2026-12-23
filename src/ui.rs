@@ -606,6 +606,11 @@ impl Trainer {
 
     fn launch_controls(&mut self, ui: &mut Ui) {
         let idle = self.session.is_none();
+        #[cfg(target_os = "android")]
+        if idle && self.mobile.apk_mode {
+            ui.weak("Native APKs cannot connect. Select a supported Windows game to use GameNative or Winlator.");
+            return;
+        }
         let ready = self.game.as_ref().is_some_and(|g| {
             !g.has_anticheat
                 && g.executable.is_some()

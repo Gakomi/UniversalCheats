@@ -371,6 +371,10 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   normalizer repairs, local model inference and translation cache. Each
   language model needs an initial download.
 - Android ARM64 (Android 11+) uses shared storage for writable game files.
+- `src/android/apk_inspector.rs` inspects APK entry names and up to 4 MiB
+  of AndroidManifest.xml on a worker thread. Results are heuristic and
+  read-only. The Android picker keeps APKs out of `Game`, the container
+  launcher and bridge sessions. Changing the path discards stale results.
   `android_proton.rs` and `android_ui.rs` verify, unpack and stage pinned WCPs.
   `android_runtime.rs` discovers official APKs and verifies GitHub digests.
   TrainerActivity checks runtime signing certificates before installation.

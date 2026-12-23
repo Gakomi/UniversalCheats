@@ -277,6 +277,8 @@ The bridge restores locked values inside the game's own loop. For generic and WO
 
 ## Android (ARM64, Android 11+)
 
+**Inspect a native APK:** Browse to an `.apk` or enter its path. The app reads ZIP names and the manifest for RPG Maker MV/MZ, Ren'Py, Godot and ARM64 Unity hints. Recognized anti-cheat or multiplayer markers block the result. These checks cannot establish whether a game is offline or safe. Inspection leaves the original unchanged and does not patch, sign, install or connect to native games. Back up saves before replacing or uninstalling any game. For trainer features select a supported Windows game instead.
+
 Install `universal_cheats-android-arm64.apk`. Back up your game and saves. Put an unpacked Windows game (RPG Maker MV/MZ, XP/VX/VX Ace, Ren'Py or Godot 3/4) in writable shared storage, e.g. `/storage/emulated/0/Download/MyGame`. The container must run **the same copy**.
 
 1. Type or paste a folder or `.exe` path. Detection starts after 400 ms or when the field loses focus. **Select Game** scans immediately. You can also use **Browse**. Grant **All files access** for reversible game-file changes and allow notifications for the shortcut back to the trainer.

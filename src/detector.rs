@@ -473,6 +473,10 @@ fn shipping(root: &Path) -> Option<PathBuf> {
 pub const BLOCKED: &str =
     "Launch blocked: anti-cheat detected. UniversalCheats will not install a bridge.";
 
+#[cfg(any(target_os = "android", test))]
+#[path = "android/apk_inspector.rs"]
+pub(crate) mod apk;
+
 fn marker(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let stem = lower.split('.').next().unwrap_or_default();

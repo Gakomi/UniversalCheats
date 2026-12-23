@@ -127,6 +127,8 @@ fn scan() -> Vec<PathBuf> {
 type ResultMessage = (Vec<PathBuf>, Result<Option<PathBuf>, String>);
 
 pub struct Mobile {
+    inspection: Option<mpsc::Receiver<Result<&'static str, String>>>,
+    pub apk_mode: bool,
     path: String,
     scan_at: Option<Instant>,
     waiting_files: bool,
@@ -148,6 +150,8 @@ pub struct Mobile {
 impl Default for Mobile {
     fn default() -> Self {
         let mut this = Self {
+            inspection: None,
+            apk_mode: false,
             path: ROOT.into(),
             scan_at: None,
             waiting_files: false,
@@ -452,6 +456,7 @@ impl Mobile {
                     .filter(|p| {
                         p.is_dir()
                             || proton::package(p)
+                            || crate::detector::apk::selected(p)
                             || p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe"))
                     })
                     .collect();
@@ -530,7 +535,7 @@ impl Mobile {
                 Err(_) => {}
             }
         }
-        ui.label("Game folder, .exe or Proton archive");
+        ui.label("Windows game folder / .exe, Proton archive or Android .apk (inspect only)");
         let edit = ui.add_enabled(
             self.step == Step::Idle,
             egui::TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY),
@@ -595,6 +600,8 @@ impl Mobile {
             }
         }
         if clear {
+            self.inspection = None;
+            self.apk_mode = false;
             self.config.clear();
             self.resume_launch = false;
             self.mapping = Mapping::default();
@@ -613,9 +620,44 @@ impl Mobile {
                     self.scan_at = None;
                     self.entries = None;
                     self.status.clear();
-                    game = Some(path);
+                    self.apk_mode = crate::detector::apk::selected(&path);
+                    if self.apk_mode {
+                        clear = true;
+                        let (tx, rx) = mpsc::channel();
+                        self.inspection = Some(rx);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::detector::apk::inspect(&path));
+                        });
+                    } else {
+                        game = Some(path);
+                    }
                 }
             }
+        }
+        if self.apk_mode {
+            ui.strong("Native Android APK · read-only inspection");
+            if let Some(rx) = &self.inspection {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        self.status = result
+                            .map(|label| format!("Engine hint: {label}"))
+                            .unwrap_or_else(|e| e);
+                        self.inspection = None;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ui.spinner();
+                        ui.label("Detecting engine…");
+                        ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "APK inspection failed.".into();
+                        self.inspection = None;
+                    }
+                }
+            }
+            ui.label(&self.status);
+            ui.label("These hints cannot confirm offline play. Back up saves before replacing or uninstalling a game.");
+            return (clear, None);
         }
         if self.worker.is_some() {
             let n = self.progress.load(Ordering::Relaxed);
