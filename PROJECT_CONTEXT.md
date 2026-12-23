@@ -1,4 +1,4 @@
-# UniversalCheats · v0.3.1
+# UniversalCheats · v0.3.2
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
