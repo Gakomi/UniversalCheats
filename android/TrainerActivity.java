@@ -55,6 +55,9 @@ public final class TrainerActivity extends NativeActivity {
         Intent service = new Intent(this, BridgeService.class);
         try {
             switch (action) {
+                case "statusBarHeight":
+                    int idBar = getResources().getIdentifier("status_bar_height", "dimen", "android");
+                    return idBar == 0 ? 0 : getResources().getDimensionPixelSize(idBar);
                 case "update":
                     return installUpdate();
                 case "files":

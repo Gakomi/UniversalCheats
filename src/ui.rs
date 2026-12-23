@@ -233,6 +233,8 @@ fn editable_stat(version: Option<Engine>, index: usize) -> bool {
 }
 
 pub struct Trainer {
+    #[cfg(target_os = "android")]
+    status_bar_px: i32,
     updater: crate::updater::Updater,
     #[cfg(not(target_os = "android"))]
     installer: crate::installer::Installer,
@@ -300,6 +302,8 @@ impl Trainer {
         let start_hidden = false;
         let startup = !start_hidden && !cfg!(test);
         let trainer = Self {
+            #[cfg(target_os = "android")]
+            status_bar_px: crate::android_ui::dispatch("statusBarHeight", "", ""),
             updater: crate::updater::Updater::new(startup),
             #[cfg(not(target_os = "android"))]
             installer: if startup {
@@ -1493,6 +1497,12 @@ impl Trainer {
                 }
                 #[cfg(not(target_os = "android"))]
                 self.installer.modal(ctx);
+                #[cfg(target_os = "android")]
+                ui.add_space(if self.status_bar_px > 0 {
+                    self.status_bar_px as f32 / ctx.pixels_per_point()
+                } else {
+                    36.0
+                });
                 self.updater.banner(ui, self.session.is_none() && self.ready());
                 egui::Frame::new().fill(Color32::from_rgb(103, 31, 24)).inner_margin(8).corner_radius(6).show(ui, |ui| {
                     ui.set_width(ui.available_width());

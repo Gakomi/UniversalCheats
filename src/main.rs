@@ -14,10 +14,11 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    let wrapped = first
-        .is_some_and(|arg| arg == "--wrap")
-        .then(|| args.collect());
-    universal_cheats::run(wrapped)
+    // Only wrapper launches bypass the shared UI's startup update check.
+    if first.is_some_and(|arg| arg == "--wrap") {
+        return universal_cheats::run(Some(args.collect()));
+    }
+    universal_cheats::run(None)
 }
 
 #[cfg(target_os = "android")]

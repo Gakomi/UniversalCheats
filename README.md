@@ -14,7 +14,7 @@ Download your platform's file from [GitHub Releases](https://github.com/Gakomi/U
 - **Repair:** **Settings → Reinstall / Repair Desktop Shortcut** copies the running version to the install location if needed and recreates the shortcuts. On Windows check **Create Desktop shortcut** to repair that link.
 - **Android:** install `universal_cheats-android-arm64.apk`. See [Android setup](#android-arm64-android-11) for permissions and runtime requirements.
 
-On startup the app checks GitHub for a newer stable release in the background. `--wrap` skips both the startup check and installation prompt. **Settings → Check for Updates** runs a manual check. Disconnect any game, then select **One-Click Update** in the banner. The app checks the download's size, file header and GitHub SHA-256 digest.
+On startup the app follows GitHub's latest release redirect in the background. `--wrap` skips both the startup check and installation prompt. Disconnect any game, then select **Update Now** in the banner. **Later** dismisses the prompt until the next launch or **Settings → Check for Updates**. The app checks the download's size, file header and GitHub SHA-256 digest.
 
 Desktop updates replace the running copy in its current directory and relaunch it. That directory must be writable. Android opens the system installer; allow **Install unknown apps** for UniversalCheats if asked and confirm installation. A matching signing key keeps app data and downloaded runners intact. **Do not uninstall to resolve a signature error** without backing up your data: uninstalling removes private files.
 

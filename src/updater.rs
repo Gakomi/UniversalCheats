@@ -1,7 +1,6 @@
 //! Fetch release metadata automatically; replace binaries only after an explicit click.
 use eframe::egui;
 use semver::Version;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 #[cfg(not(target_os = "android"))]
 use std::io;
@@ -18,7 +17,7 @@ use std::{
 };
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const API: &str = "https://api.github.com/repos/Gakomi/UniversalCheats/releases/latest";
+const RELEASES: &str = "https://github.com/Gakomi/UniversalCheats/releases";
 #[cfg(target_os = "linux")]
 const ASSET: &str = "universal_cheats-linux-x86_64";
 #[cfg(target_os = "windows")]
@@ -28,71 +27,56 @@ const ASSET: &str = "universal_cheats-android-arm64.apk";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    assets: Vec<Asset>,
-    draft: bool,
-    prerelease: bool,
-}
-#[derive(Deserialize)]
-struct Asset {
-    name: String,
-    size: u64,
-    digest: Option<String>,
-}
-#[derive(Clone, Debug)]
-struct Update {
-    version: Version,
-    size: u64,
-    digest: String,
+fn select(url: &reqwest::Url, current: &str) -> Result<Option<Version>> {
+    let tag = url
+        .as_str()
+        .strip_prefix(&format!("{RELEASES}/tag/v"))
+        .ok_or("Unexpected GitHub release redirect")?
+        .split(['?', '#'])
+        .next()
+        .unwrap();
+    let version = Version::parse(tag)?;
+    Ok(
+        (version.pre.is_empty() && version.cmp_precedence(&Version::parse(current)?).is_gt())
+            .then_some(version),
+    )
 }
 
-fn select(release: Release, current: &str) -> Result<Option<Update>> {
-    let version = Version::parse(
-        release
-            .tag_name
-            .strip_prefix('v')
-            .ok_or("Expected v-prefixed release tag")?,
-    )?;
-    if release.draft
-        || release.prerelease
-        || !version.pre.is_empty()
-        || !version.cmp_precedence(&Version::parse(current)?).is_gt()
-    {
-        return Ok(None);
-    }
-    let asset = release
-        .assets
-        .into_iter()
-        .find(|a| a.name == ASSET)
-        .ok_or("Missing platform download")?;
-    if !(4..=256 * 1024 * 1024).contains(&asset.size) {
-        return Err("Unexpected download size".into());
-    }
-    let digest = asset.digest.ok_or("Release missing SHA-256")?;
-    if !digest.starts_with("sha256:") || digest.len() != 71 {
-        return Err("Invalid release digest".into());
-    }
-    Ok(Some(Update {
-        version,
-        size: asset.size,
-        digest,
-    }))
+async fn latest(client: &reqwest::Client, current: &str) -> Result<Option<Version>> {
+    let response = client
+        .get(format!("{RELEASES}/latest"))
+        .send()
+        .await?
+        .error_for_status()?;
+    select(response.url(), current)
 }
 
-fn verify(header: &[u8], sha: Sha256, received: u64, update: &Update) -> Result<()> {
+// GitHub includes a digest alongside each download even for older releases
+// without a separate checksum manifest. Never use another asset's digest.
+fn asset_digest(html: &str, version: &Version) -> Result<String> {
+    let link = format!("href=\"/Gakomi/UniversalCheats/releases/download/v{version}/{ASSET}\"");
+    let digest = html
+        .split_once(&link)
+        .and_then(|(_, tail)| tail.split("</li>").next())
+        .and_then(|row| row.split_once("sha256:"))
+        .and_then(|(_, value)| value.get(..64))
+        .filter(|value| value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("Missing GitHub checksum for this platform")?;
+    Ok(digest.to_ascii_lowercase())
+}
+
+fn verify(header: &[u8], sha: Sha256, received: u64, size: u64, expected: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     let magic = b"\x7fELF";
     #[cfg(target_os = "windows")]
     let magic = b"MZ";
     #[cfg(target_os = "android")]
     let magic = b"PK\x03\x04";
-    if received != update.size || !header.starts_with(magic) {
+    if received != size || !header.starts_with(magic) {
         return Err("Incomplete or invalid update file".into());
     }
     let digest: String = sha.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if update.digest != format!("sha256:{digest}") {
+    if expected != digest {
         return Err("Update checksum mismatch".into());
     }
     Ok(())
@@ -100,30 +84,39 @@ fn verify(header: &[u8], sha: Sha256, received: u64, update: &Update) -> Result<
 
 async fn download(
     client: &reqwest::Client,
-    update: &Update,
+    version: &Version,
     dir: &Path,
     progress: &AtomicU8,
 ) -> Result<tempfile::TempPath> {
-    let url = format!(
-        "https://github.com/Gakomi/UniversalCheats/releases/download/v{}/{ASSET}",
-        update.version
-    );
+    let assets = client
+        .get(format!("{RELEASES}/expanded_assets/v{version}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let digest = asset_digest(std::str::from_utf8(&assets)?, version)?;
+    let url = format!("{RELEASES}/download/v{version}/{ASSET}");
     let mut response = client.get(url).send().await?.error_for_status()?;
+    let size = response
+        .content_length()
+        .filter(|n| (4..=256 * 1024 * 1024).contains(n))
+        .ok_or("Missing or unexpected download size")?;
     let mut stage = tempfile::NamedTempFile::new_in(dir)?;
     let mut sha = Sha256::new();
     let mut header = Vec::new();
     let mut received = 0;
     while let Some(chunk) = response.chunk().await? {
         received += chunk.len() as u64;
-        if received > update.size {
+        if received > size {
             return Err("Update exceeds expected size".into());
         }
         header.extend_from_slice(&chunk[..(4 - header.len()).min(chunk.len())]);
         sha.update(&chunk);
         stage.write_all(&chunk)?;
-        progress.store((received * 100 / update.size) as u8, Ordering::Relaxed);
+        progress.store((received * 100 / size) as u8, Ordering::Relaxed);
     }
-    verify(&header, sha, received, update)?;
+    verify(&header, sha, received, size, &digest)?;
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -136,12 +129,12 @@ async fn download(
 }
 
 enum Outcome {
-    Checked(Option<Update>),
+    Checked(Option<Version>),
     Staged(tempfile::TempPath),
 }
 
 async fn worker(
-    update: Option<Update>,
+    update: Option<Version>,
     dir: Option<std::path::PathBuf>,
     progress: Arc<AtomicU8>,
 ) -> Result<Outcome> {
@@ -158,17 +151,7 @@ async fn worker(
             download(&client, &update, &dir, &progress).await?,
         ));
     }
-    let bytes = client
-        .get(API)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    Ok(Outcome::Checked(select(
-        serde_json::from_slice(&bytes)?,
-        CURRENT,
-    )?))
+    Ok(Outcome::Checked(latest(&client, CURRENT).await?))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -228,7 +211,7 @@ pub fn cleanup() {
 
 #[derive(Default)]
 pub struct Updater {
-    available: Option<Update>,
+    available: Option<Version>,
     pending: Option<mpsc::Receiver<Result<Outcome>>>,
     progress: Arc<AtomicU8>,
     pub installing: bool,
@@ -245,7 +228,7 @@ impl Updater {
         this
     }
 
-    fn start(&mut self, update: Option<Update>) {
+    fn start(&mut self, update: Option<Version>) {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.installing = update.is_some();
@@ -277,7 +260,7 @@ impl Updater {
         match outcome {
             Outcome::Checked(update) => {
                 self.status = if update.is_some() {
-                    "New version available"
+                    concat!("Current version: v", env!("CARGO_PKG_VERSION"))
                 } else {
                     "Up to date"
                 }
@@ -339,11 +322,13 @@ impl Updater {
                 .inner_margin(8)
                 .corner_radius(6)
                 .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Update Available: v{update} — Would you like to update now?"
+                        ))
+                        .strong(),
+                    );
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong(format!(
-                            "Update available: v{} (Current: v{CURRENT})",
-                            update.version
-                        ));
                         if self.installing {
                             ui.add(
                                 egui::ProgressBar::new(
@@ -352,14 +337,16 @@ impl Updater {
                                 .desired_width(170.)
                                 .show_percentage(),
                             );
-                        } else if ui
-                            .add_enabled(
-                                idle && self.pending.is_none(),
-                                egui::Button::new("One-Click Update"),
-                            )
-                            .clicked()
-                        {
-                            self.start(Some(update));
+                        } else if self.pending.is_none() {
+                            if ui
+                                .add_enabled(idle, egui::Button::new("Update Now"))
+                                .clicked()
+                            {
+                                self.start(Some(update));
+                            } else if ui.button("Later").clicked() {
+                                self.available = None;
+                                self.status = "Update postponed".into();
+                            }
                         }
                         if !idle && !self.installing {
                             ui.small("Finish setup or disconnect to update.");
@@ -404,63 +391,46 @@ mod tests {
                 .user_agent("UniversalCheats-Updater")
                 .build()
                 .unwrap();
-            let data = client
-                .get(API)
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .bytes()
-                .await
-                .unwrap();
-            let update = select(serde_json::from_slice(&data).unwrap(), "0.0.0")
-                .unwrap()
-                .unwrap();
+            let update = latest(&client, "0.0.0").await.unwrap().unwrap();
             let progress = AtomicU8::default();
             let file = download(&client, &update, dir.path(), &progress)
                 .await
                 .unwrap();
-            assert_eq!(file.metadata().unwrap().len(), update.size);
+            assert!(file.metadata().unwrap().len() > 4);
             assert_eq!(progress.load(Ordering::Relaxed), 100);
         });
     }
     #[test]
-    fn requires_newer_stable_platform_release() {
-        let release = || Release {
-            draft: false,
-            prerelease: false,
-            tag_name: "v1.10.0".into(),
-            assets: vec![Asset {
-                name: ASSET.into(),
-                size: 4,
-                digest: Some(format!("sha256:{}", "0".repeat(64))),
-            }],
-        };
-        assert!(select(release(), "1.9.9").unwrap().is_some());
-        assert!(select(release(), "1.10.0").unwrap().is_none());
-        assert!(select(release(), "2.0.0").unwrap().is_none());
-        assert!(
-            select(
-                Release {
-                    prerelease: true,
-                    ..release()
-                },
-                "1.0.0"
-            )
-            .unwrap()
-            .is_none()
+    fn requires_newer_stable_redirect() {
+        let url = |suffix: &str| reqwest::Url::parse(&format!("{RELEASES}/{suffix}")).unwrap();
+        let release = url("tag/v1.10.0?source=latest");
+        assert_eq!(
+            select(&release, "1.9.9").unwrap(),
+            Some(Version::new(1, 10, 0))
         );
+        assert!(select(&release, "1.10.0").unwrap().is_none());
+        assert!(select(&release, "2.0.0").unwrap().is_none());
         assert!(
-            select(
-                Release {
-                    assets: vec![],
-                    ..release()
-                },
-                "1.0.0"
-            )
-            .is_err()
+            select(&url("tag/v2.0.0-beta.1"), "1.0.0")
+                .unwrap()
+                .is_none()
         );
+        for path in ["latest", "tag/vinvalid", "tag/v1.2.3/extra"] {
+            assert!(select(&url(path), "1.0.0").is_err());
+        }
+    }
+
+    #[test]
+    fn digest_is_scoped_to_tag_and_asset() {
+        let link = format!("href=\"/Gakomi/UniversalCheats/releases/download/v1.2.3/{ASSET}\"");
+        let hash = "a".repeat(64);
+        let version = Version::new(1, 2, 3);
+        assert_eq!(
+            asset_digest(&format!("{link}>sha256:{hash}</li>"), &version).unwrap(),
+            hash
+        );
+        assert!(asset_digest(&format!("{link}></li><li>sha256:{hash}"), &version).is_err());
+        assert!(asset_digest(&format!("{link}>sha256:{hash}"), &Version::new(2, 0, 0)).is_err());
     }
     #[cfg(target_os = "linux")]
     #[test]
@@ -473,15 +443,10 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let update = Update {
-            version: Version::new(1, 2, 3),
-            size: 4,
-            digest: format!("sha256:{hex}"),
-        };
-        assert!(verify(bytes, sha.clone(), 4, &update).is_ok());
-        assert!(verify(b"html", sha.clone(), 4, &update).is_err());
-        assert!(verify(bytes, sha, 3, &update).is_err());
-        assert!(verify(bytes, Sha256::new(), 4, &update).is_err());
+        assert!(verify(bytes, sha.clone(), 4, 4, &hex).is_ok());
+        assert!(verify(b"html", sha.clone(), 4, 4, &hex).is_err());
+        assert!(verify(bytes, sha, 3, 4, &hex).is_err());
+        assert!(verify(bytes, Sha256::new(), 4, 4, &hex).is_err());
     }
     #[cfg(not(target_os = "android"))]
     #[test]
