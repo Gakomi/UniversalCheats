@@ -46,6 +46,10 @@ public final class TrainerActivity extends NativeActivity {
         }
     }
 
+    public String nativeApps(String action, String argument) {
+        return NativeApps.call(this, action, argument);
+    }
+
     public String updateCache() { return getCacheDir().getAbsolutePath(); }
 
     private int installPackage(String pkg) {
@@ -152,6 +156,10 @@ public final class TrainerActivity extends NativeActivity {
                 }
                 startActivity(intent);
                 return 1;
+            }
+            if (action.equals("launchBeside") && intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
+                action = "launch";
             }
             if (!action.equals("launch") || intent == null) return -1;
             boolean direct = !target.isEmpty();

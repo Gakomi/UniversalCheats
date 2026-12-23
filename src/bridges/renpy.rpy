@@ -1,12 +1,14 @@
 init 999 python:
     def _uc_start():
-        import json, math, select, socket, threading
+        import json, math, re, select, socket, threading, time
         import renpy
 
         try:
-            texts, integers = (str, unicode), (int, long)
+            # Ren'Py 7 can replace `str`. Names of variables that a script creates
+            # are still byte strings in Python 2.
+            texts, integers, char = (bytes, unicode), (int, long), unichr
         except NameError:
-            texts, integers = (str,), (int,)
+            texts, integers, char = (str,), (int,), chr
 
         defaults = vars(renpy.defaultstore) if hasattr(renpy, "defaultstore") else {}
         closed = threading.Event()
@@ -66,6 +68,11 @@ init 999 python:
                 del saved[:]
             timing["speed"] = value
 
+        # Half of a surrogate pair is not valid JSON. Ren'Py also decodes broken
+        # byte strings to these, and Ren'Py 7 crashes if a script contains one.
+        broken = re.compile(u"[{0}-{1}](?![{2}-{3}])|(?<![{0}-{1}])[{2}-{3}]".format(
+            *[char(n) for n in (0xD800, 0xDBFF, 0xDC00, 0xDFFF)]))
+
         def kind(value):
             if type(value) is bool:
                 return "bool"
@@ -74,7 +81,12 @@ init 999 python:
             if type(value) is float and not (math.isnan(value) or math.isinf(value)):
                 return "float"
             if type(value) in texts and len(value) <= 256:
-                return "str"
+                try:
+                    text = value.decode("utf-8") if type(value) is bytes else value
+                except UnicodeDecodeError:
+                    return None
+                if not broken.search(text):
+                    return "str"
 
         def allowed(key, value):
             return (type(key) in texts and key and not key.startswith(("_", "renpy"))
@@ -95,7 +107,18 @@ init 999 python:
                 locks.pop(key, None)
             hold()
 
+        # Ren'Py 7.4 and older cannot call functions on the main thread, so
+        # the periodic callback runs them instead.
+        waiting = []
+        call = getattr(renpy.exports, "invoke_in_main_thread", None)
+        if call is None:
+            def call(*job):
+                waiting.append(job)
+
         def hold():
+            while waiting:
+                job = waiting.pop(0)
+                job[0](*job[1:])
             if closed.is_set():
                 locks.clear()
                 set_speed(1.0)
@@ -143,11 +166,11 @@ init 999 python:
                         line, pending = pending.split(b"\n", 1)
                         cmd = json.loads(line.decode("utf-8"))
                         if cmd.get("cmd") == "set_speed":
-                            renpy.exports.invoke_in_main_thread(set_speed, float(cmd["speed"]))
+                            call(set_speed, float(cmd["speed"]))
                         elif cmd.get("op"):
-                            renpy.exports.invoke_in_main_thread(lock, cmd["op"], cmd["key"], cmd["value"])
+                            call(lock, cmd["op"], cmd["key"], cmd["value"])
                         elif cmd.get("type") == "store":
-                            renpy.exports.invoke_in_main_thread(apply, cmd["key"], cmd["value"])
+                            call(apply, cmd["key"], cmd["value"])
                     if len(pending) > 65536:
                         return
             except (OSError, socket.error, ValueError):
@@ -156,9 +179,17 @@ init 999 python:
                 closed.set()
                 conn.close()
                 if timing["speed"] != 1.0:
-                    renpy.exports.invoke_in_main_thread(set_speed, 1.0)
+                    call(set_speed, 1.0)
 
-        worker = threading.Thread(target=run, name="UniversalCheats")
+        def serve():
+            run()
+            # A patched Android app stays patched, so wait for the next session.
+            while __PERMANENT__:
+                time.sleep(2)
+                closed.clear()
+                run()
+
+        worker = threading.Thread(target=serve, name="UniversalCheats")
         worker.daemon = True
         worker.start()
 

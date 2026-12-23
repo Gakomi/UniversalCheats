@@ -10,7 +10,7 @@ use crate::{
 use std::{fs, io};
 
 const SOURCE: &str = include_str!("../../bridges_src/godot/universal_cheats_bridge.gd");
-const SCRIPT: &str = "universal_cheats_bridge.gd";
+pub(super) const SCRIPT: &str = "universal_cheats_bridge.gd";
 /// Exported games read project settings from this file beside the executable.
 pub(super) const OVERRIDE: &str = "override.cfg";
 const AUTOLOAD: &str = "UniversalCheatsBridge";
@@ -30,8 +30,9 @@ impl Bridge for Godot {
     }
 }
 
-/// The bridge for one major version of Godot.
-fn script(major: u32, token: &str) -> String {
+/// The bridge for one major version of Godot. A patched Android game keeps
+/// looking for the trainer, as nothing removes the script again.
+pub(super) fn script(major: u32, token: &str, permanent: bool) -> String {
     let (keep, skip) = if major == 3 {
         (" #3", " #4")
     } else {
@@ -42,11 +43,18 @@ fn script(major: u32, token: &str) -> String {
         out.push_str(line.strip_suffix(keep).unwrap_or(line));
         out.push('\n');
     }
+    let (patience, rejoin) = if permanent {
+        ("1000000000", "1000000000")
+    } else {
+        ("120", "10")
+    };
     out.replace("@TOKEN@", token)
+        .replace("@PATIENCE@", patience)
+        .replace("@REJOIN@", rejoin)
 }
 
 /// Add our autoload after the game's own overrides, if it has any.
-fn autoload(original: &str, script: &str) -> String {
+pub(super) fn autoload(original: &str, script: &str) -> String {
     let path = script.replace('\\', "/").replace('"', "\\\"");
     let mut out = original.to_owned();
     if !out.is_empty() && !out.ends_with('\n') {
@@ -106,7 +114,7 @@ pub(super) fn install(game: &Game, token: &str) -> io::Result<provision::Install
         vec![
             Asset {
                 path: SCRIPT.into(),
-                bytes: script(major, token).into(),
+                bytes: script(major, token, false).into(),
             },
             Asset {
                 path: OVERRIDE.into(),
@@ -160,7 +168,8 @@ mod tests {
             (3, "PoolByteArray", "PackedByteArray"),
             (4, "PackedByteArray", "PoolByteArray"),
         ] {
-            let text = script(major, "/token");
+            let text = script(major, "/token", false);
+            assert!(text.contains("PATIENCE = 120") && !text.contains("PATIENCE@"));
             assert!(text.contains("\"/token\"") && text.contains(own) && !text.contains(other));
             assert!(
                 !text

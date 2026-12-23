@@ -10,10 +10,25 @@ use tokio_tungstenite::{
     },
 };
 
+pub(super) const PLUGIN_FILE: &str = "RpgmCheatsBridge.js";
 pub(super) const PLUGIN: &str = include_str!("RpgmCheatsBridge.js");
 const REGISTER: &str = r#"
 ;$plugins.push({"name":"RpgmCheatsBridge","status":true,"description":"RpgmCheats live session","parameters":{}});
 "#;
+
+/// The plugin for a patched Android game, which connects again after each
+/// session because nothing removes it.
+#[cfg(any(target_os = "android", test))]
+pub(super) fn permanent(url: &str) -> String {
+    PLUGIN
+        .replacen("(function () {", "(function connect() {", 1)
+        .replacen(
+            "socket.onclose = function () {",
+            "socket.onclose = function () {\n        setTimeout(connect, 2000);",
+            1,
+        )
+        .replace("__BRIDGE_URL__", url)
+}
 
 pub(super) fn is_bridge(source: &[u8]) -> bool {
     let (before, after) = PLUGIN.split_once("__BRIDGE_URL__").unwrap();

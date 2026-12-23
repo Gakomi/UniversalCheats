@@ -3,7 +3,7 @@
 
 # UniversalCheats
 
-Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Experimental Android support covers RPG Maker, Ren'Py and Godot 3/4. Includes live search, a saved list of favorite values per game, CJK fonts and optional English translation.
+Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Experimental Android support covers installed RPG Maker MV/MZ, Ren'Py and Godot 3/4 apps, and Windows games through GameNative or Winlator. Includes live search, a saved list of favorite values per game, CJK fonts and optional English translation.
 
 ## Install and update
 
@@ -277,9 +277,37 @@ The bridge restores locked values inside the game's own loop. For generic and WO
 
 ## Android (ARM64, Android 11+)
 
-**Inspect a native APK:** Browse to an `.apk` or enter its path. The app reads ZIP names and the manifest for RPG Maker MV/MZ, Ren'Py, Godot and ARM64 Unity hints. Recognized anti-cheat or multiplayer markers block the result. These checks cannot establish whether a game is offline or safe. Inspection leaves the original unchanged and does not patch, sign, install or connect to native games. Back up saves before replacing or uninstalling any game. For trainer features select a supported Windows game instead.
+Install `universal_cheats-android-arm64.apk`. The app has two separate tabs:
 
-Install `universal_cheats-android-arm64.apk`. Back up your game and saves. Put an unpacked Windows game (RPG Maker MV/MZ, XP/VX/VX Ace, Ren'Py or Godot 3/4) in writable shared storage, e.g. `/storage/emulated/0/Download/MyGame`. The container must run **the same copy**.
+| Tab | Use it for | Engines |
+| --- | --- | --- |
+| **Native Android Apps** | Games already installed on the phone, or an `.apk` file | RPG Maker MV/MZ, Ren'Py, Godot 3/4 |
+| **Windows Games (Wine / Proton)** | Unpacked Windows games run by GameNative or Winlator | RPG Maker MV/MZ, XP/VX/VX Ace, Ren'Py, Godot 3/4 |
+
+### Native Android Apps
+
+> [!WARNING]
+> **Patching an installed game deletes its save data.** Android only accepts an update with the same signature, so the original has to be uninstalled first. Back up your saves with the game's cloud save, its export function or a copy of its save files. Restoring the original deletes the saves of the patched copy in the same way.
+
+1. Choose a game under **Installed Games / Apps**. The list shows the name, package, version and detected engine of the apps you installed. Search by name or package. Turn off **Show only supported game engines** to see all of them. For a game that is not installed, use **Select .apk File…** (needs **All files access**; single APKs only, no `.xapk` or `.apks` bundles).
+2. Confirm that you backed up your saves and tap **Patch & Install**. UniversalCheats adds its bridge to a copy of the game, signs it with a key that stays on your device and checks it. Then confirm Android's uninstall and install dialogs. Allow **Install unknown apps** if asked. You need free storage of about twice the game's size plus 200 MB.
+3. Tap **Launch & Connect**. Most games pause in the background and apply changes when you return to them. **Open beside the trainer (split screen)** keeps both visible.
+
+If you cancel or the phone restarts between uninstalling and installing, the game is offered again above the list with **Install** and **Restore Original**.
+
+**Restore the original game** reinstalls the exact original APKs with their original signature. Until then the game gets no store updates. The signing key and the data needed to restore a game are deleted if you uninstall UniversalCheats or clear its data. Patched games keep working, but you then have to install the original yourself.
+
+What cannot be patched:
+
+- **Unity:** detected and shown, but there is no Unity bridge for Android.
+- **Anti-cheat or multiplayer:** apps with a recognized marker are blocked. No marker does not prove that a game is offline or safe to modify.
+- **Google Play protection:** apps with `libpairipcore.so` do not start with another signature. Other games can have their own signature check, which is only noticed when the patched copy does not start.
+- **Extra data files (OBB):** Android would delete them with the original, so UniversalCheats stops before uninstalling.
+- **Locked Ren'Py scripts** and games that were already patched on another device.
+
+### Windows Games (Wine / Proton)
+
+Back up your game and saves. Put an unpacked Windows game in writable shared storage, e.g. `/storage/emulated/0/Download/MyGame`. The container must run **the same copy**.
 
 1. Type or paste a folder or `.exe` path. Detection starts after 400 ms or when the field loses focus. **Select Game** scans immediately. You can also use **Browse**. Grant **All files access** for reversible game-file changes and allow notifications for the shortcut back to the trainer.
 2. Select a runtime and optionally enter a direct launch target (below). Tap **Launch & Connect**. If the runtime is missing, UniversalCheats downloads the latest official GitHub APK into `cache/runtimes/`, checks its SHA-256, package and signer, then opens Android's installer. Allow **Install unknown apps** if prompted and confirm. **Download & Install Runtime** also works before selecting a game. A saved target or **Already configured in runtime** skips runner discovery for private containers.
@@ -288,15 +316,15 @@ Install `universal_cheats-android-arm64.apk`. Back up your game and saves. Put a
 
 Godot loads `universal_cheats_bridge.gd` through a temporary `override.cfg` entry. Map `Download` to `D:` or, for games outside `Download`, make the Android path accessible through Wine's `Z:` drive. Disconnect to restore the previous configuration.
 
-### Direct launch targets
+#### Direct launch targets
 
 - **GameNative**: enter the game's library app ID (the `appid` value in its `gamenative://run?appid=…` link). UniversalCheats sends this link to `app.gamenative`.
 - **Winlator Cmod**: with `Download` mapped to `D:`, enter the numeric container ID. UniversalCheats creates a temporary `.desktop` shortcut to the selected `.exe` and sends it to Cmod's exported display activity. For other mappings use `ID:/absolute/path/to/game.desktop` with a shortcut readable by Cmod.
 - **Stock Winlator 11.3** exposes only its launcher. It opens automatically; select the game there. Leaving a target blank also opens the selected runtime. Direct launch depends on runtime version and a valid target; Android cannot confirm that the external game booted. The trainer saves the target per executable after sending the intent.
 
-The reversible bridge listens on `127.0.0.1:18492`. Allow loopback in the container. A foreground service holds a partial wake lock during the session. Tap **Open Cheats Overlay** in its notification to return to the trainer, or use Android split screen. **Hide / Show** works inside the trainer window. Android can still stop the process.
+The reversible bridge listens on `127.0.0.1:18492`. Allow loopback in the container. In both tabs, a foreground service holds a partial wake lock during the session. Tap **Open Cheats Overlay** in its notification to return to the trainer, or use Android split screen. **Hide / Show** works inside the trainer window. Android can still stop the process.
 
-Close the game and tap **Disconnect** to restore files and release the wake lock. Android cannot monitor the external process. After a forced stop, close the container and follow the Ren'Py recovery steps above or use **Restore Clean Backup** for RPG Maker.
+For Windows games, close the game and tap **Disconnect** to restore files and release the wake lock. Android cannot monitor the external process. After a forced stop, close the container and follow the Ren'Py recovery steps above or use **Restore Clean Backup** for RPG Maker.
 
 ### Build an APK
 

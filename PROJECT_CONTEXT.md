@@ -377,10 +377,28 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   normalizer repairs, local model inference and translation cache. Each
   language model needs an initial download.
 - Android ARM64 (Android 11+) uses shared storage for writable game files.
-- `src/android/apk_inspector.rs` inspects APK entry names and up to 4 MiB
-  of AndroidManifest.xml on a worker thread. Results are heuristic and
-  read-only. The Android picker keeps APKs out of `Game`, the container
-  launcher and bridge sessions. Changing the path discards stale results.
+- The Android picker has two tabs. `src/ui/native.rs` is **Native Android
+  Apps** (default) and `android_ui.rs` is **Windows Games (Wine / Proton)**.
+  Keep every runtime, WCP and Windows path control in the second one.
+- Native games: `NativeApps.java` lists launchable packages without
+  `FLAG_SYSTEM`, holds the signing key in AndroidKeyStore (`patched-apps`) and
+  runs PackageInstaller. Rust calls `nativeApps(action, argument)`, which
+  answers `ok:` or `error:`. The trainer polls `status` and opens Android's
+  dialogs itself because only a visible app may.
+- `src/android/apk_inspector.rs` detects engines from ZIP names of the base
+  and split APKs. Any anti-cheat or multiplayer marker blocks the whole app;
+  `libpairipcore.so` is refused. Unity is detected only, it has no Android
+  loader. `axml.rs` edits the binary manifest (loopback permissions, cleartext).
+- `src/android/apk_patch.rs` appends new entries, a central directory and a v2
+  signature. Original bytes stay in place, so a saved tail and SHA-256 restore
+  the exact original. `jobs.rs` keeps APKs in `<cache>/patched_apks/<package>/`
+  and tokens and tails in `<app data>/native/`. It resumes interrupted installs.
+  Everything needed to continue or go back must be on disk before uninstalling.
+- `bridges/native.rs` adds the bridge per engine: a plugin entry and CSP
+  exception for MV/MZ, a generated `.rpyc` for Ren'Py and `override.cfg` for
+  Godot. An installed copy cannot change, so its token is fixed and its bridge
+  keeps reconnecting. `session::listen` accepts it without touching game files.
+- Windows games on Android:
   `android_proton.rs` and `android_ui.rs` verify, unpack and stage pinned WCPs.
   `android_runtime.rs` discovers official APKs and verifies GitHub digests.
   TrainerActivity checks runtime signing certificates before installation.
@@ -421,8 +439,12 @@ cargo test --locked unreal_mock_round_trip -- --ignored
 cargo test --locked official_ -- --ignored --test-threads=1
 # Optional JavaScript mock game (Node.js 22+ on Linux):
 cargo test --locked bridges::tests::end_to_end -- --ignored
-# Optional live Ren'Py test (Linux display, verified with SDK 8.3.7):
-RENPY_SDK=/path/to/renpy-sdk cargo test --locked renpy_sdk_round_trip -- --ignored
+# Optional live Ren'Py tests (Linux display, verified with SDK 7.4.11 and 8.6.2):
+RENPY_SDK=/path/to/renpy-sdk cargo test --locked --lib renpy_ -- --ignored --test-threads=1
+# Optional check of patched APKs with Google's apksigner:
+APKSIGNER=/path/to/apksigner UNIVERSALCHEATS_APK=/path/to/game.apk cargo test --locked --lib official_tool -- --ignored
+# Android code (needs the NDK environment of android/build.sh):
+cargo clippy --locked --target aarch64-linux-android --lib -- -D warnings
 # Optional Unity protocol and lifecycle test (Linux, .NET SDK 8, mock engine):
 dotnet build tests/unity
 cargo test --locked unity_mock_round_trip -- --ignored

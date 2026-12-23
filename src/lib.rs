@@ -1,4 +1,7 @@
 #[cfg(any(target_os = "android", test))]
+#[path = "android/mod.rs"]
+mod android_native;
+#[cfg(any(target_os = "android", test))]
 mod android_proton;
 #[cfg(any(target_os = "android", test))]
 mod android_runtime;

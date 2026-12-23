@@ -512,6 +512,48 @@ pub(super) fn attach(
     })
 }
 
+/// Serve a game that already contains its bridge and is started separately.
+#[cfg(any(target_os = "android", test))]
+pub(super) fn listen(
+    mode: Mode,
+    token: &str,
+    state: SharedState,
+    settings: SharedSettings,
+) -> io::Result<Session> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let port = rgss::PORT;
+    let listener = runtime
+        .block_on(TcpListener::bind(("127.0.0.1", port)))
+        .map_err(|e| io::Error::other(format!("Cannot bind 127.0.0.1:{port}: {e}")))?;
+    let (stop, stopped) = oneshot::channel();
+    let (tx, status) = watch::channel(Status {
+        connected: false,
+        toggle: false,
+        text: "Waiting for game…".into(),
+        edits: None,
+    });
+    *state.lock().unwrap() = GameState::default();
+    let token = token.to_owned();
+    let worker = thread::Builder::new()
+        .name("native-game".into())
+        .spawn(move || {
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = stopped => Ok("Disconnected. The game can keep running.".into()),
+                    result = serve(listener, token, state, tx, mode, settings) => result,
+                }
+            })
+        })?;
+    Ok(Session {
+        launch_details: format!("Bridge port: 127.0.0.1:{port}"),
+        status,
+        stop: Some(stop),
+        worker: Some(worker),
+    })
+}
+
 #[cfg(not(target_os = "android"))]
 async fn memory_exchange(
     process: super::generic_memory::Process,

@@ -9,6 +9,8 @@ use eframe::egui::{self, Color32, RichText, Ui};
 use quick::Quick;
 use serde_json::Value;
 use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
+#[cfg(target_os = "android")]
+mod native;
 mod quick;
 mod renpy;
 mod scan;
@@ -241,6 +243,10 @@ pub struct Trainer {
     compact: bool,
     #[cfg(target_os = "android")]
     mobile: crate::android_ui::Mobile,
+    #[cfg(target_os = "android")]
+    native: native::Native,
+    #[cfg(target_os = "android")]
+    windows_tab: bool,
     #[cfg(not(target_os = "android"))]
     steam: Vec<crate::steam::App>,
     #[cfg(not(target_os = "android"))]
@@ -317,6 +323,10 @@ impl Trainer {
             compact: false,
             #[cfg(target_os = "android")]
             mobile: Default::default(),
+            #[cfg(target_os = "android")]
+            native: Default::default(),
+            #[cfg(target_os = "android")]
+            windows_tab: false,
             #[cfg(not(target_os = "android"))]
             steam: Vec::new(),
             #[cfg(not(target_os = "android"))]
@@ -502,13 +512,58 @@ impl Trainer {
 
     #[cfg(target_os = "android")]
     fn picker(&mut self, ui: &mut Ui) {
-        let (changed, selected) = self.mobile.picker(ui);
+        self.mobile.poll();
+        let mut windows = self.windows_tab;
+        ui.add_enabled_ui(self.ready(), |ui| {
+            ui.columns(2, |cols| {
+                for (ui, (tab, title)) in cols.iter_mut().zip([
+                    (false, "Native Android Apps"),
+                    (true, "Windows Games (Wine / Proton)"),
+                ]) {
+                    let text = RichText::new(title).size(14.).strong();
+                    let button = egui::Button::selectable(windows == tab, text)
+                        .wrap()
+                        .min_size(egui::vec2(ui.available_width(), 48.));
+                    if ui.add(button).clicked() {
+                        windows = tab;
+                    }
+                }
+            });
+        });
+        ui.separator();
+        let mut changed = std::mem::replace(&mut self.windows_tab, windows) != windows;
+        let mut selected = None;
+        let mut connected = None;
+        if windows {
+            let (edited, game) = self.mobile.picker(ui);
+            changed |= edited;
+            selected = game;
+        } else {
+            match self.native.show(ui, &self.state, &self.options.settings) {
+                Some(native::Action::Clear) => changed = true,
+                Some(native::Action::Connect(game)) => connected = Some(*game),
+                None => (),
+            }
+        }
         if changed {
             self.game = None;
             self.message.clear();
             self.quick = Default::default();
         }
         self.select(selected);
+        if let Some((game, session, handoff)) = connected {
+            self.filters = Default::default();
+            self.search = Default::default();
+            self.quick = Quick::new(&game);
+            self.renpy = Default::default();
+            self.unity = Default::default();
+            self.tab = Tab::Party;
+            self.game = Some(game);
+            self.message.clear();
+            self.options.handoff = handoff;
+            self.session = Some(session);
+            self.quick.restore_locks(&self.state);
+        }
     }
 
     #[cfg(not(target_os = "android"))]
@@ -607,8 +662,10 @@ impl Trainer {
     fn launch_controls(&mut self, ui: &mut Ui) {
         let idle = self.session.is_none();
         #[cfg(target_os = "android")]
-        if idle && self.mobile.apk_mode {
-            ui.weak("Native APKs cannot connect. Select a supported Windows game to use GameNative or Winlator.");
+        if idle && !self.windows_tab {
+            if !self.message.is_empty() {
+                status_banner(ui, &self.message);
+            }
             return;
         }
         let ready = self.game.as_ref().is_some_and(|g| {
@@ -944,7 +1001,7 @@ impl Trainer {
         }
         #[cfg(target_os = "android")]
         {
-            self.mobile.available()
+            self.mobile.available() && self.native.idle()
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -1588,12 +1645,21 @@ impl Trainer {
                     ui.add_space((*height as f32 / ctx.pixels_per_point()).max(36.0));
                 }
                 self.updater.banner(ui, self.session.is_none() && self.ready());
-                egui::Frame::new().fill(Color32::from_rgb(103, 31, 24)).inner_margin(8).corner_radius(6).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(WARNING).strong().color(Color32::WHITE)).wrap());
-                });
+                // Half a phone screen, with the game in the other half.
+                #[cfg(target_os = "android")]
+                let split = self.session.is_some() && crate::android_ui::split(ctx);
+                #[cfg(not(target_os = "android"))]
+                let split = false;
+                if !split {
+                    egui::Frame::new().fill(Color32::from_rgb(103, 31, 24)).inner_margin(8).corner_radius(6).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(WARNING).strong().color(Color32::WHITE)).wrap());
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
-                    ui.heading("UniversalCheats");
+                    if !split {
+                        ui.heading("UniversalCheats");
+                    }
                     #[cfg(target_os = "android")]
                     ui.toggle_value(&mut self.show_settings, "Settings");
                     ui.checkbox(&mut self.translator.enabled, "Translate to English")

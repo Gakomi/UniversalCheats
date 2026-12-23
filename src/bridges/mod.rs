@@ -5,6 +5,8 @@ mod injector;
 mod launcher;
 mod mailbox;
 mod mv_mz;
+#[cfg(any(target_os = "android", test))]
+pub mod native;
 mod provision;
 mod recovery;
 mod renpy;

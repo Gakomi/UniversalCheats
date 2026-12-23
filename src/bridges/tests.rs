@@ -604,6 +604,8 @@ label main_menu:
     while time.time() < deadline and (money != 43 or affection != 7.5):
         $ renpy.pause(0.1, hard=True)
     $ kept = 0
+    $ raw = b"\xff"
+    $ half = b"\\udcff".decode("unicode_escape")
     while time.time() < deadline and kept < 12:
         $ renpy.pause(0.15, hard=True)
         $ kept = kept + 1 if affection == 7.5 else 0

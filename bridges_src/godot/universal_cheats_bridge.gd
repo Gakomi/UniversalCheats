@@ -8,6 +8,9 @@ extends Node
 const TOKEN = "@TOKEN@"
 const PORT = 18492
 const SECOND = 1000000
+# Seconds to look for the trainer, at first and after a disconnect.
+const PATIENCE = @PATIENCE@
+const REJOIN = @REJOIN@
 # Longest time spent on listing, searching or encoding per frame.
 const BUDGET = 2500
 const MAX_FIELDS = 4096
@@ -77,7 +80,7 @@ func _ready():
 	process_mode = PROCESS_MODE_ALWAYS #4
 	# Run after the game's own nodes, so that locks have the last word.
 	process_priority = 1000000
-	give_up_at = _now() + 120 * SECOND
+	give_up_at = _now() + PATIENCE * SECOND
 
 
 func _exit_tree():
@@ -156,7 +159,7 @@ func _link(now):
 		if trusted:
 			# Disconnected by the user, or a short interruption.
 			trusted = false
-			give_up_at = now + 10 * SECOND
+			give_up_at = now + REJOIN * SECOND
 	return false
 
 

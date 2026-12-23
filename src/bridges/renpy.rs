@@ -26,6 +26,12 @@ const SOURCE: &str = "00_universal_cheats_bridge.rpy";
 const COMPILED: &str = "00_universal_cheats_bridge.rpyc";
 const TEMPLATE: &str = include_str!("renpy.rpy");
 
+pub(super) fn script(token: &str, permanent: bool) -> String {
+    TEMPLATE
+        .replace("__SESSION__", token)
+        .replace("__PERMANENT__", if permanent { "True" } else { "False" })
+}
+
 // Keep originals outside game/ so the Ren'Py loader cannot execute the backups.
 pub(super) struct Installation {
     directory: PathBuf,
@@ -55,7 +61,7 @@ impl Installation {
             directory: dir.clone(),
             backup,
             original: Vec::new(),
-            source: TEMPLATE.replace("__SESSION__", token),
+            source: script(token, false),
             installed: false,
             active: true,
         };

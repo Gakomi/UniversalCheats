@@ -93,7 +93,8 @@ impl Inspector {
                         lock_button(ui, locks, now.clone());
                         quick.star(ui, now.key());
                         let width = if stacked {
-                            ui.available_width()
+                            // The rest of this line. The editor goes on the next one.
+                            ui.available_size_before_wrap().x - 1.
                         } else {
                             ui.available_width() - 300.
                         };

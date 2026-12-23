@@ -85,7 +85,7 @@ impl Installation {
             ));
         }
         let backup = backup_path(registry);
-        let plugin = directory.join("RpgmCheatsBridge.js");
+        let plugin = directory.join(mv_mz::PLUGIN_FILE);
         if backup.try_exists()? || plugin.try_exists()? {
             return Err(io::Error::other(format!(
                 "Existing bridge or backup found. Check for an active session and inspect {} before retrying.",

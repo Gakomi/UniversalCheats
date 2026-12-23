@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ROOT: &str = "/storage/emulated/0";
+pub const ROOT: &str = "/storage/emulated/0";
 const RUNTIMES: [(&str, &str); 3] = [
     ("GameNative", "app.gamenative"),
     ("Winlator", "com.winlator"),
@@ -48,6 +48,103 @@ pub fn cache_dir() -> Option<PathBuf> {
             })
             .ok()
     })
+}
+
+/// The Activity's installed-app functions, also usable from worker threads.
+#[derive(Clone)]
+pub struct Host(Arc<jni::objects::Global<jni::objects::JObject<'static>>>);
+
+impl Host {
+    pub fn current() -> Result<Self, String> {
+        use jni::{JavaVM, objects::JObject};
+        ACTIVITY.with_borrow(|app| {
+            let app = app.as_ref().ok_or("Android activity unavailable")?;
+            JavaVM::singleton()
+                .and_then(|vm| {
+                    vm.with_local_frame(8, |env| {
+                        // AndroidApp owns the Activity reference throughout this JNI frame.
+                        let activity =
+                            unsafe { JObject::from_raw(env, app.activity_as_ptr().cast()) };
+                        env.new_global_ref(activity)
+                    })
+                })
+                .map(|activity| Self(Arc::new(activity)))
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    pub fn call(&self, action: &str, argument: &str) -> Result<String, String> {
+        use jni::{
+            JavaVM, jni_sig, jni_str,
+            objects::{JString, JValue},
+        };
+        let answer = JavaVM::singleton()
+            .and_then(|vm| {
+                vm.attach_current_thread(|env| {
+                    let args = [env.new_string(action)?, env.new_string(argument)?];
+                    let answer = env
+                        .call_method(
+                            &*self.0,
+                            jni_str!("nativeApps"),
+                            jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+                            &args.each_ref().map(|s| JValue::Object(s)),
+                        )?
+                        .l()?;
+                    JString::cast_local(env, answer)?.try_to_string(env)
+                })
+            })
+            .map_err(|e: jni::errors::Error| e.to_string())?;
+        match answer.split_once(':') {
+            Some(("ok", value)) => Ok(value.into()),
+            Some((_, error)) => Err(error.into()),
+            None => Err("Unexpected answer from Android.".into()),
+        }
+    }
+}
+
+/// Folders and wanted files of one folder, for the in-app browsers.
+pub fn list(dir: &Path, keep: impl Fn(&Path) -> bool) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths: Vec<_> = dir
+        .read_dir()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() || keep(p))
+        .collect();
+    paths.sort();
+    Ok(paths)
+}
+
+/// The trainer has about half of a phone screen, next to the game.
+pub fn split(ctx: &egui::Context) -> bool {
+    ctx.screen_rect().size().max_elem() < 600.
+}
+
+/// Ask for All files access unless it is granted.
+pub fn file_access() -> Result<(), String> {
+    match dispatch("files", "", "") {
+        1 => Ok(()),
+        0 => Err("Grant All files access, then try again.".into()),
+        _ => Err("Enable All files access in Android Settings.".into()),
+    }
+}
+
+/// Returns the entry the user tapped.
+pub fn entries(ui: &mut Ui, id: &str, paths: &[PathBuf], height: f32) -> Option<PathBuf> {
+    let mut tapped = None;
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(height)
+        .show(ui, |ui| {
+            for path in paths {
+                if ui
+                    .button(path.file_name().unwrap().to_string_lossy())
+                    .clicked()
+                {
+                    tapped = Some(path.clone());
+                }
+            }
+        });
+    tapped
 }
 
 pub fn dispatch(action: &str, pkg: &str, target: &str) -> i32 {
@@ -127,8 +224,6 @@ fn scan() -> Vec<PathBuf> {
 type ResultMessage = (Vec<PathBuf>, Result<Option<PathBuf>, String>);
 
 pub struct Mobile {
-    inspection: Option<mpsc::Receiver<Result<&'static str, String>>>,
-    pub apk_mode: bool,
     path: String,
     scan_at: Option<Instant>,
     waiting_files: bool,
@@ -150,8 +245,6 @@ pub struct Mobile {
 impl Default for Mobile {
     fn default() -> Self {
         let mut this = Self {
-            inspection: None,
-            apk_mode: false,
             path: ROOT.into(),
             scan_at: None,
             waiting_files: false,
@@ -200,12 +293,7 @@ impl Mobile {
     }
 
     fn files(&mut self) -> bool {
-        match dispatch("files", "", "") {
-            1 => return true,
-            0 => self.status = "Grant All files access, then try again.".into(),
-            _ => self.status = "Enable All files access in Android Settings.".into(),
-        }
-        false
+        file_access().map_err(|e| self.status = e).is_ok()
     }
 
     pub fn available(&self) -> bool {
@@ -448,19 +536,9 @@ impl Mobile {
         self.path = dir.display().to_string();
         self.scan_at = None;
         self.waiting_files = false;
-        match dir.read_dir() {
-            Ok(entries) => {
-                let mut paths: Vec<_> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.is_dir()
-                            || proton::package(p)
-                            || crate::detector::apk::selected(p)
-                            || p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe"))
-                    })
-                    .collect();
-                paths.sort();
+        let exe = |p: &Path| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe"));
+        match list(&dir, |p| proton::package(p) || exe(p)) {
+            Ok(paths) => {
                 self.entries = Some(paths);
                 self.status.clear();
             }
@@ -471,9 +549,8 @@ impl Mobile {
         }
     }
 
-    pub fn picker(&mut self, ui: &mut Ui) -> (bool, Option<PathBuf>) {
-        let mut game = None;
-        let mut clear = false;
+    /// Take the result of a background job.
+    pub fn poll(&mut self) {
         if let Some(rx) = &self.worker {
             match rx.try_recv() {
                 Ok((choices, result)) => {
@@ -535,7 +612,12 @@ impl Mobile {
                 Err(_) => {}
             }
         }
-        ui.label("Windows game folder / .exe, Proton archive or Android .apk (inspect only)");
+    }
+
+    pub fn picker(&mut self, ui: &mut Ui) -> (bool, Option<PathBuf>) {
+        let mut game = None;
+        let mut clear = false;
+        ui.label("Windows game folder, .exe or Proton archive");
         let edit = ui.add_enabled(
             self.step == Step::Idle,
             egui::TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY),
@@ -572,36 +654,19 @@ impl Mobile {
             }
         });
         if self.step == Step::Idle
-            && let Some(entries) = &self.entries
+            && let Some(paths) = &self.entries
+            && let Some(path) = entries(ui, "browser", paths, 160.)
         {
-            let mut next = None;
-            egui::ScrollArea::vertical()
-                .id_salt("browser")
-                .max_height(160.)
-                .show(ui, |ui| {
-                    for path in entries {
-                        if ui
-                            .button(path.file_name().unwrap().to_string_lossy())
-                            .clicked()
-                        {
-                            next = Some(path.clone());
-                        }
-                    }
-                });
-            if let Some(path) = next {
-                clear = true;
-                if path.is_dir() {
-                    self.browse(path);
-                } else {
-                    self.path = path.display().to_string();
-                    self.entries = None;
-                    self.scan_at = Some(Instant::now());
-                }
+            clear = true;
+            if path.is_dir() {
+                self.browse(path);
+            } else {
+                self.path = path.display().to_string();
+                self.entries = None;
+                self.scan_at = Some(Instant::now());
             }
         }
         if clear {
-            self.inspection = None;
-            self.apk_mode = false;
             self.config.clear();
             self.resume_launch = false;
             self.mapping = Mapping::default();
@@ -620,44 +685,9 @@ impl Mobile {
                     self.scan_at = None;
                     self.entries = None;
                     self.status.clear();
-                    self.apk_mode = crate::detector::apk::selected(&path);
-                    if self.apk_mode {
-                        clear = true;
-                        let (tx, rx) = mpsc::channel();
-                        self.inspection = Some(rx);
-                        std::thread::spawn(move || {
-                            let _ = tx.send(crate::detector::apk::inspect(&path));
-                        });
-                    } else {
-                        game = Some(path);
-                    }
+                    game = Some(path);
                 }
             }
-        }
-        if self.apk_mode {
-            ui.strong("Native Android APK · read-only inspection");
-            if let Some(rx) = &self.inspection {
-                match rx.try_recv() {
-                    Ok(result) => {
-                        self.status = result
-                            .map(|label| format!("Engine hint: {label}"))
-                            .unwrap_or_else(|e| e);
-                        self.inspection = None;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        ui.spinner();
-                        ui.label("Detecting engine…");
-                        ui.ctx().request_repaint_after(Duration::from_millis(100));
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.status = "APK inspection failed.".into();
-                        self.inspection = None;
-                    }
-                }
-            }
-            ui.label(&self.status);
-            ui.label("These hints cannot confirm offline play. Back up saves before replacing or uninstalling a game.");
-            return (clear, None);
         }
         if self.worker.is_some() {
             let n = self.progress.load(Ordering::Relaxed);
@@ -774,9 +804,14 @@ impl Mobile {
             self.toggle = session.toggle();
             self.hidden = !self.hidden;
         }
+        // The game is visible anyway.
+        if split(ctx) {
+            self.hidden = false;
+            return false;
+        }
         egui::Area::new("touch toggle".into())
             .order(egui::Order::Foreground)
-            .default_pos(ctx.screen_rect().right_bottom() - egui::vec2(96., 68.))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-16., -20.])
             .show(ctx, |ui| {
                 if ui
                     .add_sized(
