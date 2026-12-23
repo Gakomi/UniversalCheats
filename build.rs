@@ -23,6 +23,8 @@ fn main() {
         ("mono", "mono/UniversalCheatsUnityBridge"),
         ("il2cpp", "il2cpp/UniversalCheatsUnityBridge"),
         ("patcher", "il2cpp/UniversalCheatsUnityPatcher"),
+        ("libcpp2il", "il2cpp/LibCpp2IL"),
+        ("cpp2il", "il2cpp/Cpp2IL.Core"),
     ] {
         let path = format!("target/unity/{source}.dll");
         println!("cargo:rerun-if-changed={path}");

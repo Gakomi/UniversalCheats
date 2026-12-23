@@ -7,7 +7,71 @@ use crate::{
     detector::{EngineKind, Game, UnityBackend},
     state::SharedState,
 };
-use std::{fs, io};
+use std::{
+    fs,
+    io::{self, Read, Seek, SeekFrom},
+    path::PathBuf,
+    time::SystemTime,
+};
+
+/// Ignore an unchanged log left behind by a previous session.
+pub(super) struct StartupLog {
+    path: PathBuf,
+    previous: Option<(SystemTime, u64)>,
+}
+
+impl StartupLog {
+    pub(super) fn new(game: &Game) -> Self {
+        let mut log = Self {
+            path: game.root.join("BepInEx/LogOutput.log"),
+            previous: None,
+        };
+        log.previous = log.stamp();
+        log
+    }
+
+    fn stamp(&self) -> Option<(SystemTime, u64)> {
+        let meta = self.path.symlink_metadata().ok()?;
+        if !meta.is_file() || self.path.parent()?.is_symlink() {
+            return None;
+        }
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
+    pub(super) fn status(&self) -> String {
+        let Some((_, len)) = self.stamp().filter(|s| Some(*s) != self.previous) else {
+            return "Waiting for Unity · No new BepInEx log. Check loader startup and runner settings.".into();
+        };
+        let mut tail = Vec::new();
+        const LIMIT: u64 = 64 * 1024;
+        if fs::File::open(&self.path)
+            .and_then(|mut file| {
+                file.seek(SeekFrom::Start(len.saturating_sub(LIMIT)))?;
+                file.take(LIMIT).read_to_end(&mut tail)
+            })
+            .is_err()
+        {
+            return "Waiting for Unity · Cannot read BepInEx/LogOutput.log".into();
+        }
+        let text = String::from_utf8_lossy(&tail);
+        let error = text
+            .lines()
+            .find(|line| line.contains("Unsupported metadata version"))
+            .or_else(|| {
+                text.lines()
+                    .rev()
+                    .find(|line| line.contains("UniversalCheats:") && line.contains("Retrying."))
+            })
+            .or_else(|| {
+                text.lines()
+                    .find(|line| line.starts_with("[Error") || line.starts_with("[Fatal"))
+            });
+        match error {
+            Some(line) => format!("BepInEx: {}", line.trim().chars().take(240).collect::<String>()),
+            None => "Waiting for Unity · BepInEx started. First-time IL2CPP preparation may take several minutes.".into(),
+        }
+    }
+}
 
 const PLUGIN: &str = "BepInEx/plugins/UniversalCheatsUnityBridge.dll";
 /// Read by the plugin if the game restarts without our environment.
@@ -19,6 +83,48 @@ pub(super) const CONFIG: &str = "BepInEx/config/BepInEx.cfg";
 const MONO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mono.dll"));
 const IL2CPP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/il2cpp.dll"));
 const IL2CPP_PATCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/patcher.dll"));
+
+// BepInEx be.794 ships Cpp2IL 1772, whose metadata reader ends at v108.
+// Keep this matching pair together and only change our in-memory archive.
+fn update_reader(game: &Game, assets: &mut Vec<Asset>) -> io::Result<()> {
+    let Some(version) = game.il2cpp_metadata_version() else {
+        return Ok(());
+    };
+    if version <= 108 {
+        return Ok(());
+    }
+    if version > 112 {
+        return Err(io::Error::other(format!(
+            "IL2CPP metadata v{version} requires a newer loader. The bundled reader supports up to v112."
+        )));
+    }
+    for (name, bytes) in [
+        (
+            "LibCpp2IL.dll",
+            include_bytes!(concat!(env!("OUT_DIR"), "/libcpp2il.dll")).as_slice(),
+        ),
+        (
+            "Cpp2IL.Core.dll",
+            include_bytes!(concat!(env!("OUT_DIR"), "/cpp2il.dll")).as_slice(),
+        ),
+    ] {
+        let path = format!("BepInEx/core/{name}");
+        let asset = assets
+            .iter_mut()
+            .find(|a| a.path == path && bytes.starts_with(b"MZ"))
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "Missing {name} for IL2CPP v{version}. Rebuild the Unity plugins and trainer."
+                ))
+            })?;
+        asset.bytes = bytes.to_vec();
+    }
+    assets.push(Asset {
+        path: "BepInEx/core/Cpp2IL-LICENSE.txt".into(),
+        bytes: include_bytes!("../../bridges_src/unity/Cpp2IL-LICENSE.txt").to_vec(),
+    });
+    Ok(())
+}
 
 pub(super) struct Unity;
 
@@ -121,7 +227,11 @@ fn deploy(
     token: &str,
 ) -> io::Result<Installation> {
     let mut assets = match archive {
-        Some(bytes) => provision::unpack(bytes, "", |name| name != "changelog.txt")?,
+        Some(bytes) => {
+            let mut assets = provision::unpack(bytes, "", |name| name != "changelog.txt")?;
+            update_reader(game, &mut assets)?;
+            assets
+        }
         None => Vec::new(),
     };
     assets.extend(plugins);
@@ -228,6 +338,140 @@ mod tests {
     use super::*;
     use crate::detector::detect;
     use std::io::Write;
+
+    #[test]
+    fn startup_reports_current_loader_errors_and_inner_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("BepInEx")).unwrap();
+        fs::write(root.join("Game.exe"), "MZ").unwrap();
+        let path = root.join("BepInEx/LogOutput.log");
+        fs::write(&path, "[Fatal : BepInEx] stale").unwrap();
+        let log = StartupLog::new(&detect(root).unwrap());
+        assert!(log.status().contains("No new"));
+        fs::write(&path, "[Info : BepInEx] Preparing assemblies").unwrap();
+        assert!(log.status().contains("started"));
+        fs::write(&path,"[Error  :InteropManager] Failed to generate assemblies\r\n ---> System.FormatException: Unsupported metadata version found! We support 23-108, got 112\r\n[Fatal : BepInEx] Could not load plugins").unwrap();
+        assert!(log.status().contains("got 112"));
+        fs::write(&path, "[Fatal : BepInEx] loader failed").unwrap();
+        assert!(log.status().contains("loader failed"));
+        fs::write(
+            &path,
+            "[Info : Console] UniversalCheats: Unable to connect. Retrying.",
+        )
+        .unwrap();
+        assert!(log.status().contains("Unable to connect"));
+    }
+
+    #[test]
+    fn reader_selection_uses_the_players_metadata_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for file in ["Game.exe", "UnityPlayer.dll", "GameAssembly.dll"] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        let folder = root.join("Game_Data/il2cpp_data/Metadata");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("global-metadata.dat");
+        let game = detect(root).unwrap();
+        fs::write(&file, b"invalid!").unwrap();
+        assert_eq!(game.il2cpp_metadata_version(), None);
+        for v in [108u32, 112, 113] {
+            fs::write(
+                &file,
+                [0xfab11bafu32.to_le_bytes(), v.to_le_bytes()].concat(),
+            )
+            .unwrap();
+            assert_eq!(game.il2cpp_metadata_version(), Some(v));
+            let mut assets: Vec<_> = ["LibCpp2IL.dll", "Cpp2IL.Core.dll"]
+                .map(|name| Asset {
+                    path: format!("BepInEx/core/{name}"),
+                    bytes: vec![0],
+                })
+                .into();
+            let result = update_reader(&game, &mut assets);
+            match v {
+                108 => {
+                    result.unwrap();
+                    assert_eq!(assets[0].bytes, [0]);
+                }
+                112 if IL2CPP.is_empty() => assert!(result.is_err()),
+                112 => {
+                    result.unwrap();
+                    assert!(
+                        assets[..2]
+                            .iter()
+                            .all(|asset| asset.bytes.starts_with(b"MZ"))
+                    );
+                }
+                _ => assert!(result.unwrap_err().to_string().contains("v113")),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Wine and UNIVERSALCHEATS_UNITY_COPY pointing to a copied Windows Unity game"]
+    fn wine_unity_startup() {
+        use std::time::{Duration, Instant};
+        let _guard = crate::bridges::tests::PORT_LOCK.lock().unwrap();
+        let exe = PathBuf::from(std::env::var_os("UNIVERSALCHEATS_UNITY_COPY").unwrap());
+        let game = detect(&exe).unwrap();
+        assert!(matches!(game.engine, EngineKind::Unity(_)));
+        // Proton can outlive its launcher. Use a disposable prefix so we can
+        // close the test game without touching any of the user's processes.
+        let prefix = tempfile::tempdir().unwrap();
+        let mut wrapped = vec!["env".into()];
+        let server;
+        let pfx;
+        if let Some(proton) = std::env::var_os("UNIVERSALCHEATS_PROTON") {
+            server = std::path::Path::new(&proton)
+                .parent()
+                .unwrap()
+                .join("files/bin/wineserver");
+            pfx = prefix.path().join("pfx");
+            wrapped.push(format!("STEAM_COMPAT_DATA_PATH={}", prefix.path().display()).into());
+            wrapped.extend([proton, "run".into()]);
+        } else {
+            server = PathBuf::from("wineserver");
+            pfx = prefix.path().to_owned();
+            wrapped.push(format!("WINEPREFIX={}", pfx.display()).into());
+            wrapped.push("wine".into());
+        }
+        wrapped.extend([
+            exe.into_os_string(),
+            "-batchmode".into(),
+            "-nographics".into(),
+        ]);
+        let options = LaunchOptions {
+            wrapped,
+            ..Default::default()
+        };
+        let mut session =
+            crate::bridges::launch_and_connect(&game, SharedState::default(), &options).unwrap();
+        let start = Instant::now();
+        while !session.live() && !session.finished() && start.elapsed() < Duration::from_secs(180) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let live = session.live();
+        let status = session.status();
+        eprintln!("Unity after {:?}: {status}", start.elapsed());
+        assert!(
+            std::process::Command::new(server)
+                .env("WINEPREFIX", pfx)
+                .arg("-k")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let closing = Instant::now();
+        while !session.finished() && closing.elapsed() < Duration::from_secs(25) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        session.disconnect().unwrap();
+        assert!(live, "{status}");
+        assert!(!game.root.join(PLUGIN).exists());
+    }
 
     fn archive(files: &[&str]) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));

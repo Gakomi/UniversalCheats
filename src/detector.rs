@@ -115,6 +115,25 @@ pub struct Game {
 }
 
 impl Game {
+    /// Only trust the standard IL2CPP header belonging to the selected player.
+    pub(crate) fn il2cpp_metadata_version(&self) -> Option<u32> {
+        if self.engine != EngineKind::Unity(UnityBackend::Il2Cpp) {
+            return None;
+        }
+        let stem = self.executable.as_ref()?.file_stem()?.to_str()?;
+        let path = resolve(
+            &self.root,
+            &format!("{stem}_Data/il2cpp_data/Metadata/global-metadata.dat"),
+        );
+        if !path.is_file() || !path.canonicalize().ok()?.starts_with(&self.root) {
+            return None;
+        }
+        let mut header = [0; 8];
+        fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+        (header[..4] == 0xfab11bafu32.to_le_bytes())
+            .then(|| u32::from_le_bytes(header[4..].try_into().unwrap()))
+    }
+
     pub fn runtime(&self) -> Option<Runtime> {
         let exe = self.executable.as_ref()?;
         #[cfg(target_os = "linux")]

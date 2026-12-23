@@ -3,7 +3,8 @@
     <TargetFrameworks>net472;net6.0</TargetFrameworks>
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <RestoreSources>https://api.nuget.org/v3/index.json;https://nuget.bepinex.dev/v3/index.json</RestoreSources>
+    <RestoreSources>https://api.nuget.org/v3/index.json;https://nuget.bepinex.dev/v3/index.json;https://nuget.samboy.dev/v3/index.json</RestoreSources>
+    <Cpp2ILVersion>2022.1.0-development.1788</Cpp2ILVersion>
     <Backend Condition="'$(TargetFramework)' == 'net472'">mono</Backend>
     <Backend Condition="'$(TargetFramework)' == 'net6.0'">il2cpp</Backend>
   </PropertyGroup>
@@ -17,10 +18,19 @@
     <Reference Include="System.Runtime.Serialization" />
   </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net6.0'">
+    <!-- Stage separately: these belong to the temporary preloader, not the plugin. -->
+    <PackageDownload Include="Samboy063.LibCpp2IL;Samboy063.Cpp2IL.Core" Version="[$(Cpp2ILVersion)]" />
+    <Reader Include="$(NuGetPackageRoot)/samboy063.libcpp2il/$(Cpp2ILVersion)/lib/net6.0/LibCpp2IL.dll" Expected="DEAD71E867BCCBD5534A64E86855609D9C9E5B363A105F84C1CAE2D03B96CC0B" />
+    <Reader Include="$(NuGetPackageRoot)/samboy063.cpp2il.core/$(Cpp2ILVersion)/lib/netstandard2.0/Cpp2IL.Core.dll" Expected="AD18D932E899ECAD5B72860855C2464931644738007A3E8E6FE34D47EEDDDCE0" />
     <PackageReference Include="BepInEx.Unity.IL2CPP" Version="6.0.0-be.733" />
     <PackageReference Include="Il2CppInterop.ReferenceLibs" Version="1.0.0" IncludeAssets="compile" />
   </ItemGroup>
   <Target Name="StagePlugin" AfterTargets="Build" Condition="'$(Backend)' != ''">
+    <GetFileHash Files="@(Reader)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="CheckedReader" />
+    </GetFileHash>
+    <Error Condition="'%(CheckedReader.FileHash)' != '%(CheckedReader.Expected)'" Text="Unexpected Cpp2IL binary: %(CheckedReader.Identity)" />
+    <Copy SourceFiles="@(CheckedReader)" DestinationFolder="../../target/unity/$(Backend)" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="../../target/unity/$(Backend)" />
   </Target>
 </Project>

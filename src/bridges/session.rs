@@ -363,6 +363,7 @@ pub(super) fn launch_and_connect(
         Installation::Unreal(files) => Some(files.ipc.clone()),
         _ => None,
     };
+    let startup_log = (mode == Mode::Unity).then(|| unity::StartupLog::new(game));
     #[cfg(not(target_os = "android"))]
     let (monitor_exe, exited) = {
         // Follow the game's own processes, not the launcher we started: Steam
@@ -433,7 +434,19 @@ pub(super) fn launch_and_connect(
                             })
                     }
                 };
+                let diagnostics = async {
+                    if let Some(log) = startup_log {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        while !tx.borrow().connected {
+                            let text = log.status();
+                            tx.send_modify(|s| s.text = text);
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                    std::future::pending::<()>().await
+                };
                 tokio::select! {
+                    _ = diagnostics => unreachable!(),
                     _ = stopped => Ok("Disconnected. The game can keep running.".into()),
                     result = wait => result,
                     result = async {
@@ -444,7 +457,7 @@ pub(super) fn launch_and_connect(
                         match files {
                             // The bound port still keeps other sessions out.
                             Some(dir) => serve_files(&dir, &path, &state, &tx).await,
-                            None => serve(listener, path, state, tx, mode, settings).await,
+                            None => serve(listener, path, state, tx.clone(), mode, settings).await,
                         }
                     } => result,
                 }

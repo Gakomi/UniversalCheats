@@ -157,6 +157,12 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   Rebuild the C# project after changing its source.
 - `src/bridges/unity.rs` uses the game's BepInEx or provisions one. With an
   existing loader only our plugin and, for IL2CPP, our patcher come and go.
+- For standard IL2CPP metadata v109–112 only, temporary be.794 installs
+  use the SHA-256-checked Cpp2IL pair staged by the Unity project (build
+  1788). The stock reader stops at v108. Keep both versions and hashes in
+  sync when upgrading. Existing loaders and cached archives stay unchanged.
+  After 15 seconds without a connection the status bar reports startup
+  errors from the current `BepInEx/LogOutput.log`.
 - `BepInEx/config/BepInEx.cfg` turns off the console, a second window which
   got the focus when the overlay closed. It is in `REPLACED` (an existing file
   comes back) and `REWRITTEN` (BepInEx writes it too) in `provision.rs`.
