@@ -128,9 +128,9 @@ impl Inspector {
             return;
         }
         if unreal && self.tab == 1 {
-            ui.weak("Game instance, game state and mode, player state, controller and pawn");
+            ui.weak("Game instance, game state and mode, player state, controller, pawn and the game's own subsystems, with the managers and components they use. Lists, maps and structs are included.");
         } else if unreal && self.tab == 2 {
-            ui.weak("Player controllers, player states, pawns and one additional class");
+            ui.weak("Player controllers, player states, pawns and one additional class, including their lists, maps and structs");
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.class)
@@ -196,7 +196,7 @@ impl Inspector {
             changed = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.query[self.tab])
-                        .hint_text("Search names, classes, translations or values")
+                        .hint_text("Filter this list by name, class, translation or value")
                         .desired_width(330.),
                 )
                 .changed();
@@ -205,6 +205,7 @@ impl Inspector {
             }
         });
         let needle = self.query[self.tab].trim().to_lowercase();
+        let mut total = 0;
         let rows: Vec<_> = data
             .rows
             .iter()
@@ -213,6 +214,7 @@ impl Inspector {
                 2 => row.group == "field",
                 _ => row.group == MATCH,
             })
+            .inspect(|_| total += 1)
             .filter_map(|row| {
                 let [name, class, owner] = [&row.name, &row.class_name, &row.owner]
                     .map(|text| translator.display_with_original(text));
@@ -231,7 +233,12 @@ impl Inspector {
                 .then_some((row, label))
             })
             .collect();
-        ui.weak(format!("{} values shown", rows.len()));
+        // An empty list may only mean that the filter hides everything.
+        ui.weak(if needle.is_empty() {
+            format!("{total} values shown")
+        } else {
+            format!("{} of {total} values match the filter above", rows.len())
+        });
         let mut scroll = egui::ScrollArea::vertical().id_salt(("unity", self.tab));
         if changed {
             scroll = scroll.vertical_scroll_offset(0.);

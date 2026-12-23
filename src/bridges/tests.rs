@@ -367,14 +367,14 @@ fn send_when_live(session: &Session, action: &str, id: &str) {
     }
 }
 
+/// A game folder whose executable is replaced by `tests/unreal.lua`.
+/// Returns the game, its options, the folder of the mod and the file the mock
+/// writes when it ends well.
 #[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires lua5.4"]
-fn unreal_mock_round_trip() {
-    use std::time::{Duration, Instant};
-    let _lock = PORT_LOCK.lock().unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+fn unreal_mock(
+    root: &std::path::Path,
+    extra: &[&str],
+) -> (crate::detector::Game, LaunchOptions, PathBuf, PathBuf) {
     fs::create_dir_all(root.join("Engine/Binaries")).unwrap();
     fs::create_dir_all(root.join("ue4ss/Mods")).unwrap();
     fs::write(root.join("ue4ss/UE4SS.dll"), "").unwrap();
@@ -382,18 +382,161 @@ fn unreal_mock_round_trip() {
     let game = detect(root).unwrap();
     let dir = root.join("ue4ss/Mods/UniversalCheatsUEBridge");
     let restored = root.join("restored");
+    let mut wrapped: Vec<std::ffi::OsString> = vec![
+        "lua5.4".into(),
+        PathBuf::from("tests/unreal.lua")
+            .canonicalize()
+            .unwrap()
+            .into(),
+        dir.join("Scripts/main.lua").into(),
+        restored.clone().into(),
+    ];
+    wrapped.extend(extra.iter().map(Into::into));
     let options = LaunchOptions {
-        wrapped: vec![
-            "lua5.4".into(),
-            PathBuf::from("tests/unreal.lua")
-                .canonicalize()
-                .unwrap()
-                .into(),
-            dir.join("Scripts/main.lua").into(),
-            restored.clone().into(),
-        ],
+        wrapped,
         ..Default::default()
     };
+    (game, options, dir, restored)
+}
+
+/// Values in lists, maps, nested structs, subsystems and plain objects.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires lua5.4"]
+fn unreal_mock_containers() {
+    use crate::state::UnityState;
+    use std::time::{Duration, Instant};
+    const PATHS: [&str; 8] = [
+        "DsGameInstance.CurrencyArray[1].Amount",
+        "DsGameInstance.CurrencyMap[\"Karma\"]",
+        "DsGameInstance.Stock[7].Amount",
+        "DsGameInstance.ByType[\"Karma\"]",
+        "DsGameInstance.Texts[\"a/b.\"c\"\"]",
+        "DsGameInstance.Wallet.Inner.Karma",
+        "DsWalletManager.Karma",
+        "DsKarmaSubsystem.Karma",
+    ];
+    let _lock = PORT_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (game, options, _, restored) = unreal_mock(temp.path(), &["containers"]);
+    let state = SharedState::default();
+    let mut session = launch_and_connect(&game, state.clone(), &options).unwrap();
+    let wait = |what: &str, done: &dyn Fn(&UnityState) -> bool| {
+        let start = Instant::now();
+        while !(session.live() && done(&state.lock().unwrap().unity)) {
+            if start.elapsed() > Duration::from_secs(8) || session.finished() {
+                let data = &state.lock().unwrap().unity;
+                let rows = &data.rows[..data.rows.len().min(20)];
+                let rows = serde_json::to_string(rows).unwrap();
+                panic!("{what}: {:?} {rows}", data.message);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        start.elapsed()
+    };
+    let send = |action: &str, id: &str, kind: &str, value: &str| {
+        session.send(unity_edit(action, id, kind, value)).unwrap()
+    };
+    // The paths of the rows of a group which have this value.
+    let paths = |data: &UnityState, group: &str, value: &str| {
+        let mut paths: Vec<_> = data
+            .rows
+            .iter()
+            .filter(|r| r.group == group && r.value == value)
+            .map(|r| format!("{}.{}", r.class_name, r.name))
+            .collect();
+        paths.sort();
+        paths
+    };
+    let mut expected = PATHS.map(String::from).to_vec();
+    expected.sort();
+
+    wait("connected", &|_| true);
+    send("view", "global", "", "");
+    wait("globals", &|d| paths(d, "global", "720") == expected);
+    {
+        let data = &state.lock().unwrap().unity;
+        // A list shows its first 256 entries, the engine's subsystems nothing.
+        assert!(data.rows.iter().any(|r| r.name == "Slots[255]"));
+        assert!(!data.rows.iter().any(|r| r.name == "Slots[256]"));
+        assert!(data.rows.iter().all(|r| r.class_name != "EngineSubsystem"));
+    }
+    send("view", "match", "", "");
+    send("find", "", "", "720");
+    let took = wait("a scan", &|d| !d.searching && d.matches > 0);
+    assert_eq!(
+        paths(&state.lock().unwrap().unity, "match", "720"),
+        expected
+    );
+    // 20,000 objects with 240,000 values.
+    assert!(took < Duration::from_secs(3), "slow scan: {took:?}");
+
+    let rows = state.lock().unwrap().unity.rows.clone();
+    let map = rows
+        .iter()
+        .find(|r| r.name == "CurrencyMap[\"Karma\"]")
+        .unwrap();
+    // The type of map values is unknown until a number does not fit.
+    send("match", &map.id, &map.kind, "5000000000");
+    wait("a number out of range", &|d| {
+        d.message == "Number out of range" && paths(d, "match", "720") == expected
+    });
+    for row in &rows {
+        send("match", &row.id, &row.kind, "721");
+    }
+    wait("edits", &|d| paths(d, "match", "721") == expected);
+    send("filter", "", "increased", "");
+    wait("a filter", &|d| {
+        !d.searching && d.matches == 8 && d.rows[0].previous.as_deref() == Some("721")
+    });
+    send("clear", "", "", "");
+    send("view", "none", "", "");
+    wait("no rows", &|d| d.rows.is_empty());
+
+    // As in the next session: only the paths are known.
+    for path in PATHS {
+        send("track", path, "", "");
+    }
+    // Entries which do not exist must not be created.
+    send("track", "DsGameInstance.CurrencyArray[2].Amount", "", "");
+    send("track", "DsGameInstance.CurrencyMap[\"Gems\"]", "", "");
+    wait("pins", &|d| {
+        d.rows.len() == PATHS.len() && paths(d, "path", "721") == expected
+    });
+    let kinds: std::collections::HashMap<_, _> = state
+        .lock()
+        .unwrap()
+        .unity
+        .rows
+        .iter()
+        .map(|r| (r.id.clone(), r.kind.clone()))
+        .collect();
+    let locks = PATHS.map(|path| unity_edit("path", path, &kinds[path], "99"));
+    lock_until(&session, &state, locks.clone(), |_| {
+        restored.with_extension("held").exists()
+    });
+    // The mock removed the last entry of a list and of a map.
+    for lock in locks {
+        crate::state::toggle_lock(&mut state.lock().unwrap().locks, lock);
+    }
+    wait("missing entries", &|d| d.rows.len() == PATHS.len() - 2);
+    std::thread::sleep(Duration::from_millis(400));
+    session.disconnect().unwrap();
+    let start = Instant::now();
+    while !restored.exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "the mock failed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires lua5.4"]
+fn unreal_mock_round_trip() {
+    use std::time::{Duration, Instant};
+    let _lock = PORT_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (game, options, dir, restored) = unreal_mock(temp.path(), &[]);
     let state = SharedState::default();
     let mut session = launch_and_connect(&game, state.clone(), &options).unwrap();
     let start = Instant::now();
@@ -443,10 +586,10 @@ fn unreal_mock_round_trip() {
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-    let target = search_and_pin(&session, &state, "GameInstance.金", "42", "99");
+    let target = search_and_pin(&session, &state, "MockInstance.金", "42", "99");
     session.set_speed(3.).unwrap();
     lock_until(&session, &state, [target], |_| {
-        root.join("restored.held").exists()
+        restored.with_extension("held").exists()
     });
     session.disconnect().unwrap();
     assert!(!dir.exists());
@@ -978,8 +1121,10 @@ fn real_game_smoke() {
         show(&state.lock().unwrap().unity);
     }
     send("view", "match", "", "");
+    let begin = Instant::now();
     send("find", "", "", "100");
     wait("scan finished", 120, &|d| !d.searching && d.matches > 0);
+    eprintln!("the scan took {:.1} s", begin.elapsed().as_secs_f32());
     show(&state.lock().unwrap().unity);
     send("filter", "", "exact", "100");
     std::thread::sleep(Duration::from_secs(3));

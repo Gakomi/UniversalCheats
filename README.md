@@ -80,11 +80,13 @@ Earlier versions started these games in a separate prefix. Progress from such a 
 Select the game root or `Project/Binaries/Win64/Project-Win64-Shipping.exe`. Select the specific shipping executable if several exist. An existing UE4SS is used if `UE4SS.dll` and `Mods/` are beside that executable or under `ue4ss/`. LuaSocket is not needed: the mod and trainer exchange small files in the mod's `ipc` folder. If the trainer stays at **Waiting for game**, check `UE4SS.log`; UE4SS may not support that game.
 
 - **Speed & TimeScale** controls `WorldSettings.TimeDilation`. Advanced one-time edits support 0.05× to 10×.
-- **Globals** lists the game instance, game mode, game state, player state, player controller and controlled pawn. It is read again every few seconds and after a level change. **Object & Property Inspector** scans all player controllers, player states and pawns. Enter a short class name and choose **Find class** to add another class. Integer, float and boolean properties can be edited, including those in simple structs. Network and input settings that every actor has are left out. Scans are limited to 128 objects and snapshots to 4,096 properties.
-- **Search by Value** finds a number anywhere in the game. See [Search by Value](#search-by-value).
+- **Globals** lists the game instance, game mode, game state, player state, player controller, controlled pawn and the game's own subsystems, then the managers and components these objects refer to. It is read again every few seconds and after a level change. **Object & Property Inspector** scans all player controllers, player states and pawns. Enter a short class name and choose **Find class** to add another class. Network and input settings that every actor has are left out. Scans are limited to 128 objects and 4,096 values.
+- **Lists, maps and structs:** Integer, float and boolean values can be edited and locked, also inside arrays, maps and structs, up to three structs deep. Names show the place, such as `CurrencyArray[0].Amount` or `CurrencyMap["Gold"]`. The first 256 entries of an array and 1,024 of a map are read, up to 4,096 entries per object. A lock on an array entry stays at its position, even if the game sorts the array. If the entry disappears, the lock waits. Lists and structs that belong to the engine itself are skipped.
+- **Search by Value** finds a number in actors, components, subsystems, widgets, save games and the game's own plain objects, including their lists, maps and structs. A scan usually takes one to three seconds, during which the game runs less smoothly. See [Search by Value](#search-by-value).
+- Only values the game has registered with Unreal are visible. Some games keep money or items in private C++ data or a database, where this mode cannot find them.
 - **☆** pins a property to the [★ Quick tab](#-quick-tab). Disconnecting leaves property edits in place; games may save those changes.
 
-The temporary mod is `Mods/UniversalCheatsUEBridge/`. A temporary UE4SS is installed without its bundled mods, with its console, hot reload and unneeded hooks off. It has been tested with one Unreal Engine 5.8 game under Proton, up to its opening screens. Other games may differ.
+The temporary mod is `Mods/UniversalCheatsUEBridge/`. A temporary UE4SS is installed without its bundled mods, with its console, hot reload and unneeded hooks off. It has been tested with two Unreal Engine 5 games under Proton: one with 5.8, up to its opening screens, and one with 5.6, in its main level without graphics. Other games may differ.
 
 ## Unity (desktop)
 
@@ -184,7 +186,7 @@ In all seven modes, when you know a number but not its name:
 
 Each result shows its current value and its **Previous** value, the one at the last scan. Every scan moves this comparison point, so the next scan compares with the values of that moment. Flags count as 0 and 1, and only a search that starts with **Unknown Initial Value** includes them.
 
-Generic searches match the exact bytes for each selected type. Other modes match displayed precision: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Unreal, Godot, WOLF RPG and generic games the first 500 results are shown. Unity, Unreal and Godot keep up to 50,000 exact matches. An unknown search records up to 500,000 values in Unity and 200,000 in Unreal and Godot. In Unity and Unreal, values inside lists, or in objects that are not active components, are not found. Unknown searches in Unreal skip properties of the engine itself. Some games show a copy of the real value, so an edit may have no effect.
+Generic searches match the exact bytes for each selected type. Other modes match displayed precision: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Unreal, Godot, WOLF RPG and generic games the first 500 results are shown. Unity, Unreal and Godot keep up to 50,000 exact matches. An unknown search records up to 500,000 values in Unity and 200,000 in Unreal and Godot. In Unity, values inside lists, or in objects that are not active components, are not found. Unknown searches in Unreal skip properties of the engine itself. Some games show a copy of the real value, so an edit may have no effect.
 
 ## ★ Quick tab
 
@@ -197,7 +199,7 @@ To pin a value without searching for it, use **Add**:
 | RPG Maker | Variable, switch or item ID, such as `42`, or choose Gold |
 | Ren'Py | Variable name, such as `money` |
 | Unity | `Class.field` or `Object/Class.field`, such as `PlayerStats.hp` or `Player/PlayerStats.hp`, or a PlayerPrefs key |
-| Unreal | `Class.Property`, such as `BP_Hero_C.Health` |
+| Unreal | `Class.Property`, such as `BP_Hero_C.Health`, `BP_Game_C.Items[0].Count` or `BP_Game_C.Currency["Gold"]` |
 | Godot | `Node.variable`, such as `Global.gold` or `Player.stats["vit"]` |
 | Generic / Memory Trainer and WOLF RPG Editor | A name and a type. Choose **Bind…** beside a search result to connect it |
 

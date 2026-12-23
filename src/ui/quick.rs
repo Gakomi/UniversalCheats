@@ -267,7 +267,7 @@ fn forms(engine: EngineKind) -> &'static [(&'static str, &'static str)] {
             ("Field", "PlayerStats.hp or Player/PlayerStats.hp"),
             ("PlayerPrefs key", "coins"),
         ],
-        EngineKind::Unreal => &[("Property", "BP_Hero_C.Health")],
+        EngineKind::Unreal => &[("Property", "BP_Hero_C.Health or BP_Game_C.Items[0].Count")],
         EngineKind::Godot { .. } => &[("Value", "Global.gold or Player.stats[\"vit\"]")],
         // Same order as MEMORY_KINDS. All is a search, never a saved type.
         EngineKind::WolfRpg | EngineKind::GenericMemory => &[
@@ -322,9 +322,7 @@ fn typed_key(engine: EngineKind, form: usize, text: &str) -> Result<LockKey, &'s
                 text.split_once('.')
             }
             .unwrap_or_default();
-            // The Unreal mod reads commands without a JSON parser.
-            let quoted = engine == EngineKind::Unreal && text.contains(['"', '\\']);
-            if left.is_empty() || right.is_empty() || left.ends_with('/') || quoted {
+            if left.is_empty() || right.is_empty() || left.ends_with('/') {
                 return Err("Enter a name with a dot, as in the example.");
             }
             LockKey::Unity(PATH.into(), text.into())
@@ -1107,7 +1105,13 @@ fn values_can_be_added_by_name() {
             "BP_Hero_C.Stats.HP",
             path("BP_Hero_C.Stats.HP"),
         ),
-        (EngineKind::Unreal, 0, "A.\"", None),
+        (
+            EngineKind::Unreal,
+            0,
+            "BP_Game_C.Currency[\"Gold\"]",
+            path("BP_Game_C.Currency[\"Gold\"]"),
+        ),
+        (EngineKind::Unreal, 0, ".Health", None),
         (godot, 0, "Global.a[\"x.y\"]", path("Global.a[\"x.y\"]")),
         (godot, 0, "Global.", None),
     ] {

@@ -141,6 +141,24 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   reset on disconnect (conditional for advanced edits). Property edits can persist in saves.
 - Property classes are compared by name because `PropertyTypes` lacks
   `DoubleProperty`, the type of every UE5 Blueprint float.
+- `layoutOf` lists what to read of a class once: values, and boxes (lists and
+  maps). `walk` visits all values of an object with it. A match becomes a slot
+  with a node, the chain of steps from the object to the value. Pointers into
+  lists and maps are never kept between frames; `fetch` follows the chain
+  again every time.
+- UE4SS traps, copied by the mock: reading or writing `array[#array + 1]`
+  makes the game's array longer, so check the length first. A `TMap:ForEach`
+  callback must return `true` or nothing, never `false`. `TArray:ForEach` can
+  crash on large arrays. Lua cannot see the types of a map, so whole numbers
+  are written as `Long` and taken back if they were cut off. Reading an enum
+  key lists all names of the enum in a global `Enum_<Map>_Key`.
+- `FindAllOf` includes subclasses but not classes. `FindObjects(0, "Class",
+  ...)` lists those. Search uses it to find the game's own plain objects.
+  `ENGINE` and `FAMILIES` name the modules of the engine and its plugins, whose
+  lists, maps and structs are skipped. `CONTENT` names types and assets.
+- A scan works 16 ms in every frame through a second loop until it is done.
+  On a level with 773 actors and 3,237 components it took 0.6 s instead of
+  7.8 s, when it had 4 ms every 40 ms.
 - `SETTINGS` in `unreal.rs` rewrites a temporary `UE4SS-settings.ini`. Only
   the engine tick and load map hooks stay on.
 - The mailbox round trip uses stock Lua with mock UE4SS objects. A Wine test
@@ -317,7 +335,8 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   breaks saved lists.
 - Row IDs of Unity, Unreal and Godot change with every start. Pinned values use
   the action `path` with a readable path: `[Object/]Class.field` or
-  `PlayerPrefs/key`, `Class.Property`, and `Node.expression`. ` [n]` selects
+  `PlayerPrefs/key`, `Class.Property` (also `Class.List[0].Field` and
+  `Class.Map["Key"]`), and `Node.expression`. ` [n]` selects
   the n-th match. `track` follows a path; its `kind` and `value` can name the
   row it was picked from, so that the exact object is used. `untrack` ends it.
   A bridge looks for missing objects a few seconds after a scene change and
@@ -433,8 +452,8 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
-# Optional Unreal round trip (Linux, Lua 5.4):
-cargo test --locked unreal_mock_round_trip -- --ignored
+# Optional Unreal round trips (Linux, Lua 5.4):
+cargo test --locked unreal_mock -- --ignored --test-threads=1
 # Optional official archive and UE4SS loading tests (network, Wine, MinGW):
 cargo test --locked official_ -- --ignored --test-threads=1
 # Optional JavaScript mock game (Node.js 22+ on Linux):
