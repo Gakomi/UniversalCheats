@@ -5,31 +5,70 @@ import android.content.Intent;
 import android.net.Uri;
 import android.os.*;
 import android.provider.Settings;
+import android.view.WindowInsets;
+import android.content.ClipData;
 import androidx.core.content.FileProvider;
 import java.io.File;
 
 public final class TrainerActivity extends NativeActivity {
     private static final String GN = "app.gamenative";
     private static final String CMOD = "com.winlator.cmod";
+    private static final String WIN = "com.winlator";
+    private volatile int topInset;
+    private Uri runner;
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        android.view.View decor = getWindow().getDecorView();
+        decor.setOnApplyWindowInsetsListener((view, insets) -> {
+            topInset = insets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout()).top;
+            return view.onApplyWindowInsets(insets);
+        });
+        decor.requestApplyInsets();
+    }
+
+    private boolean runtimeSigner(String pkg, byte[] certificate) {
+        try {
+            byte[] hash = java.security.MessageDigest.getInstance("SHA-256").digest(certificate);
+            String hex = String.format(java.util.Locale.ROOT, "%064x", new java.math.BigInteger(1, hash));
+            switch (pkg) {
+                case GN:
+                    // GameNative rotates its signer on Android 13+.
+                    return hex.equals("84f18931feba0334b66e5d1fc94a3f396a77f2b384c4a5da90ec76c59cb629de")
+                        || hex.equals("3f746fa67737b2dc30cbc99c6ab67560e28bd17d21265e820610d61edf4671c6");
+                case CMOD: return hex.equals("596b4d3f71dadbb13eb1a79d70fe96dd1283de414ac4aa6e9d7a4b619378daac");
+                case WIN: return hex.equals("e576bf5035e4bba4efb2c5099f9d74a95cc3abe8e3b6b0c72219cc07eac8c8fb");
+                default: return false;
+            }
+        } catch (java.security.NoSuchAlgorithmException e) {
+            return false;
+        }
+    }
 
     public String updateCache() { return getCacheDir().getAbsolutePath(); }
 
-    private int installUpdate() {
-        File apk = new File(getCacheDir(), "updates/universal_cheats-update.apk");
+    private int installPackage(String pkg) {
+        boolean update = getPackageName().equals(pkg);
+        if (!update && !GN.equals(pkg) && !CMOD.equals(pkg) && !WIN.equals(pkg)) return -1;
+        File apk = new File(getCacheDir(), update ? "updates/universal_cheats-update.apk" : "runtimes/" + pkg + ".apk");
         android.content.pm.PackageManager pm = getPackageManager();
         android.content.pm.PackageInfo info = pm.getPackageArchiveInfo(apk.getPath(),
                 android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES);
-        if (info == null || !getPackageName().equals(info.packageName) || info.signingInfo == null)
+        if (info == null || !pkg.equals(info.packageName) || info.signingInfo == null
+                || info.signingInfo.getApkContentsSigners().length == 0)
             return -1;
         for (android.content.pm.Signature signer : info.signingInfo.getApkContentsSigners()) {
-            if (!pm.hasSigningCertificate(getPackageName(), signer.toByteArray(),
-                    android.content.pm.PackageManager.CERT_INPUT_RAW_X509)) return -1;
+            if (update ? !pm.hasSigningCertificate(pkg, signer.toByteArray(),
+                    android.content.pm.PackageManager.CERT_INPUT_RAW_X509)
+                    : !runtimeSigner(pkg, signer.toByteArray())) return -1;
         }
         if (!pm.canRequestPackageInstalls()) {
             runOnUiThread(() -> {
                 try {
                     startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                            Uri.parse("package:" + getPackageName())), 42);
+                            Uri.parse("package:" + getPackageName())),
+                            update ? 42 : GN.equals(pkg) ? 43 : CMOD.equals(pkg) ? 44 : 45);
                 } catch (RuntimeException error) {
                     android.widget.Toast.makeText(this, "Enable Install unknown apps in Settings",
                             android.widget.Toast.LENGTH_LONG).show();
@@ -46,8 +85,9 @@ public final class TrainerActivity extends NativeActivity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == 42 && getPackageManager().canRequestPackageInstalls())
-            dispatch("update", "", "");
+        if (request >= 42 && request <= 45 && getPackageManager().canRequestPackageInstalls())
+            dispatch(request == 42 ? "update" : "installRuntime",
+                    request == 43 ? GN : request == 44 ? CMOD : WIN, "");
     }
 
     // Called from android_main, on the native rendering thread.
@@ -57,9 +97,21 @@ public final class TrainerActivity extends NativeActivity {
             switch (action) {
                 case "statusBarHeight":
                     int idBar = getResources().getIdentifier("status_bar_height", "dimen", "android");
-                    return idBar == 0 ? 0 : getResources().getDimensionPixelSize(idBar);
+                    return Math.max(topInset, idBar == 0 ? 0 : getResources().getDimensionPixelSize(idBar));
                 case "update":
-                    return installUpdate();
+                    return installPackage(getPackageName());
+                case "installRuntime":
+                    return installPackage(pkg);
+                case "runner":
+                    runner = null;
+                    if (target.isEmpty()) return 0;
+                    if (!target.equals(new File(target).getName())
+                            || !(target.endsWith(".wcp") || target.endsWith(".wcp.xz"))) return -1;
+                    File file = new File(Environment.getExternalStoragePublicDirectory(
+                            Environment.DIRECTORY_DOWNLOADS), target);
+                    if (!file.isFile()) return -1;
+                    runner = FileProvider.getUriForFile(this, getPackageName() + ".updates", file);
+                    return 1;
                 case "files":
                     if (Environment.isExternalStorageManager()) return 1;
                     try {
@@ -69,6 +121,8 @@ public final class TrainerActivity extends NativeActivity {
                         startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
                     }
                     return 0;
+                case "hasFiles":
+                    return Environment.isExternalStorageManager() ? 1 : 0;
                 case "notifications":
                     if (Build.VERSION.SDK_INT >= 33 &&
                             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != 0 &&
@@ -86,11 +140,15 @@ public final class TrainerActivity extends NativeActivity {
             Intent intent = getPackageManager().getLaunchIntentForPackage(pkg);
             if (action.equals("installed")) return intent == null ? 0 : 1;
             if (action.equals("open")) {
-                if (intent == null) {
-                    String site = GN.equals(pkg) ? "https://gamenative.app/" :
-                            CMOD.equals(pkg) ? "https://github.com/coffincolors/winlator/releases" :
-                            "https://github.com/brunodev85/winlator/releases";
-                    intent = new Intent(Intent.ACTION_VIEW, Uri.parse(site));
+                if (intent == null) return -1;
+                if (runner != null) {
+                    Intent view = new Intent(Intent.ACTION_VIEW).setPackage(pkg)
+                            .setDataAndType(runner, "application/octet-stream")
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    if (view.resolveActivity(getPackageManager()) != null) intent = view;
+                    intent.setClipData(ClipData.newRawUri("Proton package", runner));
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    runner = null;
                 }
                 startActivity(intent);
                 return 1;
@@ -111,6 +169,11 @@ public final class TrainerActivity extends NativeActivity {
                         .putExtra("shortcut_name", new File(parts[1]).getName().replaceFirst("\\.desktop$", ""));
             } else {
                 direct = false;
+            }
+            if (runner != null) {
+                intent.setClipData(ClipData.newRawUri("Proton package", runner));
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                runner = null;
             }
             if (startForegroundService(service) == null) return -1;
             startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));

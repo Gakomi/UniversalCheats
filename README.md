@@ -3,7 +3,7 @@
 
 # UniversalCheats
 
-Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Experimental Android support covers RPG Maker and Ren'Py. Includes live search, a saved list of favorite values per game, CJK fonts and optional English translation.
+Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Experimental Android support covers RPG Maker, Ren'Py and Godot 3/4. Includes live search, a saved list of favorite values per game, CJK fonts and optional English translation.
 
 ## Install and update
 
@@ -266,12 +266,14 @@ The bridge restores locked values inside the game's own loop. For WOLF RPG Edito
 
 ## Android (ARM64, Android 11+)
 
-Install `universal_cheats-android-arm64.apk`. Back up your game and saves. Put an unpacked RPG Maker MV/MZ, XP/VX/VX Ace or Ren'Py game in writable shared storage, e.g. `/storage/emulated/0/Download/MyGame`. The container must run **the same copy**.
+Install `universal_cheats-android-arm64.apk`. Back up your game and saves. Put an unpacked Windows game (RPG Maker MV/MZ, XP/VX/VX Ace, Ren'Py or Godot 3/4) in writable shared storage, e.g. `/storage/emulated/0/Download/MyGame`. The container must run **the same copy**.
 
-1. Tap **Browse**. If Android opens **All files access**, grant it for reversible game-file changes, return and tap **Browse** again. Choose the folder or `.exe`, then **Select Game**. Allow notifications for the shortcut back to the trainer.
-2. Select your runtime and optionally enter a direct launch target (below). Tap **Launch & Connect**. UniversalCheats checks accessible Wine installations and private runner packages. Android hides other apps' private containers, so a saved launch target or **Already configured in runtime** tells the trainer to use an existing setup.
+1. Type or paste a folder or `.exe` path. Detection starts after 400 ms or when the field loses focus. **Select Game** scans immediately. You can also use **Browse**. Grant **All files access** for reversible game-file changes and allow notifications for the shortcut back to the trainer.
+2. Select a runtime and optionally enter a direct launch target (below). Tap **Launch & Connect**. If the runtime is missing, UniversalCheats downloads the latest official GitHub APK into `cache/runtimes/`, checks its SHA-256, package and signer, then opens Android's installer. Allow **Install unknown apps** if prompted and confirm. **Download & Install Runtime** also works before selecting a game. A saved target or **Already configured in runtime** skips runner discovery for private containers.
 3. If no runner is found, choose [Proton 11.0-3](https://github.com/GameNative/proton-wine/releases/tag/proton-11.0-3-20261222) or [11.0-2](https://github.com/GameNative/proton-wine/releases/tag/proton-11.0-2-20261120). Choose arm64ec for compatible Snapdragon/Adreno containers or x86_64 for an x86_64 setup. The progress bar covers download, SHA-256 verification, extraction to `<app_data>/runners/` and staging the original `.wcp` (GameNative) or `.wcp.xz` (compatible Winlator builds) in `Download/`.
-4. **Install** opens the runtime's download page. **Open** switches to the installed runtime. Import and activate the staged package once if needed; the runtime controls its own Wine version and drive mappings. Package support varies by build. Return and tap **Continue to game**, or close setup to enter a launch target. To change versions later use **GameNative / Winlator runners → Download Proton**. **Import path** accepts trusted local WCP archives; unlisted builds receive structural checks only and stay compressed.
+4. UniversalCheats passes a read-only URI for the staged package on launch. Current runtimes may ignore it. If needed, import the file from `Download/` and activate it once in the runtime. To change versions later use **GameNative / Winlator runners → Download Proton**. **Import path** accepts trusted local WCP archives; unlisted builds receive structural checks only and stay compressed.
+
+Godot loads `universal_cheats_bridge.gd` through a temporary `override.cfg` entry. Map `Download` to `D:` or, for games outside `Download`, make the Android path accessible through Wine's `Z:` drive. Disconnect to restore the previous configuration.
 
 ### Direct launch targets
 

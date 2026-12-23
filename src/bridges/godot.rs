@@ -24,9 +24,6 @@ impl Bridge for Godot {
         state: SharedState,
         options: &LaunchOptions,
     ) -> io::Result<Session> {
-        if cfg!(target_os = "android") {
-            return Err(io::Error::other("Godot games need the desktop trainer."));
-        }
         #[cfg(not(target_os = "android"))]
         super::launcher::require_steam(game, options)?;
         session::launch_and_connect(game, state, options, session::Mode::Godot)
@@ -94,11 +91,16 @@ pub(super) fn install(game: &Game, token: &str) -> io::Result<provision::Install
     let target = target
         .to_str()
         .ok_or_else(|| io::Error::other("Expected a UTF-8 game path."))?;
-    // Wine maps the whole file system to drive Z.
+    // The Android container runs the Windows export. Download normally maps
+    // to D:, while Wine exposes other shared paths through its Z: drive.
     let wine = cfg!(target_os = "linux") && game.runtime() != Some(Runtime::Native);
     // Windows canonical paths start with \\?\, which Godot does not accept.
     let target = target.strip_prefix(r"\\?\").unwrap_or(target);
-    let target = format!("{}{target}", if wine { "Z:" } else { "" });
+    let target = if cfg!(target_os = "android") {
+        android_script_path(target)
+    } else {
+        format!("{}{target}", if wine { "Z:" } else { "" })
+    };
     provision::Installation::install(
         game,
         vec![
@@ -114,6 +116,27 @@ pub(super) fn install(game: &Game, token: &str) -> io::Result<provision::Install
         &[],
         false,
     )
+}
+
+fn android_script_path(target: &str) -> String {
+    target
+        .strip_prefix("/storage/emulated/0/Download/")
+        .map_or_else(
+            || format!("Z:{target}"),
+            |relative| format!("D:/{relative}"),
+        )
+}
+
+#[test]
+fn android_autoload_uses_wine_paths() {
+    assert_eq!(
+        android_script_path("/storage/emulated/0/Download/My Game/bridge.gd"),
+        "D:/My Game/bridge.gd"
+    );
+    assert_eq!(
+        android_script_path("/storage/emulated/0/Games/bridge.gd"),
+        "Z:/storage/emulated/0/Games/bridge.gd"
+    );
 }
 
 #[cfg(test)]

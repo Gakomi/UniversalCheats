@@ -358,6 +358,8 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   language model needs an initial download.
 - Android ARM64 (Android 11+) uses shared storage for writable game files.
   `android_proton.rs` and `android_ui.rs` verify, unpack and stage pinned WCPs.
+  `android_runtime.rs` discovers official APKs and verifies GitHub digests.
+  TrainerActivity checks runtime signing certificates before installation.
   `android/build.sh` packages the Rust library with `TrainerActivity` (runtime
   intents and permissions) and `BridgeService` (notification and wake lock).
   GameNative or Winlator manages the container and runs the game.
@@ -376,7 +378,8 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   to verify a live download without executing it.
 - Updates require user confirmation and an idle trainer. Desktop replacements
   roll back on spawn failure. Android checks the package and signer and shares
-  only `cache/updates/` via AndroidX FileProvider. Keep JNI entry points in
+  APKs from `cache/updates/` and `cache/runtimes/` and selected WCPs from
+  `Download/` via AndroidX FileProvider. Keep JNI entry points in
   `android/r8.pro`. Release CI requires a persistent `ANDROID_KEYSTORE_BASE64`
   and `ANDROID_KEYSTORE_PASSWORD`; changing keys breaks in-place updates.
 

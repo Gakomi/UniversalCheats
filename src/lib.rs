@@ -1,5 +1,7 @@
 #[cfg(any(target_os = "android", test))]
 mod android_proton;
+#[cfg(any(target_os = "android", test))]
+mod android_runtime;
 #[cfg(target_os = "android")]
 mod android_ui;
 mod bridges;

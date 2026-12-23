@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicU8, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const ROOT: &str = "/storage/emulated/0";
@@ -94,6 +94,8 @@ enum Step {
     #[default]
     Idle,
     Checking,
+    DownloadingRuntime,
+    Provisioning,
     Choose,
     Install,
     Staged,
@@ -126,6 +128,9 @@ type ResultMessage = (Vec<PathBuf>, Result<Option<PathBuf>, String>);
 
 pub struct Mobile {
     path: String,
+    scan_at: Option<Instant>,
+    waiting_files: bool,
+    resume_launch: bool,
     entries: Option<Vec<PathBuf>>,
     selected: Option<PathBuf>,
     choices: Vec<PathBuf>,
@@ -144,6 +149,9 @@ impl Default for Mobile {
     fn default() -> Self {
         let mut this = Self {
             path: ROOT.into(),
+            scan_at: None,
+            waiting_files: false,
+            resume_launch: false,
             entries: None,
             selected: None,
             choices: vec![],
@@ -166,6 +174,7 @@ impl Mobile {
     pub fn select(&mut self, exe: &Path) {
         use sha2::{Digest, Sha256};
         self.step = Step::Idle;
+        self.resume_launch = false;
         self.selected = None;
         dispatch("notifications", "", "");
         let key: String = Sha256::digest(exe.as_os_str().as_encoded_bytes())
@@ -196,16 +205,50 @@ impl Mobile {
     }
 
     pub fn available(&self) -> bool {
-        self.worker.is_none() && self.step == Step::Idle
+        self.worker.is_none() && self.step == Step::Idle && self.scan_at.is_none()
+    }
+
+    fn download_runtime(&mut self, resume: bool) {
+        let Some(cache) = cache_dir() else {
+            self.status = "Android cache directory unavailable".into();
+            return;
+        };
+        let pkg = RUNTIMES[self.mapping.runtime].1;
+        self.resume_launch = resume;
+        self.step = Step::DownloadingRuntime;
+        let progress = self.progress.clone();
+        self.start(move || {
+            crate::android_runtime::fetch(pkg, &cache, &progress)?;
+            Ok(None)
+        });
+    }
+
+    fn handoff_runner(&self) -> Result<(), String> {
+        let name = self
+            .selected
+            .as_deref()
+            .filter(|p| proton::package(p))
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if dispatch("runner", "", name) < 0 {
+            return Err("Cannot share the staged Proton package. Check Download/.".into());
+        }
+        Ok(())
     }
 
     pub fn begin(&mut self) {
         if !self.files() {
             return;
         }
+        self.resume_launch = true;
         let (_, pkg) = RUNTIMES[self.mapping.runtime];
-        if (self.mapping.existing || !self.mapping.target.trim().is_empty())
-            && dispatch("installed", pkg, "") == 1
+        if dispatch("installed", pkg, "") != 1 {
+            self.download_runtime(true);
+            return;
+        }
+        if self.selected.is_none()
+            && (self.mapping.existing || !self.mapping.target.trim().is_empty())
         {
             self.step = Step::Ready;
             return;
@@ -215,6 +258,11 @@ impl Mobile {
         let win = self.mapping.runtime != 0;
         self.start(move || {
             let runner = if let Some(p) = selected {
+                if proton::package(&p) && p.extension().is_some_and(|ext| (ext == "xz") != win) {
+                    return Err(std::io::Error::other(
+                        "Choose .wcp for GameNative or .wcp.xz for Winlator.",
+                    ));
+                }
                 proton::check(&p)?;
                 Some(p)
             } else {
@@ -259,6 +307,7 @@ impl Mobile {
             target = format!("{target}:{}", shortcut.path().display());
             self.shortcut = Some(shortcut);
         }
+        self.handoff_runner()?;
         if dispatch("launch", pkg, &target) < 0 {
             return Err(
                 "Runtime launch failed. Check the game ID or shortcut and runtime version.".into(),
@@ -275,7 +324,7 @@ impl Mobile {
         if !self.files() {
             return;
         }
-        self.step = Step::Idle;
+        self.step = Step::Provisioning;
         let progress = self.progress.clone();
         self.start(move || {
             let path = proton::import(&runners(), &source, download, &progress)?;
@@ -287,9 +336,17 @@ impl Mobile {
 
     pub fn flow(&mut self, ctx: &egui::Context, handoff: &mut String) -> bool {
         let (label, pkg) = RUNTIMES[self.mapping.runtime];
+        if self.step == Step::Install && dispatch("installed", pkg, "") == 1 {
+            self.step = Step::Idle;
+            self.status = format!("{label} installed");
+            if self.resume_launch {
+                self.begin();
+            }
+        }
         if self.step == Step::Ready {
             if dispatch("installed", pkg, "") == 1 {
                 self.step = Step::Idle;
+                self.resume_launch = false;
                 if !self.files() {
                     return false;
                 }
@@ -300,15 +357,21 @@ impl Mobile {
                 };
                 return true;
             }
-            self.step = Step::Install;
+            self.download_runtime(true);
         }
-        if matches!(self.step, Step::Idle | Step::Checking) {
+        if matches!(
+            self.step,
+            Step::Idle | Step::Checking | Step::DownloadingRuntime | Step::Provisioning
+        ) {
             return false;
         }
         egui::Modal::new("runner setup".into()).show(ctx, |ui| {
             ui.set_max_width(320.);
             if self.step == Step::Choose {
                 ui.heading("Choose a Proton version");
+                if self.status != "Scan complete" && !self.status.is_empty() {
+                    ui.label(&self.status);
+                }
                 ui.label(format!(
                     "{label} • arm64ec recommended for compatible Snapdragon / Adreno devices."
                 ));
@@ -331,14 +394,20 @@ impl Mobile {
                 }
             } else {
                 ui.heading(format!("Set up {label}"));
+                ui.label(&self.status);
                 if self.step == Step::Staged {
-                    ui.label(&self.status);
                     ui.label("Import and activate this package in the runtime if needed.");
                 }
                 let installed = dispatch("installed", pkg, "") == 1;
-                let verb = if installed { "Open" } else { "Install" };
-                if ui.button(format!("{verb} {label}")).clicked() && dispatch("open", pkg, "") < 0 {
-                    self.status = "Could not open runtime or browser".into();
+                if !installed && ui.button(format!("Download & Install {label}")).clicked() {
+                    self.download_runtime(self.resume_launch);
+                }
+                if installed && ui.button(format!("Open {label}")).clicked() {
+                    if let Err(e) = self.handoff_runner() {
+                        self.status = e;
+                    } else if dispatch("open", pkg, "") < 0 {
+                        self.status = "Could not open runtime".into();
+                    }
                 }
                 if installed
                     && !self.config.as_os_str().is_empty()
@@ -348,8 +417,9 @@ impl Mobile {
                     self.step = Step::Ready;
                 }
             }
-            if ui.button("Close").clicked() {
+            if self.worker.is_none() && ui.button("Close").clicked() {
                 self.step = Step::Idle;
+                self.resume_launch = false;
             }
         });
         ctx.request_repaint_after(Duration::from_millis(300));
@@ -372,6 +442,8 @@ impl Mobile {
             return;
         }
         self.path = dir.display().to_string();
+        self.scan_at = None;
+        self.waiting_files = false;
         match dir.read_dir() {
             Ok(entries) => {
                 let mut paths: Vec<_> = entries
@@ -394,22 +466,40 @@ impl Mobile {
         }
     }
 
-    pub fn picker(&mut self, ui: &mut Ui) -> Option<PathBuf> {
+    pub fn picker(&mut self, ui: &mut Ui) -> (bool, Option<PathBuf>) {
         let mut game = None;
+        let mut clear = false;
         if let Some(rx) = &self.worker {
             match rx.try_recv() {
                 Ok((choices, result)) => {
                     self.worker = None;
                     self.choices = choices;
                     let checking = self.step == Step::Checking;
+                    let runtime = self.step == Step::DownloadingRuntime;
                     self.step = Step::Idle;
                     self.status = match result {
+                        Ok(_) if runtime => {
+                            let (label, pkg) = RUNTIMES[self.mapping.runtime];
+                            self.step = Step::Install;
+                            match dispatch("installRuntime", pkg, "") {
+                                1 => format!("Confirm installation of {label} in Android."),
+                                0 => "Allow installs from UniversalCheats, then return.".into(),
+                                _ => "Could not install runtime. Check APK signature and device compatibility.".into(),
+                            }
+                        }
                         Ok(Some(p)) => {
                             let name = p.file_name().unwrap().to_string_lossy().into_owned();
                             self.selected = Some(p);
-                            if checking {
+                            if checking || self.resume_launch {
                                 self.step = Step::Ready;
-                                "Runner verified".into()
+                                self.resume_launch = false;
+                                if self.selected.as_deref().is_some_and(proton::package) {
+                                    format!(
+                                        "Staged Download/{name}. Activate it in the runtime if needed."
+                                    )
+                                } else {
+                                    "Runner verified".into()
+                                }
                             } else {
                                 self.step = Step::Staged;
                                 format!("Ready in Download/{name}")
@@ -425,6 +515,8 @@ impl Mobile {
                             if checking {
                                 self.selected = None;
                                 self.step = Step::Choose;
+                            } else {
+                                self.resume_launch = false;
                             }
                             e
                         }
@@ -439,29 +531,44 @@ impl Mobile {
             }
         }
         ui.label("Game folder, .exe or Proton archive");
-        if ui
-            .add(egui::TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY))
-            .changed()
-        {
+        let edit = ui.add_enabled(
+            self.step == Step::Idle,
+            egui::TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY),
+        );
+        if edit.changed() {
+            clear = true;
+            self.waiting_files = false;
+            self.scan_at =
+                (!self.path.trim().is_empty()).then(|| Instant::now() + Duration::from_millis(400));
             self.entries = None;
         }
+        if edit.lost_focus() && self.scan_at.is_some() {
+            self.scan_at = Some(Instant::now());
+        }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Browse").clicked() && self.files() {
-                self.browse(ROOT.into());
-            }
-            if self.entries.is_some() && ui.button("Up").clicked() {
-                self.browse(PathBuf::from(&self.path).parent().unwrap().to_owned());
-            }
             if ui
-                .add_enabled(self.worker.is_none(), egui::Button::new("Select Game"))
+                .add_enabled(self.step == Step::Idle, egui::Button::new("Browse"))
                 .clicked()
                 && self.files()
             {
-                game = Some(self.path.clone().into());
-                self.entries = None;
+                clear = true;
+                self.browse(ROOT.into());
+            }
+            if self.entries.is_some() && self.step == Step::Idle && ui.button("Up").clicked() {
+                clear = true;
+                self.browse(PathBuf::from(&self.path).parent().unwrap().to_owned());
+            }
+            if ui
+                .add_enabled(self.step == Step::Idle, egui::Button::new("Select Game"))
+                .clicked()
+            {
+                self.waiting_files = false;
+                self.scan_at = Some(Instant::now());
             }
         });
-        if let Some(entries) = &self.entries {
+        if self.step == Step::Idle
+            && let Some(entries) = &self.entries
+        {
             let mut next = None;
             egui::ScrollArea::vertical()
                 .id_salt("browser")
@@ -477,23 +584,55 @@ impl Mobile {
                     }
                 });
             if let Some(path) = next {
+                clear = true;
                 if path.is_dir() {
                     self.browse(path);
                 } else {
                     self.path = path.display().to_string();
                     self.entries = None;
+                    self.scan_at = Some(Instant::now());
+                }
+            }
+        }
+        if clear {
+            self.config.clear();
+            self.resume_launch = false;
+            self.mapping = Mapping::default();
+            self.selected = None;
+        }
+        if let Some(at) = self.scan_at {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            let path = PathBuf::from(self.path.trim().trim_matches('"'));
+            if proton::package(&path) || path.as_os_str().is_empty() {
+                self.scan_at = None;
+            } else if self.step == Step::Idle && Instant::now() >= at {
+                if !self.waiting_files || dispatch("hasFiles", "", "") == 1 {
+                    self.waiting_files = !self.files();
+                }
+                if !self.waiting_files {
+                    self.scan_at = None;
+                    self.entries = None;
+                    self.status.clear();
+                    game = Some(path);
                 }
             }
         }
         if self.worker.is_some() {
             let n = self.progress.load(Ordering::Relaxed);
-            ui.label(match n {
-                0 => "Checking runners…",
-                1..=75 => "Downloading…",
-                76..=81 => "Verifying SHA-256…",
-                82..=94 => "Extracting…",
-                _ => "Staging in Download…",
-            });
+            if self.step == Step::DownloadingRuntime {
+                ui.label(format!(
+                    "Downloading and verifying {} APK…",
+                    RUNTIMES[self.mapping.runtime].0
+                ));
+            } else {
+                ui.label(match n {
+                    0 => "Checking runners…",
+                    1..=75 => "Downloading…",
+                    76..=81 => "Verifying SHA-256…",
+                    82..=94 => "Extracting…",
+                    _ => "Staging in Download…",
+                });
+            }
             ui.add(egui::ProgressBar::new(n as f32 / 100.).show_percentage());
         } else {
             ui.horizontal_wrapped(|ui| {
@@ -519,6 +658,17 @@ impl Mobile {
             if self.mapping.target.trim().is_empty() {
                 ui.small("Opens the runtime for manual game selection.");
             }
+            let (label, pkg) = RUNTIMES[self.mapping.runtime];
+            let installed = dispatch("installed", pkg, "") == 1;
+            if !installed {
+                ui.small("Launch & Connect downloads the selected runtime APK before setup.");
+                if ui
+                    .button(format!("Download & Install Runtime ({label})"))
+                    .clicked()
+                {
+                    self.download_runtime(false);
+                }
+            }
             ui.collapsing("GameNative / Winlator runners", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Rescan").clicked() {
@@ -530,13 +680,15 @@ impl Mobile {
                     }
                 });
                 if ui.button("Download Proton").clicked() {
+                    self.resume_launch = false;
+                    self.status.clear();
                     self.step = Step::Choose;
                 }
-                let (label, pkg) = RUNTIMES[self.mapping.runtime];
-                if ui.button(format!("Install / Open {label}")).clicked()
+                if installed
+                    && ui.button(format!("Open {label}")).clicked()
                     && dispatch("open", pkg, "") < 0
                 {
-                    self.status = "Could not open runtime or browser".into();
+                    self.status = "Could not open runtime".into();
                 }
                 ui.checkbox(&mut self.mapping.existing, "Already configured in runtime");
                 egui::ScrollArea::vertical()
@@ -564,7 +716,7 @@ impl Mobile {
             });
         }
         ui.small(&self.status);
-        game
+        (clear, game)
     }
 
     pub fn collapsed(&mut self, ctx: &egui::Context, session: Option<&Session>) -> bool {

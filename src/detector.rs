@@ -521,8 +521,9 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
         let engine = match identify_other(&root) {
             Some(engine) => engine,
             None => {
-                let (engine, exe) =
-                    godot(&root, executable.as_ref()).ok_or("No supported engine found.")?;
+                let (engine, exe) = godot(&root, executable.as_ref()).ok_or(if cfg!(target_os="android") {
+                    "No supported engine found. Select a Windows .exe with its game files (RPG Maker, Ren'Py or Godot 3/4)."
+                } else { "No supported engine found." })?;
                 executable = executable.or(exe);
                 engine
             }

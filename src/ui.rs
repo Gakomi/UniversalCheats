@@ -234,7 +234,7 @@ fn editable_stat(version: Option<Engine>, index: usize) -> bool {
 
 pub struct Trainer {
     #[cfg(target_os = "android")]
-    status_bar_px: i32,
+    status_bar: (std::time::Instant, i32),
     updater: crate::updater::Updater,
     #[cfg(not(target_os = "android"))]
     installer: crate::installer::Installer,
@@ -303,7 +303,10 @@ impl Trainer {
         let startup = !start_hidden && !cfg!(test);
         let trainer = Self {
             #[cfg(target_os = "android")]
-            status_bar_px: crate::android_ui::dispatch("statusBarHeight", "", ""),
+            status_bar: (
+                std::time::Instant::now(),
+                crate::android_ui::dispatch("statusBarHeight", "", ""),
+            ),
             updater: crate::updater::Updater::new(startup),
             #[cfg(not(target_os = "android"))]
             installer: if startup {
@@ -484,7 +487,12 @@ impl Trainer {
 
     #[cfg(target_os = "android")]
     fn picker(&mut self, ui: &mut Ui) {
-        let selected = self.mobile.picker(ui);
+        let (changed, selected) = self.mobile.picker(ui);
+        if changed {
+            self.game = None;
+            self.message.clear();
+            self.quick = Default::default();
+        }
         self.select(selected);
     }
 
@@ -582,8 +590,20 @@ impl Trainer {
     }
 
     fn launch_controls(&mut self, ui: &mut Ui) {
+        let idle = self.session.is_none();
+        let ready = self.game.as_ref().is_some_and(|g| {
+            !g.has_anticheat
+                && g.executable.is_some()
+                && match &g.scripts {
+                    Scripts::Plugins { .. } | Scripts::Html(_) => true,
+                    Scripts::Rgss(path) => path.is_file(),
+                    Scripts::RenPy(dir) => dir.is_dir(),
+                    Scripts::Godot | Scripts::WolfRpg => true,
+                    Scripts::Unity | Scripts::Unreal => self.unity.problem.is_none(),
+                    Scripts::Packed(_) | Scripts::Unavailable => false,
+                }
+        });
         ui.horizontal_wrapped(|ui| {
-            let idle = self.session.is_none();
             if let Some(game) = &self.game {
                 ui.label(
                     RichText::new(format!(" {} ", game.engine.label()))
@@ -592,18 +612,6 @@ impl Trainer {
                         .strong(),
                 );
             }
-            let ready = self.game.as_ref().is_some_and(|g| {
-                !g.has_anticheat
-                    && g.executable.is_some()
-                    && match &g.scripts {
-                        Scripts::Plugins { .. } | Scripts::Html(_) => true,
-                        Scripts::Rgss(path) => path.is_file(),
-                        Scripts::RenPy(dir) => dir.is_dir(),
-                        Scripts::Godot | Scripts::WolfRpg => true,
-                        Scripts::Unity | Scripts::Unreal => self.unity.problem.is_none(),
-                        Scripts::Packed(_) | Scripts::Unavailable => false,
-                    }
-            });
             if !idle {
                 #[cfg(not(target_os = "android"))]
                 self.overlay.controls(ui);
@@ -630,11 +638,7 @@ impl Trainer {
         });
         #[cfg(target_os = "android")]
         if self.session.is_none() && self.mobile.flow(ui.ctx(), &mut self.options.handoff) {
-            if self
-                .game
-                .as_ref()
-                .is_some_and(|game| game.executable.is_some())
-            {
+            if ready && self.ready() {
                 self.launch();
             } else {
                 self.message = "Select the game executable first.".into();
@@ -728,6 +732,15 @@ impl Trainer {
                 return;
             }
             if matches!(game.scripts, Scripts::Unavailable) {
+                #[cfg(target_os = "android")]
+                status_banner(
+                    ui,
+                    &format!(
+                        "{} cannot launch on Android. Supported games: RPG Maker, Ren'Py and Godot 3 or 4 for Windows.",
+                        game.engine.label()
+                    ),
+                );
+                #[cfg(not(target_os = "android"))]
                 ui.label(
                     "Detection only. Live editing and launch are unavailable for this engine.",
                 );
@@ -817,7 +830,7 @@ impl Trainer {
                     metadata(ui, "Plugins", directory.display());
                 }
             }
-        } else if self.game.is_none() {
+        } else if self.game.is_none() && self.message.is_empty() {
             ui.weak("Choose a game executable or its containing folder.");
         }
         if let Some(session) = &self.session {
@@ -1498,11 +1511,15 @@ impl Trainer {
                 #[cfg(not(target_os = "android"))]
                 self.installer.modal(ctx);
                 #[cfg(target_os = "android")]
-                ui.add_space(if self.status_bar_px > 0 {
-                    self.status_bar_px as f32 / ctx.pixels_per_point()
-                } else {
-                    36.0
-                });
+                {
+                    // Insets can arrive after NativeActivity startup and change on rotation.
+                    let (last, height) = &mut self.status_bar;
+                    if last.elapsed() >= std::time::Duration::from_millis(500) {
+                        *height = crate::android_ui::dispatch("statusBarHeight", "", "");
+                        *last = std::time::Instant::now();
+                    }
+                    ui.add_space((*height as f32 / ctx.pixels_per_point()).max(36.0));
+                }
                 self.updater.banner(ui, self.session.is_none() && self.ready());
                 egui::Frame::new().fill(Color32::from_rgb(103, 31, 24)).inner_margin(8).corner_radius(6).show(ui, |ui| {
                     ui.set_width(ui.available_width());
