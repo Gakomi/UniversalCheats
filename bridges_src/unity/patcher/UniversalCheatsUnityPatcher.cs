@@ -14,7 +14,7 @@ namespace UniversalCheats
     // passes on two of its five arguments, so the list stores a garbage pointer
     // and the game crashes later (BepInEx/Il2CppInterop issue 284). BepInEx itself
     // installs the hooks before any plugin loads, so this must be a patcher.
-    [PatcherPluginInfo("io.github.gakomi.universalcheats.patcher", "UniversalCheats Patcher", "0.3.4")]
+    [PatcherPluginInfo("io.github.gakomi.universalcheats.patcher", "UniversalCheats Patcher", "0.3.5")]
     public sealed class Patcher : BasePatcher
     {
         private const string Injection = "Il2CppInterop.Runtime.Injection.";
