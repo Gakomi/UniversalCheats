@@ -32,6 +32,7 @@ pub enum EngineKind {
         csharp: bool,
     },
     WolfRpg,
+    GenericMemory,
 }
 
 impl EngineKind {
@@ -44,6 +45,7 @@ impl EngineKind {
             Self::RpgMaker(Engine::MZ) => "RPG Maker MZ",
             Self::RenPy => "Ren'Py",
             Self::WolfRpg => "WOLF RPG Editor",
+            Self::GenericMemory => "Generic / Memory Trainer",
             Self::Unity(UnityBackend::Mono) => "Unity Mono",
             Self::Unity(UnityBackend::Il2Cpp) => "Unity IL2CPP",
             Self::Unity(UnityBackend::Unknown) => "Unity (unknown backend)",
@@ -79,7 +81,7 @@ impl EngineKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scripts {
     /// Nothing to install. Values are edited in the running game.
-    WolfRpg,
+    Memory,
     Godot,
     Unreal,
     Unity,
@@ -162,6 +164,42 @@ fn executable_file(path: &Path) -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     false
+}
+
+fn memory_executable(path: &Path) -> bool {
+    if path.is_symlink() || !executable_file(path) {
+        return false;
+    }
+    if windows_exe(path) {
+        return true;
+    }
+    let mut magic = [0; 4];
+    cfg!(target_os = "linux")
+        && !path.to_string_lossy().contains(".so.")
+        && !suffix(path, ".so")
+        && fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+        && magic == *b"\x7fELF"
+}
+
+fn fallback(root: &Path, selected: Option<&PathBuf>) -> Result<PathBuf, &'static str> {
+    if let Some(exe) = selected {
+        return memory_executable(exe)
+            .then(|| exe.clone())
+            .ok_or("Select a Windows .exe or executable Linux ELF game.");
+    }
+    let mut files = entries(root).filter(|p| memory_executable(p));
+    let first = files
+        .next()
+        .ok_or("No supported engine or game executable found.")?;
+    if files.next().is_none() {
+        return Ok(first);
+    }
+    let standard = resolve(root, "Game.exe");
+    memory_executable(&standard)
+        .then_some(standard)
+        .ok_or("Multiple executables found. Select the game executable directly.")
 }
 
 fn find_executable(root: &Path) -> Option<PathBuf> {
@@ -521,11 +559,13 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
         let engine = match identify_other(&root) {
             Some(engine) => engine,
             None => {
-                let (engine, exe) = godot(&root, executable.as_ref()).ok_or(if cfg!(target_os="android") {
-                    "No supported engine found. Select a Windows .exe with its game files (RPG Maker, Ren'Py or Godot 3/4)."
-                } else { "No supported engine found." })?;
-                executable = executable.or(exe);
-                engine
+                if let Some((engine, exe)) = godot(&root, executable.as_ref()) {
+                    executable = executable.or(exe);
+                    engine
+                } else {
+                    executable = Some(fallback(&root, executable.as_ref())?);
+                    EngineKind::GenericMemory
+                }
             }
         };
         let scripts = if engine == EngineKind::RenPy {
@@ -535,19 +575,21 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
             EngineKind::Unity(UnityBackend::Mono | UnityBackend::Il2Cpp)
         ) {
             Scripts::Unity
-        } else if engine == EngineKind::WolfRpg {
+        } else if matches!(engine, EngineKind::WolfRpg | EngineKind::GenericMemory) {
             // The editor and settings programs may sit beside the game.
-            if executable.as_ref().is_none_or(|p| {
-                ["editor.exe", "editorpro.exe", "config.exe"]
-                    .iter()
-                    .any(|name| suffix(p, name))
-            }) {
+            if engine == EngineKind::WolfRpg
+                && executable.as_ref().is_none_or(|p| {
+                    ["editor.exe", "editorpro.exe", "config.exe"]
+                        .iter()
+                        .any(|name| suffix(p, name))
+                })
+            {
                 executable = wolf_executable(&root).or(executable);
             }
             if cfg!(target_os = "android") {
                 Scripts::Unavailable
             } else {
-                Scripts::WolfRpg
+                Scripts::Memory
             }
         } else if matches!(engine, EngineKind::Godot { major: 3 | 4, .. }) {
             Scripts::Godot
@@ -609,6 +651,54 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_requires_an_executable_and_checks_nested_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Custom.exe");
+        fs::write(&exe, "MZ").unwrap();
+        for path in [dir.path(), exe.as_path()] {
+            let game = detect(path).unwrap();
+            assert_eq!(game.engine, EngineKind::GenericMemory);
+            assert_eq!(game.scripts, Scripts::Memory);
+            assert!(!game.has_anticheat);
+        }
+        fs::write(dir.path().join("Other.exe"), "MZ").unwrap();
+        assert!(detect(dir.path()).is_err());
+        let nested = dir.path().join("bin/tools");
+        fs::create_dir_all(&nested).unwrap();
+        for marker in [
+            "EasyAntiCheat",
+            "BattlEye",
+            "ACE.dll",
+            "Vanguard",
+            "vgk.sys",
+        ] {
+            fs::write(nested.join(marker), "").unwrap();
+            assert!(detect(&exe).unwrap().has_anticheat);
+            fs::remove_file(nested.join(marker)).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_fallback_skips_scripts_and_shared_libraries() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, header) in [
+            ("launch.sh", "#!/bin/sh"),
+            ("lib.so", "\x7fELF"),
+            ("Custom", "\x7fELF"),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, header).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(detect(&path).is_ok(), name == "Custom");
+        }
+        let game = detect(dir.path()).unwrap();
+        assert_eq!(game.engine, EngineKind::GenericMemory);
+        assert_eq!(game.runtime(), Some(Runtime::Native));
+    }
 
     #[test]
     fn other_engines_need_combined_signatures() {
@@ -717,11 +807,12 @@ mod tests {
             fs::write(&exe, "").unwrap();
             fs::write(root.join("Config.exe"), "").unwrap();
             for path in [&root, &exe, &root.join("Config.exe")] {
-                let game = detect(path);
-                assert_eq!(game.is_ok(), found, "{files:?}");
-                if let Ok(game) = game {
+                let game = detect(path).unwrap();
+                assert_eq!(game.scripts, Scripts::Memory);
+                if !found {
+                    assert_eq!(game.engine, EngineKind::GenericMemory);
+                } else {
                     assert_eq!(game.engine, EngineKind::WolfRpg);
-                    assert_eq!(game.scripts, Scripts::WolfRpg);
                     assert_eq!(game.executable.as_ref(), Some(&exe));
                     #[cfg(target_os = "linux")]
                     assert!(matches!(game.runtime(), Some(Runtime::WineOrProton { .. })));
@@ -752,10 +843,10 @@ mod tests {
         let exe = root.join("Title.exe");
         // Every engine binary contains the magic somewhere.
         fs::write(&exe, b"MZ..GDPC............GDPC........").unwrap();
-        assert!(detect(&root).is_err());
+        assert_eq!(detect(&root).unwrap().engine, EngineKind::GenericMemory);
         // Wwise sound banks also use this extension.
         fs::write(root.join("Title.pck"), b"AKPK............").unwrap();
-        assert!(detect(&root).is_err());
+        assert_eq!(detect(&root).unwrap().engine, EngineKind::GenericMemory);
         let kind = |major, csharp| EngineKind::Godot { major, csharp };
         for major in [3, 4] {
             fs::write(root.join("Title.pck"), pack(major)).unwrap();

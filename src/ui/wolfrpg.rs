@@ -1,6 +1,6 @@
 use super::{
     highlight, lock_button,
-    quick::{self, Quick, WOLF_KINDS as KINDS, command, valid},
+    quick::{self, MEMORY_KINDS as KINDS, Quick, command, valid},
     scan, submit,
 };
 use crate::{
@@ -62,16 +62,10 @@ impl Inspector {
             return;
         }
         let Some(session) = session.filter(|s| s.live()) else {
-            ui.weak("Connect to a WOLF RPG Editor game to search its memory.");
+            ui.weak("Connect to an offline single-player game to search its memory.");
             return;
         };
         let state = &mut *state;
-        ui.add_enabled_ui(state.unity.speed_available, |ui| {
-            super::speed_bar(ui, session, state, message);
-        });
-        if !state.unity.speed_available {
-            ui.weak("WOLF speed requires a Linux launch through Proton-SpeedHack.");
-        }
         state.names = quick.names();
         let (data, locks) = (&state.unity, &mut state.locks);
         let mut send = |locks: &mut Locks, edit| *message = submit(session, locks, edit);
@@ -85,13 +79,22 @@ impl Inspector {
             shown: scan::shown(data.matches, rows.len()),
             searching: data.searching,
         };
-        let kind = KINDS[self.kind].0;
+        let mut live = !data.paused;
+        if ui.checkbox(&mut live, "Live refresh").changed() {
+            send(locks, command("live", "", "", live.to_string()));
+        }
+        let all = (
+            "All",
+            "All (i32 + i64 + f32 + f64)",
+            "Search all four common types",
+        );
+        let (kind, title, _) = KINDS.get(self.kind).copied().unwrap_or(all);
         let types = |ui: &mut Ui| {
             egui::ComboBox::from_id_salt("wolf-kind")
-                .selected_text(KINDS[self.kind].1)
-                .width(105.)
+                .selected_text(title)
+                .width(180.)
                 .show_ui(ui, |ui| {
-                    for (i, (_, title, hint)) in KINDS.iter().enumerate() {
+                    for (i, (_, title, hint)) in KINDS.iter().chain([&all]).enumerate() {
                         ui.selectable_value(&mut self.kind, i, *title)
                             .on_hover_text(*hint);
                     }

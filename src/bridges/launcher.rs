@@ -86,7 +86,7 @@ pub(super) fn command(game: &Game, _options: &LaunchOptions) -> io::Result<Comma
             linux::apply_options(&mut cmd, &_options.text)?;
             if proton {
                 linux::configure_proton(&mut cmd, &game.root)?;
-                if game.engine == crate::detector::EngineKind::WolfRpg {
+                if game.scripts == crate::detector::Scripts::Memory {
                     cmd = linux::in_steam_runtime(cmd, &game.root);
                 }
             }

@@ -28,6 +28,7 @@ Desktop updates replace the running copy in its current directory and relaunch i
 | Unreal Engine 4/5 | Experimental Win64 shipping builds; UE4SS is installed temporarily if missing |
 | Godot (3.x / 4.x) | GDScript and C# games on desktop; no loader needed |
 | WOLF RPG Editor | Value search, edit and lock in the running game on desktop, packed or unpacked; no files are added |
+| Generic / Memory Trainer | Unknown or custom offline Windows games and native Linux ELF games on desktop |
 
 Select the game folder or executable, or choose a detected Steam game. Back up your game and saves first. After an interrupted RPG Maker session, close the game before using **Restore Clean Backup**.
 
@@ -42,7 +43,7 @@ On desktop, **Settings → Speed Toggle (1× ↔ Fast Speed)** lets you choose a
 - **RPG Maker → Party & Gold:** MV/MZ advance game logic independently of rendering and WebAudio. XP/VX/VX Ace adjust the original frame rate and balance logic updates against rendered frames. No special Proton build is needed.
 - **Ren'Py → Store Variables:** Changes dialogue, skip and auto-forward timing, pauses, transitions and animations. Instant text stays instant. The bridge restores the original preferences.
 - **Unity, Unreal and Godot → Speed & TimeScale:** The bridge keeps applying the speed, including after scene changes. This can interfere with games that pause by setting their time scale to zero. Real-time effects and audio can run at their usual speed. **Advanced** retains the older one-time scale and lock controls.
-- **WOLF RPG Editor → Search by Value:** On Linux, select [Proton-SpeedHack](https://github.com/LtSquigs/Proton-SpeedHack) (8.0-5 signal interface) for a direct launch, or wrap its Proton command. UniversalCheats configures the runner automatically. The bar is disabled without a compatible helper, including on Windows and stock Proton. The helper accepts tenths (0.25× rounds to 0.3×); the displayed value is the requested rounded speed. Avoid using the runner's own shortcut during the session.
+- **Generic / Memory Trainer and WOLF RPG Editor:** On Linux, select [Proton-SpeedHack](https://github.com/LtSquigs/Proton-SpeedHack) (8.0-5 signal interface) for a direct launch, or wrap its Proton command. UniversalCheats configures the runner automatically. Speed control requires that helper and is unavailable for attach, Windows, native Linux and stock Proton. The helper accepts tenths (0.25× rounds to 0.3×). Avoid using the runner's own shortcut during the session.
 
 Start with a small increase. High speeds can skip visual details, make input harder to time or cause physics issues. Custom engine scripts may change the result.
 
@@ -117,6 +118,16 @@ Some games draw a number again only when they change it themselves, so the scree
 
 If the trainer stays at **Waiting for game**, the game may have turned off `override.cfg` or use a modified engine. Those games are not supported. On Linux, Windows games need the usual `Z:` drive in their Wine prefix.
 
+## Generic / Memory Trainer (desktop)
+
+The seventh mode is a fallback for **offline single-player games** with no recognized engine. Select a Windows `.exe`, an executable Linux ELF file, or its folder. If several programs are present, choose the actual game binary. Known engines keep their own compatibility checks. Android cannot scan another app's memory.
+
+1. Use **Launch & Connect**, or set the Steam launch option to `"/path/to/universal_cheats" --wrap %command%`. On Linux and Steam Deck this lets the trainer follow the game through Wine or Proton under normal process permissions. For a running game, select its executable and choose **Attach to Running Process**. Linux may deny unrelated processes under `kernel.yama.ptrace_scope`; close the game and use direct launch or the wrapper. Keep system protections enabled. The trainer checks for anti-cheat again before launch or attach.
+2. In **Search by Value**, enter a number and press **First Scan**, or choose **Unknown Initial Value**. Start with **i32** or try **All (i32 + i64 + f32 + f64)**. You can also select **i16** or **u8 / byte**. Change the value in the game and use **Next Scan** to keep exact, increased, decreased, changed or unchanged values.
+3. Narrow the results before editing. Type a replacement and press Enter or **Set**, use **🔒** to hold it, or **☆** to pin it to **★ Quick**. Turning off **Live refresh** pauses periodic updates while locks keep running. Label pins and use **Bind…** after scanning again in a later session. Disconnect leaves the game running.
+
+Back up saves first. An incorrect edit can crash the game or corrupt a save. Only accessible writable regions are searched. Encoded values, unaligned data and games that hand off to a separate launcher may not work. Each type retains up to 5,000,000 exact matches. Unknown scans have a combined 1 GiB snapshot budget; if **All** exceeds it, try a single type or an exact value.
+
 ## WOLF RPG Editor (desktop)
 
 Select `Game.exe` or its folder. Games are recognized by `Data.wolf`, `.wolf` files in `Data/`, a WOLF `Data.pak`, or an unpacked `Data/` with `BasicData/` and `MapData/`. They are Windows programs and run through Wine or Proton on Linux and Steam Deck.
@@ -155,7 +166,7 @@ Tested with the sample game of WOLF RPG Editor 3.739 under Proton, with the Linu
 
 ## Search by Value
 
-On all six engines, when you know a number but not its name:
+In all seven modes, when you know a number but not its name:
 
 1. Open **Search by Value**, enter the number shown in the game, such as `100` or `25.5`, and choose **First Scan**. If the game shows no number, as with a health bar, choose **Unknown Initial Value** to record everything instead.
 2. Change the value in the game, for example by spending money.
@@ -173,7 +184,7 @@ On all six engines, when you know a number but not its name:
 
 Each result shows its current value and its **Previous** value, the one at the last scan. Every scan moves this comparison point, so the next scan compares with the values of that moment. Flags count as 0 and 1, and only a search that starts with **Unknown Initial Value** includes them.
 
-Decimal values match what a game would display: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Unreal, Godot and WOLF RPG the first 500 results are shown. Unity, Unreal and Godot keep up to 50,000 exact matches. An unknown search records up to 500,000 values in Unity and 200,000 in Unreal and Godot. In Unity and Unreal, values inside lists, or in objects that are not active components, are not found. Unknown searches in Unreal skip properties of the engine itself. Some games show a copy of the real value, so an edit may have no effect.
+Generic searches match the exact bytes for each selected type. Other modes match displayed precision: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Unreal, Godot, WOLF RPG and generic games the first 500 results are shown. Unity, Unreal and Godot keep up to 50,000 exact matches. An unknown search records up to 500,000 values in Unity and 200,000 in Unreal and Godot. In Unity and Unreal, values inside lists, or in objects that are not active components, are not found. Unknown searches in Unreal skip properties of the engine itself. Some games show a copy of the real value, so an edit may have no effect.
 
 ## ★ Quick tab
 
@@ -188,13 +199,13 @@ To pin a value without searching for it, use **Add**:
 | Unity | `Class.field` or `Object/Class.field`, such as `PlayerStats.hp` or `Player/PlayerStats.hp`, or a PlayerPrefs key |
 | Unreal | `Class.Property`, such as `BP_Hero_C.Health` |
 | Godot | `Node.variable`, such as `Global.gold` or `Player.stats["vit"]` |
-| WOLF RPG Editor | A name and a type. Choose **Bind…** beside a search result to connect it |
+| Generic / Memory Trainer and WOLF RPG Editor | A name and a type. Choose **Bind…** beside a search result to connect it |
 
 The list is saved for each game with names and locks in `~/.config/UniversalCheats/quick_lists/` (`%APPDATA%\UniversalCheats\quick_lists\` on Windows). At the next launch the tab opens by itself, and **locked values are held again as soon as they exist in the game**. This also applies to a new game, so remove locks you no longer want.
 
 - Unity, Unreal and Godot values are found again by their path, also after a scene change. Values whose object does not exist yet show **Not in the game right now**. If several objects have the same path, add ` [2]` for the second one, and so on. Their order can differ between sessions.
 - After a game update, a renamed value is no longer found. Remove it and pin the new one.
-- For WOLF RPG Editor, only names and types are saved, never addresses or locks.
+- For Generic / Memory Trainer and WOLF RPG Editor, only names and types are saved, never addresses or locks.
 - A Steam game is recognized by its AppID, any other game by its folder. Moving such a folder starts a new list.
 
 ## Ren'Py
@@ -210,16 +221,16 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
 
 ## Features
 
-- **Steam AppID launcher:** Reads `libraryfolders.vdf` and `appmanifest_*.acf` to list all six engine families under **Detected Steam Games**. For eligible offline RPG Maker, Ren'Py and Godot games, **Launch via Steam for Achievements** uses the Steam client or a `steam://rungameid/<appid>` URL. Keep Steam in offline mode during play.
+- **Steam AppID launcher:** Reads `libraryfolders.vdf` and `appmanifest_*.acf` to list detected games under **Detected Steam Games**. For eligible offline RPG Maker, Ren'Py and Godot games, **Launch via Steam for Achievements** uses the Steam client or a `steam://rungameid/<appid>` URL. Keep Steam in offline mode during play.
 - **Direct Wine/Proton & native launch:** Standalone / non-Steam games (or Steam games with the checkbox unchecked) can be launched directly with runner selection and custom launch options (including `SPEEDHACK_SPEED=...` presets on SpeedHack-enabled Proton builds).
-- **Reversible temporary bridges:** For every engine except WOLF RPG Editor, injects a local bridge plugin/script before launching and restores original game files automatically when the game exits or you disconnect.
+- **Reversible temporary bridges:** Script-based modes restore original game files when the game exits or you disconnect. Generic and WOLF memory searches add no game files.
 - **Toggleable overlay & controller support:**
   - Automatically hides the trainer window when the game connects so the game keeps fullscreen focus.
   - Toggle the overlay with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers. These are defaults; see [Custom overlay shortcuts](#custom-overlay-shortcuts).
   - Navigate the UI with a controller (D-pad Up/Down to cycle controls, Left/Right to adjust values, A/Start to activate, B to cancel, Y for backspace, X for the built-in on-screen keyboard, triggers for Arrow Up/Down, bumpers to scroll).
-- **★ Quick tab:** Pin, name and lock favorite values on all six engines. The list is saved for each game. See [★ Quick tab](#-quick-tab).
-- **Value Lock (`🔒`):** Hold any editable value in place on all six engines. See [Value Lock](#value-lock-).
-- **Search by Value:** Exact, increased, decreased, changed and unchanged scans on all six engines, also without a starting number. See [Search by Value](#search-by-value).
+- **★ Quick tab:** Pin, name and lock favorite values in all seven modes. The list is saved for each game. See [★ Quick tab](#-quick-tab).
+- **Value Lock (`🔒`):** Hold editable values in place in all seven modes. See [Value Lock](#value-lock-).
+- **Search by Value:** Exact, increased, decreased, changed and unchanged scans in all seven modes, also without a starting number. See [Search by Value](#search-by-value).
 - **Search, CJK fonts & offline translation:**
   - Per-tab case-insensitive search by name, translation or value (including `#42` exact ID match, `=500` exact value match and **Hide Empty / Unnamed**).
   - Automatic system/bundled CJK font rendering (GNU Unifont fallback).
@@ -253,15 +264,15 @@ Choose **🔒** beside a value to hold it at its current amount. Locked rows are
 | Unity | Time scale, PlayerPrefs, inspected fields, search results and pinned values |
 | Unreal | Time dilation, globals, inspected properties, search results and pinned values |
 | Godot | Time scale, autoload values, node properties, values inside them, search results and pinned values |
-| WOLF RPG Editor | Search results and pinned values |
+| Generic / Memory Trainer and WOLF RPG Editor | Search results and pinned values |
 
-The bridge restores locked values inside the game's own loop. For WOLF RPG Editor the trainer does it from outside: it checks four times per second and writes only if a value has changed. The trainer also checks each snapshot and sends the lock again if a value has changed. The game can still use a different value briefly between checks.
+The bridge restores locked values inside the game's own loop. For generic and WOLF games the trainer checks four times per second and writes only if a value has changed. The game can still use a different value briefly between checks.
 
-- Locks clear when you disconnect, the game exits or you select another game. The last value stays in the game and may be saved. Locks of values in the [★ Quick tab](#-quick-tab) return at the next launch, except in WOLF RPG Editor.
+- Locks clear when you disconnect, the game exits or you select another game. The last value stays in the game and may be saved. Locks of values in the [★ Quick tab](#-quick-tab) return at the next launch, except in generic and WOLF games.
 - An actor's level and EXP depend on each other, so locking one releases the other.
 - The game's own limits still apply. HP locked above the maximum stays at the maximum.
 - Unity, Unreal and Godot locks belong to one object. If a scene change destroys it, lock the new object instead. Pinned values are found again by their path.
-- WOLF RPG Editor locks belong to a memory address. Remove them before loading a save or returning to the title screen, because the game may then use that memory for something else.
+- Generic and WOLF locks belong to a memory address. Remove them before loading a save or returning to the title screen, because the game may then use that memory for something else.
 - Locking story flags or switches can block progress. Unlock them if an event stops advancing.
 
 ## Android (ARM64, Android 11+)
@@ -319,7 +330,7 @@ cargo build --release --locked
 3. Click **Add Selected Programs**.
 4. Launch **UniversalCheats** from your Steam Library.
 5. Pick a game from **Detected Steam Games** or use **Select Game** / **Select Folder**.
-6. Click **Launch & Connect**. RPG Maker and Ren'Py can use **Launch via Steam for Achievements**. For Unity, Unreal and, on Linux, WOLF RPG Editor, use direct launch or the Steam wrapper described above.
+6. Click **Launch & Connect**. RPG Maker and Ren'Py can use **Launch via Steam for Achievements**. Use direct launch or the Steam wrapper for Unity and Unreal, and for generic and WOLF games on Linux.
 7. Once the game connects, the trainer hides automatically. Press **`PageUp`** (or **`View/Select + A`**), or the shortcut chosen in **Settings**, to toggle the overlay on top of the game.
 
 ### Steam Deck (Gaming Mode)

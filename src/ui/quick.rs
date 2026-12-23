@@ -24,12 +24,14 @@ const BATCH: usize = 16;
 const SAVE_DELAY: Duration = Duration::from_millis(500);
 const PREFS: &str = "PlayerPrefs/";
 
-pub(super) const WOLF_KINDS: [(&str, &str, &str); 5] = [
+pub(super) const MEMORY_KINDS: [(&str, &str, &str); 7] = [
     ("Int", "i32", "Whole number. Used by WOLF RPG variables."),
     ("Long", "i64", "Large whole number"),
     ("Float", "f32", "Decimal number"),
     ("Double", "f64", "Precise decimal number"),
     ("Tagged", "i32 · 2n+1", "Whole number stored as 2n+1"),
+    ("Short", "i16", "Signed 16-bit integer"),
+    ("Byte", "u8 / byte", "Unsigned byte, 0 to 255"),
 ];
 
 pub(super) fn command(action: &str, id: &str, kind: &str, value: String) -> Edit {
@@ -43,6 +45,7 @@ pub(super) fn command(action: &str, id: &str, kind: &str, value: String) -> Edit
 
 pub(super) fn valid(kind: &str, value: &str) -> bool {
     match kind {
+        "All" => MEMORY_KINDS[..4].iter().any(|(k, _, _)| valid(k, value)),
         "Int" => value.parse::<i32>().is_ok(),
         // Stored as 2n + 1 in 32 bits.
         "Tagged" => value
@@ -266,13 +269,15 @@ fn forms(engine: EngineKind) -> &'static [(&'static str, &'static str)] {
         ],
         EngineKind::Unreal => &[("Property", "BP_Hero_C.Health")],
         EngineKind::Godot { .. } => &[("Value", "Global.gold or Player.stats[\"vit\"]")],
-        // One for each of `WOLF_KINDS`, which name the value type.
-        EngineKind::WolfRpg => &[
+        // Same order as MEMORY_KINDS. All is a search, never a saved type.
+        EngineKind::WolfRpg | EngineKind::GenericMemory => &[
             ("i32", ""),
             ("i64", ""),
             ("f32", ""),
             ("f64", ""),
             ("i32 · 2n+1", ""),
+            ("i16", ""),
+            ("u8 / byte", ""),
         ],
     }
 }
@@ -301,7 +306,9 @@ fn typed_key(engine: EngineKind, form: usize, text: &str) -> Result<LockKey, &'s
             }
             LockKey::Store(name.into())
         }
-        EngineKind::WolfRpg => LockKey::Unity(MATCH.into(), String::new()),
+        EngineKind::WolfRpg | EngineKind::GenericMemory => {
+            LockKey::Unity(MATCH.into(), String::new())
+        }
         EngineKind::Unity(_) if form == 1 => {
             if text.is_empty() {
                 return Err("Enter the key of a saved preference.");
@@ -433,6 +440,9 @@ impl Quick {
         let Some(session) = session else { return };
         self.remember_locks(state);
         if !session.live() {
+            if self.following && self.engine == Some(EngineKind::GenericMemory) {
+                self.end_session();
+            }
             self.following = false;
             self.outbox.clear();
             return;
@@ -552,7 +562,10 @@ impl Quick {
                 locks.insert(to.clone(), command(action, id, &kind, value));
             }
         };
-        if self.engine == Some(EngineKind::WolfRpg) {
+        if matches!(
+            self.engine,
+            Some(EngineKind::WolfRpg | EngineKind::GenericMemory)
+        ) {
             let position = self.position(&own);
             if star(ui, position.is_some()) {
                 if let Some(index) = position {
@@ -693,7 +706,7 @@ impl Quick {
         }
         let live = session.filter(|s| s.live());
         ui.weak(match (engine, live) {
-            (EngineKind::WolfRpg, _) => "Addresses change at every start, so only names and types are saved. Scan for the value, then choose Bind… next to the result.",
+            (EngineKind::WolfRpg | EngineKind::GenericMemory, _) => "Addresses change at every start, so only names and types are saved. Scan for the value, then choose Bind… next to the result.",
             (_, None) => "Saved for this game. Values appear once it is connected, and locked ones are held again.",
             _ => "Saved for this game, including names and locks.",
         });
@@ -863,7 +876,7 @@ impl Quick {
         };
         let mut entry = QuickEntry::new(key);
         if entry.is_address() {
-            entry.kind = WOLF_KINDS[self.form.kind].0.into();
+            entry.kind = MEMORY_KINDS[self.form.kind].0.into();
         } else if self.position(&entry.key).is_some() {
             self.note = "This value is already in the list.".into();
             return;
@@ -939,7 +952,7 @@ fn wolf_name(entry: &QuickEntry) -> String {
 }
 
 pub(super) fn kind_label(kind: &str) -> &str {
-    WOLF_KINDS
+    MEMORY_KINDS
         .iter()
         .find(|k| k.0 == kind)
         .map_or(kind, |k| k.1)
@@ -1100,5 +1113,7 @@ fn values_can_be_added_by_name() {
     ] {
         assert_eq!(typed_key(engine, form, text).ok(), key, "{engine:?} {text}");
     }
-    assert_eq!(forms(EngineKind::WolfRpg).len(), WOLF_KINDS.len());
+    for engine in [EngineKind::WolfRpg, EngineKind::GenericMemory] {
+        assert_eq!(forms(engine).len(), MEMORY_KINDS.len());
+    }
 }

@@ -1,3 +1,5 @@
+#[cfg(not(target_os = "android"))]
+mod generic_memory;
 mod godot;
 mod injector;
 mod launcher;
@@ -22,6 +24,8 @@ use crate::{
     detector::{self, EngineKind, Game},
     state::SharedState,
 };
+#[cfg(target_os = "linux")]
+pub use generic_memory::{end_strays, strays};
 pub use launcher::LaunchOptions;
 #[cfg(target_os = "linux")]
 pub use launcher::{Runner, proton_scripts};
@@ -29,8 +33,6 @@ pub use recovery::{has_backup, restore_backup};
 pub use session::{Edit, Session};
 use std::io;
 pub use wolf_labels::{DatabaseLabel, database_labels};
-#[cfg(target_os = "linux")]
-pub use wolfrpg::{end_strays, strays};
 
 /// The loader a Unity or Unreal launch will install, if any is missing.
 pub fn runtime_plan(game: &Game) -> io::Result<Option<&'static Runtime>> {
@@ -61,8 +63,10 @@ fn bridge_for(engine: EngineKind) -> Option<&'static dyn Bridge> {
         EngineKind::Unity(_) => Some(&unity::Unity),
         #[cfg(not(target_os = "android"))]
         EngineKind::WolfRpg => Some(&wolfrpg::WolfRpg),
+        #[cfg(not(target_os = "android"))]
+        EngineKind::GenericMemory => Some(&generic_memory::GenericMemory),
         #[cfg(target_os = "android")]
-        EngineKind::WolfRpg => None,
+        EngineKind::WolfRpg | EngineKind::GenericMemory => None,
     }
 }
 
@@ -72,6 +76,17 @@ pub fn launch_and_connect(
     state: SharedState,
     options: &LaunchOptions,
 ) -> io::Result<Session> {
+    check_game(game)?;
+    let bridge = bridge_for(game.engine).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Detection only: no bridge available for this engine.",
+        )
+    })?;
+    bridge.connect(game, state, options)
+}
+
+fn check_game(game: &Game) -> io::Result<()> {
     if game.has_anticheat
         || detector::scan_anticheat(&game.root).map_err(|e| {
             io::Error::other(format!("Launch blocked: incomplete anti-cheat scan: {e}"))
@@ -82,13 +97,30 @@ pub fn launch_and_connect(
             detector::BLOCKED,
         ));
     }
-    let bridge = bridge_for(game.engine).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Detection only: no bridge available for this engine.",
-        )
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn attach(game: &Game, state: SharedState) -> io::Result<Session> {
+    check_game(game)?;
+    if game.engine != EngineKind::GenericMemory {
+        return Err(io::Error::other(
+            "Attach requires a Generic / Memory Trainer game.",
+        ));
+    }
+    let exe = game
+        .executable
+        .as_deref()
+        .ok_or_else(|| io::Error::other("Choose a game executable."))?;
+    let process = generic_memory::find(
+        &mut sysinfo::System::new(),
+        exe,
+        generic_memory::Scope::Attach,
+    )?
+    .ok_or_else(|| {
+        io::Error::other("No running copy of the selected game. Use Launch & Connect.")
     })?;
-    bridge.connect(game, state, options)
+    session::attach(process, exe, state)
 }
 
 #[cfg(test)]

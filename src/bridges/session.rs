@@ -237,7 +237,7 @@ impl Drop for Session {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
     #[cfg(not(target_os = "android"))]
-    WolfRpg,
+    Memory,
     Godot,
     Unreal,
     Unity,
@@ -313,11 +313,12 @@ pub(super) fn launch_and_connect(
         }
         Mode::Godot => Installation::Files(godot::install(game, &path)?),
         #[cfg(not(target_os = "android"))]
-        Mode::WolfRpg => {
+        Mode::Memory => {
             #[cfg(target_os = "linux")]
             {
-                super::wolfrpg::adopt_descendants()?;
-                super::wolfrpg::configure_speed(
+                super::generic_memory::adopt_descendants()?;
+                command.env("UNIVERSALCHEATS_GAME", &path);
+                super::generic_memory::configure_speed(
                     &mut command,
                     &path,
                     options.settings.lock().unwrap().fast_speed(),
@@ -369,7 +370,7 @@ pub(super) fn launch_and_connect(
         let relaunches = options.steam_id.is_some()
             || matches!(
                 mode,
-                Mode::Unity | Mode::Unreal | Mode::Godot | Mode::WolfRpg
+                Mode::Unity | Mode::Unreal | Mode::Godot | Mode::Memory
             )
             || game.root.join("steam_appid.txt").is_file()
             || crate::steam::installed(&game.root).is_some();
@@ -399,9 +400,11 @@ pub(super) fn launch_and_connect(
     });
     let settings = options.settings.clone();
     #[cfg(not(target_os = "android"))]
-    let memory = (mode == Mode::WolfRpg)
+    let memory = (mode == Mode::Memory)
         .then(|| game.executable.clone())
         .flatten();
+    #[cfg(not(target_os = "android"))]
+    let generic = game.engine == crate::detector::EngineKind::GenericMemory;
     #[cfg(not(target_os = "android"))]
     let connection = status.clone();
     let worker = thread::Builder::new()
@@ -436,7 +439,7 @@ pub(super) fn launch_and_connect(
                     result = async {
                         #[cfg(not(target_os = "android"))]
                         if let Some(exe) = memory {
-                            return serve_memory(&exe, &state, &tx, &speed_token).await;
+                            return serve_memory(&exe, &state, &tx, &speed_token, generic.then_some(path.as_str())).await;
                         }
                         match files {
                             // The bound port still keeps other sessions out.
@@ -460,30 +463,87 @@ pub(super) fn launch_and_connect(
 }
 
 #[cfg(not(target_os = "android"))]
+pub(super) fn attach(
+    process: super::generic_memory::Process,
+    exe: &std::path::Path,
+    state: SharedState,
+) -> io::Result<Session> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let guard = std::net::TcpListener::bind(("127.0.0.1", rgss::PORT))?;
+    let (stop, stopped) = oneshot::channel();
+    let (tx, status) = watch::channel(Status {
+        connected: false,
+        toggle: false,
+        text: "Attaching…".into(),
+        edits: None,
+    });
+    *state.lock().unwrap() = GameState::default();
+    let worker = thread::Builder::new()
+        .name("attached-game".into())
+        .spawn(move || {
+            let _guard = guard;
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = stopped => Ok("Disconnected. The game can keep running.".into()),
+                    _ = memory_exchange(process, &state, &tx, "", false) => Ok("Game exited.".into()),
+                }
+            })
+        })?;
+    Ok(Session {
+        launch_details: format!("Attached to {}", exe.display()),
+        status,
+        stop: Some(stop),
+        worker: Some(worker),
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+async fn memory_exchange(
+    process: super::generic_memory::Process,
+    state: &SharedState,
+    status: &watch::Sender<Status>,
+    token: &str,
+    wolf: bool,
+) {
+    use tokio_util::codec::{Framed, LinesCodec};
+    let (session, side) = tokio::io::duplex(1024 * 1024);
+    tokio::join!(
+        super::generic_memory::run(process, side, token, wolf),
+        exchange(Framed::new(session, LinesCodec::new()), state, status, None),
+    );
+}
+
+#[cfg(not(target_os = "android"))]
 async fn serve_memory(
     exe: &std::path::Path,
     state: &SharedState,
     status: &watch::Sender<Status>,
     token: &str,
+    launch: Option<&str>,
 ) -> io::Result<String> {
-    use super::wolfrpg;
     use std::time::Instant;
-    use tokio_util::codec::{Framed, LinesCodec};
     let mut processes = sysinfo::System::new();
     let mut ended: Option<Instant> = None;
     loop {
-        match wolfrpg::find(&mut processes, exe) {
+        use super::generic_memory::Scope;
+        match super::generic_memory::find(
+            &mut processes,
+            exe,
+            launch.map_or(Scope::Wolf, Scope::Launch),
+        ) {
             Ok(Some(process)) => {
                 let start = Instant::now();
-                let (session, side) = tokio::io::duplex(1024 * 1024);
-                // The engine closes its side when the game exits.
-                tokio::join!(
-                    wolfrpg::run(process, side, token),
-                    exchange(Framed::new(session, LinesCodec::new()), state, status, None),
-                );
+                memory_exchange(process, state, status, token, launch.is_none()).await;
+                // Addresses, pins and locks must never migrate to a successor.
+                if launch.is_some() {
+                    *state.lock().unwrap() = GameState::default();
+                }
                 // One that ends right away was a launcher or is starting again.
                 // Then the monitor decides, which waits longer.
-                ended = (start.elapsed() >= Duration::from_secs(5)).then(Instant::now);
+                ended = (launch.is_some() || start.elapsed() >= Duration::from_secs(5))
+                    .then(Instant::now);
             }
             // Only the game counts. Wine's own programs may stay a while.
             Ok(None) if ended.is_some_and(|at| at.elapsed() >= Duration::from_secs(1)) => {

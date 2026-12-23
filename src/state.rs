@@ -20,7 +20,7 @@ pub enum ActorField {
 
 /// Bridge action for values followed by name. See `QuickEntry`.
 pub const PATH: &str = "path";
-/// Bridge action for search results, which are the only WOLF RPG values.
+/// Bridge action for search results, including desktop memory searches.
 pub const MATCH: &str = "match";
 
 /// Identifies one editable value, independent of what it is set to.
@@ -63,13 +63,13 @@ fn same(a: &Value, b: &Value) -> bool {
 
 /// A value pinned to the Quick tab. Unity, Unreal and Godot values are keyed by
 /// a path such as `Player/PlayerStats.hp`, which the bridge looks up again after
-/// a restart. WOLF RPG addresses change every time, so only `kind` is saved.
+/// a restart. Process addresses change every time, so only `kind` is saved.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuickEntry {
     pub key: LockKey,
     #[serde(default)]
     pub label: String,
-    /// Type of a WOLF RPG value. Empty for all others.
+    /// Type of a process memory value. Empty for other engines.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
     /// The locked value, held again in the next session.
@@ -191,6 +191,9 @@ pub struct UnityRow {
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct UnityState {
+    /// Pausing periodic snapshots does not suspend background value locks.
+    #[serde(default)]
+    pub paused: bool,
     #[serde(default)]
     pub speed_available: bool,
     pub scale: f32,

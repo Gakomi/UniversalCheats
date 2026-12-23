@@ -12,7 +12,7 @@ impl Client {
         let exe = std::env::current_exe().unwrap();
         let process = Process::open(std::process::id(), &exe).unwrap();
         let (client, side) = tokio::io::duplex(1024 * 1024);
-        tokio::spawn(run(process, side, ""));
+        tokio::spawn(run(process, side, "", false));
         Self {
             lines: Framed::new(client, LinesCodec::new()),
             state: Value::Null,
@@ -56,6 +56,214 @@ impl Client {
 
 fn row<'a>(state: &'a Value, id: &str) -> Option<&'a Value> {
     state["rows"].as_array()?.iter().find(|r| r["id"] == id)
+}
+
+#[test]
+fn narrow_types_and_combined_scans_preserve_width_and_baselines() {
+    let exe = std::env::current_exe().unwrap();
+    let mut engine = Engine::new(Process::open(std::process::id(), &exe).unwrap(), false);
+    // Restrict each scan to the fixture, including non-four-byte offsets.
+    let mut data = Box::new([0u64; 32]);
+    let base = data.as_mut_ptr() as u64;
+    let finish = |e: &mut Engine| {
+        while e.searching() {
+            e.step();
+        }
+    };
+    for (name, offset, first, next, invalid) in [
+        ("Byte", 65, "218", "211", "256"),
+        ("Short", 130, "-30000", "-30001", "-32769"),
+    ] {
+        let kind = Kind::named(name).unwrap();
+        let slot = Slot {
+            address: base + offset,
+            kind,
+        };
+        assert!(kind.encode(invalid).is_none());
+        assert!(engine.write(slot, kind.encode(first).unwrap()));
+        for query in [first, ""] {
+            engine.first(name, query).unwrap();
+            engine.searches[0].scan.as_mut().unwrap().source =
+                Source::Regions(std::iter::once(base..base + 256).collect());
+            finish(&mut engine);
+            assert!(engine.write(slot, kind.encode(next).unwrap()));
+            engine.next("decreased", "");
+            finish(&mut engine);
+            assert_eq!(engine.searches[0].matches.addresses, [slot.address]);
+            assert!(engine.write(slot, kind.encode(first).unwrap()));
+        }
+        let bytes = engine
+            .process
+            .read(slot.address - 1, &mut engine.buffer[..kind.size() + 2]);
+        assert_eq!(bytes, kind.size() + 2);
+        assert_eq!((engine.buffer[0], engine.buffer[bytes - 1]), (0, 0));
+    }
+    for (i, (kind, _)) in Kind::ALL[..4].iter().enumerate() {
+        data[i] = u64::from_le_bytes(kind.encode("43210").unwrap());
+    }
+    for query in ["43210", ""] {
+        engine.first("All", query).unwrap();
+        assert_eq!(engine.searches.len(), 4);
+        for s in &mut engine.searches {
+            s.scan.as_mut().unwrap().source =
+                Source::Regions(std::iter::once(base..base + 256).collect());
+        }
+        finish(&mut engine);
+        engine.next("exact", "43210");
+        finish(&mut engine);
+        let snapshot: Value = serde_json::from_str(&engine.snapshot()).unwrap();
+        for (i, (kind, _)) in Kind::ALL[..4].iter().enumerate() {
+            let slot = Slot {
+                address: base + 8 * i as u64,
+                kind: *kind,
+            };
+            assert_eq!(
+                row(&snapshot["unity"], &slot.id()).unwrap()["value"],
+                "43210"
+            );
+        }
+    }
+    std::hint::black_box(data);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn offline_game_launch_attach_and_exit() {
+    use crate::bridges::{attach, launch_and_connect};
+    let _guard = crate::bridges::tests::PORT_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("TestGame");
+    std::fs::copy("/bin/sleep", &exe).unwrap();
+    let game = crate::detector::detect(&exe).unwrap();
+    let state = SharedState::default();
+    let marker = dir.path().join("BattlEye");
+    std::fs::write(&marker, "").unwrap();
+    assert_eq!(
+        attach(&game, state.clone()).err().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        launch_and_connect(&game, state.clone(), &Default::default())
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    std::fs::remove_file(marker).unwrap();
+    let wait = |session: &Session, check: fn(&Session) -> bool| {
+        let start = Instant::now();
+        while !check(session) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{}",
+                session.status()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let mut child = std::process::Command::new(&exe).arg("20").spawn().unwrap();
+    let mut attached = attach(&game, state.clone()).unwrap();
+    wait(&attached, Session::live);
+    attached.disconnect().unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(attach(&game, state.clone()).is_err());
+    let options = LaunchOptions {
+        text: "%command% 2".into(),
+        ..Default::default()
+    };
+    let mut session = launch_and_connect(&game, state, &options).unwrap();
+    wait(&session, Session::live);
+    wait(&session, Session::finished);
+    assert_eq!(session.disconnect().unwrap(), "Game exited.");
+
+    // A wrapper can hand off to a differently named game inside the same tree.
+    let child = dir.path().join("ChildGame");
+    std::fs::copy(&exe, &child).unwrap();
+    let options = LaunchOptions {
+        wrapped: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "exec \"$1\" 2".into(),
+            exe.into_os_string(),
+            child.into_os_string(),
+        ],
+        ..Default::default()
+    };
+    let mut session = launch_and_connect(&game, SharedState::default(), &options).unwrap();
+    wait(&session, Session::live);
+    wait(&session, Session::finished);
+    assert_eq!(session.disconnect().unwrap(), "Game exited.");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Wine and x86_64-w64-mingw32-gcc"]
+fn wine_memory_game() {
+    let _guard = crate::bridges::tests::PORT_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("Offline Game.exe");
+    let source = dir.path().join("fixture.c");
+    std::fs::write(
+        &source,
+        r#"
+        #include <windows.h>
+        volatile int score = 135792468;
+        int main(void) {
+            for (int i=0; i<600; i++) {
+                if (score == 864297531) return 0;
+                Sleep(100);
+            }
+            return 1;
+        }
+    "#,
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("x86_64-w64-mingw32-gcc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let game = crate::detector::detect(&exe).unwrap();
+    let state = SharedState::default();
+    let options = LaunchOptions {
+        wrapped: vec!["wine".into(), exe.into_os_string()],
+        ..Default::default()
+    };
+    let mut session = crate::bridges::launch_and_connect(&game, state.clone(), &options).unwrap();
+    let start = Instant::now();
+    let wait = |done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(start.elapsed().as_secs() < 55, "{}", session.status());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    wait(&|| session.live());
+    let send = |action: &str, id: String, value: &str| {
+        session
+            .send(crate::bridges::Edit::Unity {
+                action: action.into(),
+                id,
+                kind: "Int".into(),
+                value: value.into(),
+            })
+            .unwrap()
+    };
+    send("find", String::new(), "135792468");
+    wait(&|| !state.lock().unwrap().unity.rows.is_empty());
+    let id = {
+        let data = &state.lock().unwrap().unity;
+        assert_eq!(data.rows.len(), 1);
+        data.rows[0].id.clone()
+    };
+    send("match", id, "864297531");
+    wait(&|| session.finished());
+    assert_eq!(session.disconnect().unwrap(), "Game exited.");
 }
 
 #[tokio::test]
@@ -179,7 +387,7 @@ async fn scans_edits_and_locks_every_type() {
 #[test]
 fn values_across_chunks_are_found_once() {
     let exe = std::env::current_exe().unwrap();
-    let mut engine = Engine::new(Process::open(std::process::id(), &exe).unwrap());
+    let mut engine = Engine::new(Process::open(std::process::id(), &exe).unwrap(), false);
     let value = 0x1122_3344_5566_7788_i64;
     // Every third word starts a value, so some cross each chunk border.
     let words = 3 * CHUNK / 4 / 3 * 3;
@@ -196,38 +404,40 @@ fn values_across_chunks_are_found_once() {
         found.copied().collect()
     };
     let finish = |engine: &mut Engine| {
-        while engine.scan.is_some() {
+        while engine.searching() {
             engine.step();
         }
     };
-    engine.first(Kind::Long, &value.to_string()).unwrap();
+    engine.first("Long", &value.to_string()).unwrap();
     finish(&mut engine);
-    assert_eq!(inside(&engine.matches.addresses), expected);
+    assert_eq!(inside(&engine.searches[0].matches.addresses), expected);
     engine.next("exact", &value.to_string());
     finish(&mut engine);
-    assert_eq!(inside(&engine.matches.addresses), expected);
+    assert_eq!(inside(&engine.searches[0].matches.addresses), expected);
 
     // The same from a copy, where `Unchanged` keeps too much for a list.
     let ballast = vec![1u32; MAX_MATCHES + MAX_MATCHES / 4];
-    engine.first(Kind::Long, "").unwrap();
+    engine.first("Long", "").unwrap();
     finish(&mut engine);
     engine.next("unchanged", "");
     finish(&mut engine);
-    assert!(!engine.blocks.is_empty() && engine.matches.addresses.is_empty());
+    assert!(
+        !engine.searches[0].blocks.is_empty() && engine.searches[0].matches.addresses.is_empty()
+    );
     for three in memory.as_chunks_mut::<3>().0 {
         // SAFETY: plain write that the compiler must not drop.
         unsafe { (&raw mut three[0]).write_volatile(value as u32 + 1) };
     }
     engine.next("increased", "");
     finish(&mut engine);
-    let changed = inside(&engine.matches.addresses);
+    let changed = inside(&engine.searches[0].matches.addresses);
     assert!(expected.iter().all(|a| changed.binary_search(a).is_ok()));
-    let position = engine
+    let position = engine.searches[0]
         .matches
         .addresses
         .binary_search(&expected[7])
         .unwrap();
-    let now = &engine.matches.bytes[position * 8..][..8];
+    let now = &engine.searches[0].matches.bytes[position * 8..][..8];
     assert_eq!(now, (value + 1).to_le_bytes());
     std::hint::black_box((&memory, &ballast));
 }
@@ -240,9 +450,11 @@ fn decimals_match_what_games_display() {
         ("25.5", 25.52, true),
         ("25.5", 25.6, false),
     ] {
-        let target = Kind::Double.target(text).unwrap();
+        let target = Kind::Double.target(text, true).unwrap();
         let bytes = f64::to_le_bytes(value);
         assert_eq!(Kind::Double.passes(&bytes, &[], &target), found, "{text}");
+        let exact = Kind::Double.target(text, false).unwrap();
+        assert!(!Kind::Double.passes(&bytes, &[], &exact));
     }
     // An even number is not a tagged integer.
     assert_eq!(Kind::Tagged.show(&200i32.to_le_bytes()), None);

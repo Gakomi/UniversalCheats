@@ -373,11 +373,17 @@ impl Trainer {
     #[cfg(not(target_os = "android"))]
     fn launch_wrapped(&mut self, args: Vec<std::ffi::OsString>) -> Result<(), String> {
         // Steam can prepend a runtime and Proton to the game's executable.
-        let game = args
-            .iter()
-            .map(std::path::Path::new)
-            .filter(|p| p.is_file())
-            .find_map(|p| detector::detect(p).ok())
+        let candidates = || {
+            args.iter()
+                .map(std::path::Path::new)
+                .filter(|p| p.is_file())
+        };
+        // Steam prepends ELF helpers to Proton and native launch commands.
+        let game = candidates()
+            .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+            .map(detector::detect)
+            .transpose()?
+            .or_else(|| candidates().rev().find_map(|p| detector::detect(p).ok()))
             .ok_or("No supported game executable in --wrap command.")?;
         let options = bridges::LaunchOptions {
             wrapped: args,
@@ -388,7 +394,7 @@ impl Trainer {
         self.quick = Quick::new(&game);
         #[cfg(target_os = "linux")]
         {
-            self.stray = needs_wrapper(&game.scripts) && !bridges::strays(&game).is_empty();
+            self.stray = game.engine == EngineKind::WolfRpg && !bridges::strays(&game).is_empty();
         }
         let game = self.game.insert(game);
         self.session = Some(
@@ -410,7 +416,16 @@ impl Trainer {
         {
             self.handle_speed_toggle();
             if self.session.as_ref().is_some_and(Session::finished) {
+                let restore = self
+                    .game
+                    .as_ref()
+                    .is_some_and(|g| g.engine == EngineKind::GenericMemory);
                 self.disconnect();
+                if restore {
+                    self.overlay =
+                        crate::overlay::Overlay::new(false, self.options.settings.clone());
+                    return true;
+                }
                 return false;
             }
             std::thread::sleep(std::time::Duration::from_millis(33));
@@ -598,7 +613,7 @@ impl Trainer {
                     Scripts::Plugins { .. } | Scripts::Html(_) => true,
                     Scripts::Rgss(path) => path.is_file(),
                     Scripts::RenPy(dir) => dir.is_dir(),
-                    Scripts::Godot | Scripts::WolfRpg => true,
+                    Scripts::Godot | Scripts::Memory => true,
                     Scripts::Unity | Scripts::Unreal => self.unity.problem.is_none(),
                     Scripts::Packed(_) | Scripts::Unavailable => false,
                 }
@@ -635,6 +650,28 @@ impl Trainer {
                 #[cfg(not(target_os = "android"))]
                 self.launch();
             }
+            #[cfg(not(target_os = "android"))]
+            if idle
+                && let Some(game) = self
+                    .game
+                    .as_ref()
+                    .filter(|g| g.engine == EngineKind::GenericMemory)
+                && ui
+                    .add_enabled(
+                        ready && self.ready(),
+                        egui::Button::new("Attach to Running Process"),
+                    )
+                    .on_hover_text("Attach only to a running copy of this offline game.")
+                    .clicked()
+            {
+                match bridges::attach(game, self.state.clone()) {
+                    Ok(session) => {
+                        self.session = Some(session);
+                        self.message.clear();
+                    }
+                    Err(e) => self.message = e.to_string(),
+                }
+            }
         });
         #[cfg(target_os = "android")]
         if self.session.is_none() && self.mobile.flow(ui.ctx(), &mut self.options.handoff) {
@@ -663,7 +700,7 @@ impl Trainer {
         let Some(game) = &self.game else { return };
         #[cfg(target_os = "linux")]
         {
-            self.stray = needs_wrapper(&game.scripts) && !bridges::strays(game).is_empty();
+            self.stray = game.engine == EngineKind::WolfRpg && !bridges::strays(game).is_empty();
         }
         #[cfg(not(target_os = "android"))]
         match bridges::runtime_plan(game) {
@@ -732,6 +769,13 @@ impl Trainer {
                 return;
             }
             if matches!(game.scripts, Scripts::Unavailable) {
+                if game.engine == EngineKind::GenericMemory {
+                    status_banner(
+                        ui,
+                        "Generic process memory scanning is desktop-only (Linux, Steam Deck and Windows). Android cannot access another app's process.",
+                    );
+                    return;
+                }
                 #[cfg(target_os = "android")]
                 status_banner(
                     ui,
@@ -793,7 +837,7 @@ impl Trainer {
                         copy_launch_option(ui);
                     }
                 }
-                Scripts::WolfRpg => {
+                Scripts::Memory => {
                     ui.label("Reads and edits values in the running game's memory. No game files are added or changed.");
                     #[cfg(not(target_os = "android"))]
                     copy_launch_option(ui);
@@ -927,6 +971,19 @@ impl Trainer {
     fn editor(&mut self, ui: &mut Ui) {
         let Some(game) = &self.game else { return };
         let engine = game.engine;
+        if game.scripts == Scripts::Memory
+            && let Some(session) = self.session.as_ref().filter(|s| s.live())
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.unity.speed_available || engine == EngineKind::WolfRpg {
+                ui.add_enabled_ui(state.unity.speed_available, |ui| {
+                    speed_bar(ui, session, &mut state, &mut self.message)
+                });
+            }
+            if !state.unity.speed_available && cfg!(target_os = "linux") {
+                ui.weak("Speed Hack requires launching through Proton-SpeedHack.");
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             let quick = &mut self.quick;
             quick.tab(ui);
@@ -943,7 +1000,7 @@ impl Trainer {
                     }
                 }
                 EngineKind::RenPy => self.renpy.tabs(ui, quick),
-                EngineKind::WolfRpg => self.wolf.tabs(ui, quick),
+                EngineKind::WolfRpg | EngineKind::GenericMemory => self.wolf.tabs(ui, quick),
                 _ => self.unity.tabs(ui, quick, engine),
             }
         });
@@ -968,7 +1025,7 @@ impl Trainer {
                     .renpy
                     .show(ui, bar, quick, session, state, translator, message);
             }
-            EngineKind::WolfRpg => {
+            EngineKind::WolfRpg | EngineKind::GenericMemory => {
                 let bar = &mut self.search;
                 return self
                     .wolf
@@ -1163,7 +1220,7 @@ impl Trainer {
 /// not to those started by the Steam client.
 #[cfg(not(target_os = "android"))]
 fn needs_wrapper(scripts: &Scripts) -> bool {
-    cfg!(target_os = "linux") && *scripts == Scripts::WolfRpg
+    cfg!(target_os = "linux") && *scripts == Scripts::Memory
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1410,7 +1467,7 @@ impl Trainer {
             if self
                 .game
                 .as_ref()
-                .is_some_and(|game| game.engine == EngineKind::WolfRpg)
+                .is_some_and(|game| game.scripts == Scripts::Memory)
                 && !state.unity.speed_available
             {
                 return;
@@ -1460,7 +1517,12 @@ impl Trainer {
         }
         if self.session.as_ref().is_some_and(Session::finished) {
             #[cfg(not(target_os = "android"))]
-            if self.wrapped_game {
+            if self.wrapped_game
+                && !self
+                    .game
+                    .as_ref()
+                    .is_some_and(|g| g.engine == EngineKind::GenericMemory)
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             self.disconnect();
@@ -1765,7 +1827,12 @@ fn deck_game_panels_fit() {
                 "Search by Value",
             ],
         ),
-        (EngineKind::WolfRpg, Scripts::WolfRpg, &["Search by Value"]),
+        (EngineKind::WolfRpg, Scripts::Memory, &["Search by Value"]),
+        (
+            EngineKind::GenericMemory,
+            Scripts::Memory,
+            &["Search by Value"],
+        ),
     ] {
         let ctx = egui::Context::default();
         let mut trainer = Trainer::new(None);
@@ -1846,7 +1913,7 @@ fn deck_game_panels_fit() {
         };
         for tab in tabs {
             let mut texts = click(&mut trainer, tab);
-            if tab == &tabs[0] {
+            if tab == &tabs[0] && engine != EngineKind::GenericMemory {
                 for label in ["Speed Hack", "1×", "1.5×", "2×", "3×", "5×", "10×"] {
                     assert!(
                         texts.iter().any(|(text, _)| text == label),
@@ -1855,7 +1922,7 @@ fn deck_game_panels_fit() {
                 }
             }
             let snapshot = !matches!(engine, EngineKind::Unity(_) | EngineKind::Godot { .. })
-                && engine != EngineKind::WolfRpg;
+                && !matches!(engine, EngineKind::WolfRpg | EngineKind::GenericMemory);
             if *tab == "Search by Value" && snapshot {
                 texts = click(&mut trainer, "Unknown Initial Value");
             }

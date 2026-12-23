@@ -1,0 +1,977 @@
+//! Shared, non-stopping scanner for desktop games with no script bridge.
+use super::{Bridge, LaunchOptions, Session, session};
+use crate::{
+    detector::Game,
+    state::{Compare, SharedState, Target, UnityRow},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, HashMap},
+    io,
+    ops::Range,
+    path::Path,
+    time::{Duration, Instant},
+};
+use sysinfo::System;
+use tokio::io::DuplexStream;
+use tokio_util::codec::{Framed, LinesCodec};
+
+#[cfg(target_os = "linux")]
+#[path = "wolfrpg/linux.rs"]
+mod memory;
+#[cfg(target_os = "windows")]
+#[path = "wolfrpg/windows.rs"]
+mod memory;
+pub(super) use memory::Process;
+#[cfg(target_os = "linux")]
+pub(super) use memory::adopt_descendants;
+#[cfg(target_os = "linux")]
+pub(super) use memory::configure_speed;
+
+pub(super) struct GenericMemory;
+
+impl Bridge for GenericMemory {
+    fn connect(
+        &self,
+        game: &Game,
+        state: SharedState,
+        options: &LaunchOptions,
+    ) -> io::Result<Session> {
+        #[cfg(target_os = "linux")]
+        if options.steam_id.is_some() {
+            return Err(io::Error::other(
+                "Use Launch & Connect or the Steam launch option --wrap %command% for process memory access.",
+            ));
+        }
+        if game.engine == crate::detector::EngineKind::GenericMemory
+            && let Some(exe) = &game.executable
+            && find(&mut System::new(), exe, Scope::Attach)?.is_some()
+        {
+            return Err(io::Error::other(
+                "This game is running. Use Attach to Running Process or close it before launching.",
+            ));
+        }
+        session::launch_and_connect(game, state, options, session::Mode::Memory)
+    }
+}
+
+/// Running copies of the game which are out of our reach, with the reason.
+#[cfg(target_os = "linux")]
+pub fn strays(game: &Game) -> Vec<(u32, io::Error)> {
+    if game.engine != crate::detector::EngineKind::WolfRpg {
+        return Vec::new();
+    }
+    let Some(exe) = &game.executable else {
+        return Vec::new();
+    };
+    crate::steam::processes(&mut System::new(), exe)
+        .into_iter()
+        .filter_map(|pid| match Process::open(pid, exe) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Some((pid, e)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+pub fn end_strays(game: &Game) -> io::Result<()> {
+    for (pid, _) in strays(game) {
+        memory::end(pid)?;
+    }
+    Ok(())
+}
+
+/// Between two checks of the locked values, even with live refresh paused.
+const FREEZE: Duration = Duration::from_millis(250);
+/// Checks between two looks at the game's windows.
+const LOOK: u32 = 4;
+/// Some games close their window but never end, mostly because Wine's sound
+/// threads get stuck. Without a window for this long, the game is over.
+const HUNG: Duration = Duration::from_secs(5);
+/// Longest uninterrupted scan. Locks and disconnecting wait for it.
+const SLICE: Duration = Duration::from_millis(15);
+const CHUNK: usize = 1024 * 1024;
+const SHOWN: usize = 500;
+const MAX_MATCHES: usize = 5_000_000;
+/// Largest copy of a game's memory made to search for an unknown value.
+const MAX_COPY: u64 = 1024 * 1024 * 1024;
+
+/// WOLF keeps its existing discovery rules. A generic attach requires the
+/// exact image; a new Linux launch can also hand off to a tagged game child.
+#[derive(Clone, Copy)]
+pub(super) enum Scope<'a> {
+    Wolf,
+    Attach,
+    Launch(&'a str),
+}
+
+#[cfg(target_os = "linux")]
+fn game_image(pid: u32, exe: &Path, launch: Option<&str>) -> Option<std::path::PathBuf> {
+    let root = exe.parent()?;
+    let proc = Path::new("/proc").join(pid.to_string());
+    let image = std::fs::read_link(proc.join("exe")).ok()?;
+    let wine = image.file_name()?.to_str()?.starts_with("wine");
+    if image != exe && !image.starts_with(root) && !wine {
+        return None;
+    }
+    if let Some(token) = launch {
+        let tag = format!("UNIVERSALCHEATS_GAME={token}");
+        let env = std::fs::read(proc.join("environ")).ok()?;
+        if !env.split(|b| *b == 0).any(|s| s == tag.as_bytes()) {
+            return None;
+        }
+    }
+    if image == exe {
+        return Some(image);
+    }
+    if wine {
+        // Verify a mapped PE image rather than trusting a process title.
+        let maps = std::fs::read_to_string(proc.join("maps")).ok()?;
+        let mut files = maps.lines().filter_map(|line| {
+            let file = Path::new(&line[line.find('/')?..]);
+            (file.starts_with(root) && file.extension()?.eq_ignore_ascii_case("exe"))
+                .then_some(file)
+        });
+        if files.clone().any(|p| p == exe) {
+            return Some(exe.into());
+        }
+        return launch.and_then(|_| files.next().map(Path::to_owned));
+    }
+    launch.map(|_| image)
+}
+
+/// The running game, once it exists. Several processes can match, for example
+/// a launcher stub. The game is the one using the most memory.
+pub(super) fn find(sys: &mut System, exe: &Path, scope: Scope<'_>) -> io::Result<Option<Process>> {
+    if matches!(scope, Scope::Launch("")) {
+        return Err(io::Error::other("Missing game launch token."));
+    }
+    let mut best: Option<(u64, Process)> = None;
+    let mut error = None;
+    let candidates = crate::steam::processes(sys, exe);
+    #[cfg(target_os = "linux")]
+    let candidates = if matches!(scope, Scope::Launch(_)) {
+        sys.processes().keys().map(|p| p.as_u32()).collect()
+    } else {
+        candidates
+    };
+    for pid in candidates {
+        if pid == std::process::id() {
+            continue;
+        }
+        let image = match scope {
+            Scope::Wolf => exe.to_owned(),
+            Scope::Attach | Scope::Launch(_) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let launch = match scope {
+                        Scope::Launch(tag) => Some(tag),
+                        _ => None,
+                    };
+                    let Some(path) = game_image(pid, exe, launch) else {
+                        continue;
+                    };
+                    if path != exe
+                        && !crate::detector::detect(&path).is_ok_and(|g| {
+                            !g.has_anticheat
+                                && g.engine == crate::detector::EngineKind::GenericMemory
+                        })
+                    {
+                        continue;
+                    }
+                    path
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let actual = sys
+                        .process(sysinfo::Pid::from_u32(pid))
+                        .and_then(|p| p.exe())
+                        .and_then(|p| p.canonicalize().ok());
+                    if actual.as_deref() != Some(exe) {
+                        continue;
+                    }
+                    exe.to_owned()
+                }
+            }
+        };
+        match Process::open(pid, &image).and_then(|p| Ok((p.regions()?, p))) {
+            Ok((regions, process)) => {
+                let size = regions.iter().map(|r| r.end - r.start).sum();
+                if matches!(scope, Scope::Attach) && best.is_some() {
+                    return Err(io::Error::other(
+                        "Multiple copies are running. Close the other copies before attaching.",
+                    ));
+                }
+                if size > 0 && best.as_ref().is_none_or(|(most, _)| size > *most) {
+                    best = Some((size, process));
+                }
+            }
+            Err(e) => error = Some(e),
+        }
+    }
+    match (best, error) {
+        (None, Some(e)) => Err(e),
+        (best, _) => Ok(best.map(|(_, process)| process)),
+    }
+}
+
+/// Whether an executable is a 32-bit program, as all WOLF versions so far.
+/// Wine keeps its own 64-bit data above the addresses such a game can use.
+fn address_limit(exe: &Path) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    let machine = || {
+        let mut file = std::fs::File::open(exe).ok()?;
+        let mut offset = [0; 4];
+        file.seek(SeekFrom::Start(0x3c)).ok()?;
+        file.read_exact(&mut offset).ok()?;
+        let mut header = [0; 6];
+        file.seek(SeekFrom::Start(u32::from_le_bytes(offset).into()))
+            .ok()?;
+        file.read_exact(&mut header).ok()?;
+        (header[..4] == *b"PE\0\0").then_some([header[4], header[5]])
+    };
+    if machine() == Some([0x4c, 0x01]) {
+        1 << 32
+    } else {
+        u64::MAX
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Kind {
+    Int,
+    Long,
+    Float,
+    Double,
+    Short,
+    Byte,
+    /// A 32-bit integer stored as 2n + 1, as in RPG Maker's Ruby.
+    Tagged,
+}
+
+/// What a scan keeps.
+enum Test {
+    /// Whatever the type can hold.
+    Any,
+    Bytes([u8; 8]),
+    Near(Target),
+    Against(Compare),
+}
+
+impl Kind {
+    const ALL: [(Self, &'static str); 7] = [
+        (Self::Int, "Int"),
+        (Self::Long, "Long"),
+        (Self::Float, "Float"),
+        (Self::Double, "Double"),
+        (Self::Tagged, "Tagged"),
+        (Self::Short, "Short"),
+        (Self::Byte, "Byte"),
+    ];
+
+    fn named(name: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(_, n)| *n == name).map(|(k, _)| *k)
+    }
+
+    fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(k, _)| *k == self).unwrap().1
+    }
+
+    fn size(self) -> usize {
+        match self {
+            Self::Long | Self::Double => 8,
+            Self::Short => 2,
+            Self::Byte => 1,
+            _ => 4,
+        }
+    }
+
+    fn encode(self, text: &str) -> Option<[u8; 8]> {
+        let mut bytes = [0; 8];
+        match self {
+            Self::Short => bytes[..2].copy_from_slice(&text.parse::<i16>().ok()?.to_le_bytes()),
+            Self::Byte => bytes[0] = text.parse::<u8>().ok()?,
+            Self::Int => bytes[..4].copy_from_slice(&text.parse::<i32>().ok()?.to_le_bytes()),
+            Self::Tagged => {
+                let raw = text.parse::<i32>().ok()?.checked_mul(2)? + 1;
+                bytes[..4].copy_from_slice(&raw.to_le_bytes());
+            }
+            Self::Long => bytes = text.parse::<i64>().ok()?.to_le_bytes(),
+            Self::Float => {
+                let value = text.parse::<f32>().ok().filter(|v| v.is_finite())?;
+                bytes[..4].copy_from_slice(&value.to_le_bytes());
+            }
+            Self::Double => {
+                let value = text.parse::<f64>().ok().filter(|v| v.is_finite())?;
+                bytes = value.to_le_bytes();
+            }
+        }
+        Some(bytes)
+    }
+
+    fn float(self, bytes: &[u8]) -> f64 {
+        if self == Self::Float {
+            f32::from_le_bytes(bytes[..4].try_into().unwrap()).into()
+        } else {
+            f64::from_le_bytes(bytes[..8].try_into().unwrap())
+        }
+    }
+
+    /// None if the bytes cannot be such a value.
+    fn show(self, bytes: &[u8]) -> Option<String> {
+        let small = || i32::from_le_bytes(bytes[..4].try_into().unwrap());
+        Some(match self {
+            Self::Short => i16::from_le_bytes(bytes[..2].try_into().unwrap()).to_string(),
+            Self::Byte => bytes[0].to_string(),
+            Self::Int => small().to_string(),
+            Self::Tagged if small() & 1 == 1 => (small() >> 1).to_string(),
+            Self::Tagged => return None,
+            Self::Long => i64::from_le_bytes(bytes[..8].try_into().unwrap()).to_string(),
+            Self::Float => f32::from_le_bytes(bytes[..4].try_into().unwrap()).to_string(),
+            Self::Double => self.float(bytes).to_string(),
+        })
+    }
+
+    fn target(self, text: &str, rounded: bool) -> Option<Test> {
+        let exact = self.encode(text)?;
+        Some(match self {
+            Self::Float | Self::Double if rounded => Test::Near(Target::parse(text)?),
+            _ => Test::Bytes(exact),
+        })
+    }
+
+    fn compare(self, now: &[u8], previous: &[u8]) -> Option<Ordering> {
+        let small = |b: &[u8]| i32::from_le_bytes(b[..4].try_into().unwrap());
+        let large = |b: &[u8]| i64::from_le_bytes(b[..8].try_into().unwrap());
+        let short = |b: &[u8]| i16::from_le_bytes(b[..2].try_into().unwrap());
+        match self {
+            Self::Short => Some(short(now).cmp(&short(previous))),
+            Self::Byte => Some(now[0].cmp(&previous[0])),
+            Self::Int => Some(small(now).cmp(&small(previous))),
+            Self::Tagged if small(now) & 1 == 0 => None,
+            Self::Tagged => Some(small(now).cmp(&small(previous))),
+            Self::Long => Some(large(now).cmp(&large(previous))),
+            Self::Float | Self::Double => self.float(now).partial_cmp(&self.float(previous)),
+        }
+    }
+
+    fn passes(self, now: &[u8], previous: &[u8], test: &Test) -> bool {
+        match test {
+            Test::Any => match self {
+                Self::Float | Self::Double => self.float(now).is_finite(),
+                Self::Tagged => now[0] & 1 == 1,
+                _ => true,
+            },
+            Test::Bytes(exact) => now[..self.size()] == exact[..self.size()],
+            Test::Near(target) => target.matches(self.float(now)),
+            Test::Against(compare) => self
+                .compare(now, previous)
+                .is_some_and(|order| compare.accepts(order)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Slot {
+    address: u64,
+    kind: Kind,
+}
+
+impl Slot {
+    fn id(self) -> String {
+        format!("{:x} {}", self.address, self.kind.name())
+    }
+
+    fn parse(id: &str) -> Option<Self> {
+        let (address, kind) = id.split_once(' ')?;
+        Some(Self {
+            address: u64::from_str_radix(address, 16).ok()?,
+            kind: Kind::named(kind)?,
+        })
+    }
+
+    fn end(self) -> u64 {
+        self.address.saturating_add(self.kind.size() as u64)
+    }
+}
+
+/// Sorted addresses with the bytes they held at the last scan.
+#[derive(Default)]
+struct List {
+    addresses: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+impl List {
+    fn push(&mut self, address: u64, value: &[u8]) {
+        self.addresses.push(address);
+        self.bytes.extend_from_slice(value);
+    }
+}
+
+/// A copy of up to one megabyte of the game's memory. Searching for an unknown
+/// value starts with nearly every address, too many for a list.
+struct Block {
+    start: u64,
+    /// Can end with the first half of an eight-byte value.
+    bytes: Vec<u8>,
+    /// One bit per aligned candidate, including byte and short searches.
+    kept: Vec<u64>,
+}
+
+impl Block {
+    /// Offsets of the results.
+    fn offsets(&self, stride: usize) -> impl Iterator<Item = usize> {
+        self.kept.iter().enumerate().flat_map(move |(word, &bits)| {
+            let mut bits = bits;
+            std::iter::from_fn(move || {
+                let bit = (bits != 0).then(|| bits.trailing_zeros() as usize)?;
+                bits &= bits - 1;
+                Some((word * 64 + bit) * stride)
+            })
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.kept
+            .iter()
+            .map(|bits| bits.count_ones() as usize)
+            .sum()
+    }
+}
+
+enum Source {
+    /// First scan: everything the game can write to.
+    Regions(Vec<Range<u64>>),
+    /// Next scan, and how many addresses were checked.
+    List(List, usize),
+    /// Next scan while the results are still a copy, in reverse order.
+    Blocks(Vec<Block>),
+}
+
+struct Scan {
+    test: Test,
+    source: Source,
+    found: List,
+    blocks: Vec<Block>,
+}
+
+#[derive(Deserialize)]
+struct Command {
+    op: Option<String>,
+    action: String,
+    id: String,
+    kind: String,
+    value: String,
+}
+
+struct Engine {
+    rounded: bool,
+    speed: f32,
+    speed_available: bool,
+    process: Process,
+    buffer: Vec<u8>,
+    searches: Vec<Search>,
+    live: bool,
+    pins: BTreeSet<Slot>,
+    locks: HashMap<Slot, [u8; 8]>,
+    message: String,
+}
+
+impl Engine {
+    fn new(process: Process, rounded: bool) -> Self {
+        Self {
+            rounded,
+            speed: 1.,
+            speed_available: false,
+            process,
+            buffer: vec![0; CHUNK + 8],
+            searches: Vec::new(),
+            live: true,
+            pins: BTreeSet::new(),
+            locks: HashMap::new(),
+            message: String::new(),
+        }
+    }
+
+    fn read(&self, slot: Slot) -> Option<[u8; 8]> {
+        let mut bytes = [0; 8];
+        let size = slot.kind.size();
+        (self.process.read(slot.address, &mut bytes[..size]) == size).then_some(bytes)
+    }
+
+    /// Writes only inside memory which the game itself can write to now.
+    fn write(&self, slot: Slot, value: [u8; 8]) -> bool {
+        self.process.regions().is_ok_and(|regions| {
+            regions
+                .iter()
+                .any(|r| r.start <= slot.address && slot.end() <= r.end)
+        }) && self.process.write(slot.address, &value[..slot.kind.size()])
+    }
+
+    /// Finds a number, or without one copies the memory to compare it later.
+    fn first(&mut self, name: &str, text: &str) -> io::Result<()> {
+        let tests: Vec<_> = Kind::ALL
+            .into_iter()
+            .filter(|(k, n)| {
+                name == *n
+                    || name == "All"
+                        && matches!(k, Kind::Int | Kind::Long | Kind::Float | Kind::Double)
+            })
+            .filter_map(|(kind, _)| {
+                Some((
+                    kind,
+                    if text.is_empty() {
+                        Test::Any
+                    } else {
+                        kind.target(text, self.rounded)?
+                    },
+                ))
+            })
+            .collect();
+        if tests.is_empty() {
+            self.message = "This number does not fit the selected type.".into();
+            return Ok(());
+        };
+        // Freed before the scan, as a common number can fill 60 MB.
+        self.searches.clear();
+        let mut regions = self.process.regions()?;
+        let size: u64 = regions.iter().map(|r| r.end - r.start).sum();
+        if text.is_empty() && size > MAX_COPY / tests.len() as u64 {
+            self.message = "Unknown scan exceeds the 1 GiB snapshot budget. Choose a single type or enter an exact number.".into();
+            return Ok(());
+        }
+        regions.reverse();
+        self.searches = tests
+            .into_iter()
+            .map(|(kind, test)| Search {
+                kind,
+                matches: List::default(),
+                blocks: Vec::new(),
+                scan: Some(Scan {
+                    test,
+                    source: Source::Regions(regions.clone()),
+                    found: List::default(),
+                    blocks: Vec::new(),
+                }),
+            })
+            .collect();
+        Ok(())
+    }
+
+    fn next(&mut self, compare: &str, text: &str) {
+        let Some(&(compare, _)) = Compare::ALL.iter().find(|(_, name)| *name == compare) else {
+            return;
+        };
+        if compare == Compare::Exact
+            && !self
+                .searches
+                .iter()
+                .any(|s| s.kind.target(text, self.rounded).is_some())
+        {
+            self.message = "This number does not fit the type of the first scan.".into();
+            return;
+        }
+        self.searches.retain_mut(|s| {
+            let test = if compare == Compare::Exact {
+                let Some(t) = s.kind.target(text, self.rounded) else {
+                    return false;
+                };
+                t
+            } else {
+                Test::Against(compare)
+            };
+            let source = if s.blocks.is_empty() {
+                Source::List(std::mem::take(&mut s.matches), 0)
+            } else {
+                let mut blocks = std::mem::take(&mut s.blocks);
+                blocks.reverse();
+                Source::Blocks(blocks)
+            };
+            s.scan = Some(Scan {
+                test,
+                source,
+                found: List::default(),
+                blocks: Vec::new(),
+            });
+            true
+        });
+    }
+
+    fn searching(&self) -> bool {
+        self.searches.iter().any(|s| s.scan.is_some())
+    }
+
+    fn step(&mut self) {
+        if let Some(search) = self.searches.iter_mut().find(|s| s.scan.is_some()) {
+            search.step(&self.process, &mut self.buffer, &mut self.message);
+        }
+    }
+
+    fn command(&mut self, command: Command) -> io::Result<()> {
+        self.message.clear();
+        match command.action.as_str() {
+            "find" => self.first(&command.kind, command.value.trim())?,
+            "filter" if !self.searching() => self.next(&command.kind, command.value.trim()),
+            "clear" => self.searches.clear(),
+            "live" => self.live = command.value == "true",
+            "pin" => {
+                if let Some(slot) = Slot::parse(&command.id) {
+                    if command.value == "true" {
+                        self.pins.insert(slot);
+                    } else {
+                        self.pins.remove(&slot);
+                    }
+                }
+            }
+            "match" => {
+                let Some(slot) = Slot::parse(&command.id) else {
+                    return Ok(());
+                };
+                if command.op.as_deref() == Some("unlock") {
+                    self.locks.remove(&slot);
+                    return Ok(());
+                }
+                let Some(value) = slot.kind.encode(&command.value) else {
+                    self.message = "This number does not fit the value's type.".into();
+                    return Ok(());
+                };
+                if !self.write(slot, value) {
+                    self.message = "The game has released this memory. Scan again.".into();
+                } else if command.op.as_deref() == Some("lock") {
+                    self.locks.insert(slot, value);
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+}
+
+struct Search {
+    kind: Kind,
+    matches: List,
+    blocks: Vec<Block>,
+    scan: Option<Scan>,
+}
+
+impl Search {
+    /// Continues a single type for one time slice.
+    fn step(&mut self, process: &Process, scratch: &mut [u8], message: &mut String) {
+        let Some(scan) = &mut self.scan else { return };
+        let kind = self.kind;
+        let size = kind.size();
+        let stride = size.min(4);
+        let deadline = Instant::now() + SLICE;
+        let mut done = false;
+        while !done && Instant::now() < deadline {
+            match &mut scan.source {
+                Source::Regions(regions) => {
+                    let Some(region) = regions.last_mut() else {
+                        done = true;
+                        break;
+                    };
+                    let length = (region.end - region.start).min(CHUNK as u64);
+                    // Values may start at any multiple of four bytes, so an
+                    // eight-byte value can cross into the next chunk.
+                    let extra = (region.end - region.start - length).min((size - stride) as u64);
+                    let buffer = &mut scratch[..(length + extra) as usize];
+                    let read = process.read(region.start, buffer);
+                    let any = matches!(scan.test, Test::Any);
+                    let mut kept = vec![
+                        0u64;
+                        if any {
+                            (length as usize).div_ceil(64 * stride)
+                        } else {
+                            0
+                        }
+                    ];
+                    for at in (0..length as usize).step_by(stride) {
+                        if at + size > read {
+                            break;
+                        }
+                        let now = &buffer[at..at + size];
+                        if !kind.passes(now, &[], &scan.test) {
+                            continue;
+                        }
+                        if any {
+                            kept[at / stride / 64] |= 1 << (at / stride % 64);
+                        } else {
+                            scan.found.push(region.start + at as u64, now);
+                        }
+                    }
+                    if any && read > 0 {
+                        scan.blocks.push(Block {
+                            start: region.start,
+                            bytes: buffer[..read].to_vec(),
+                            kept,
+                        });
+                    }
+                    region.start += length;
+                    if region.start >= region.end {
+                        regions.pop();
+                    }
+                    if scan.found.addresses.len() >= MAX_MATCHES {
+                        scan.found.addresses.truncate(MAX_MATCHES);
+                        scan.found.bytes.truncate(MAX_MATCHES * size);
+                        *message = format!(
+                            "Stopped after {MAX_MATCHES} matches, so the right one may be missing. Scan again when the game shows a less common number."
+                        );
+                        done = true;
+                    }
+                }
+                Source::Blocks(blocks) => {
+                    let Some(mut block) = blocks.pop() else {
+                        done = true;
+                        break;
+                    };
+                    let buffer = &mut scratch[..block.bytes.len()];
+                    let read = process.read(block.start, buffer);
+                    // Most of a game's memory never changes.
+                    let same = read == buffer.len() && *buffer == *block.bytes;
+                    if same && let Test::Against(compare) = scan.test {
+                        if compare.accepts(Ordering::Equal) {
+                            scan.blocks.push(block);
+                        }
+                        continue;
+                    }
+                    let mut kept = vec![0u64; block.kept.len()];
+                    for at in block.offsets(stride) {
+                        if at + size > read {
+                            break;
+                        }
+                        let previous = &block.bytes[at..at + size];
+                        if kind.passes(&buffer[at..at + size], previous, &scan.test) {
+                            kept[at / stride / 64] |= 1 << (at / stride % 64);
+                        }
+                    }
+                    if kept.iter().any(|bits| *bits != 0) {
+                        block.bytes[..read].copy_from_slice(&buffer[..read]);
+                        block.kept = kept;
+                        scan.blocks.push(block);
+                    }
+                }
+                Source::List(list, checked) => {
+                    let Some(&start) = list.addresses.get(*checked) else {
+                        done = true;
+                        break;
+                    };
+                    // Read neighbors together, but do not cross larger gaps.
+                    let rest = &list.addresses[*checked..];
+                    let count = rest
+                        .windows(2)
+                        .take_while(|w| {
+                            w[1] - w[0] <= 256 && w[1] - start + size as u64 <= CHUNK as u64
+                        })
+                        .count()
+                        + 1;
+                    let length = (rest[count - 1] - start) as usize + size;
+                    let mut read = process.read(start, &mut scratch[..length]);
+                    let previous = list.bytes[*checked * size..].chunks_exact(size);
+                    for (&address, previous) in rest[..count].iter().zip(previous) {
+                        let at = (address - start) as usize;
+                        if at + size > read {
+                            // Part of the block was released. Try this one alone.
+                            let part = &mut scratch[at..at + size];
+                            if process.read(address, part) != size {
+                                continue;
+                            }
+                            read = read.max(at + size);
+                        }
+                        let now = &scratch[at..at + size];
+                        if kind.passes(now, previous, &scan.test) {
+                            scan.found.push(address, now);
+                        }
+                    }
+                    *checked += count;
+                }
+            }
+        }
+        if done {
+            let scan = self.scan.take().unwrap();
+            self.matches = scan.found;
+            self.blocks = scan.blocks;
+            let left: usize = self.blocks.iter().map(Block::count).sum();
+            if left <= MAX_MATCHES {
+                for block in std::mem::take(&mut self.blocks) {
+                    for at in block.offsets(stride) {
+                        let value = &block.bytes[at..at + size];
+                        self.matches.push(block.start + at as u64, value);
+                    }
+                }
+            }
+            // Regions were scanned from the lowest address, chunk by chunk.
+            debug_assert!(self.matches.addresses.is_sorted());
+        }
+    }
+}
+
+impl Engine {
+    /// Puts locked values back. While nothing changed, this only reads them.
+    fn hold(&self) {
+        for (&slot, &value) in &self.locks {
+            let size = slot.kind.size();
+            if self
+                .read(slot)
+                .is_some_and(|now| now[..size] != value[..size])
+            {
+                self.write(slot, value);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> String {
+        // Interleave types so a common integer never hides all the floats.
+        let matches: Vec<_> = (0..SHOWN)
+            .flat_map(|index| {
+                self.searches.iter().filter_map(move |s| {
+                    let address = *s.matches.addresses.get(index)?;
+                    let size = s.kind.size();
+                    Some((
+                        Slot {
+                            address,
+                            kind: s.kind,
+                        },
+                        &s.matches.bytes[index * size..][..size],
+                    ))
+                })
+            })
+            .take(SHOWN)
+            .collect();
+        let others = self
+            .pins
+            .iter()
+            .chain(self.locks.keys())
+            .filter(|slot| !matches.iter().any(|(s, _)| s == *slot))
+            .collect::<BTreeSet<_>>();
+        let rows: Vec<_> = matches
+            .iter()
+            .map(|(slot, previous)| (slot, Some(*previous)))
+            .chain(others.into_iter().map(|slot| (slot, None)))
+            .filter_map(|(slot, previous)| {
+                Some(UnityRow {
+                    id: slot.id(),
+                    group: "match".into(),
+                    // Tells results from values that are only pinned or locked.
+                    owner: previous.map_or("", |_| "match").into(),
+                    class_name: String::new(),
+                    instance: slot.address as i64,
+                    name: format!("{:08X}", slot.address),
+                    kind: slot.kind.name().into(),
+                    value: slot.kind.show(&self.read(*slot)?)?,
+                    previous: previous.and_then(|bytes| slot.kind.show(bytes)),
+                })
+            })
+            .collect();
+        let count: usize = self
+            .searches
+            .iter()
+            .map(|s| s.matches.addresses.len() + s.blocks.iter().map(Block::count).sum::<usize>())
+            .sum();
+        serde_json::json!({"type": "unity", "unity": {
+            "scale": self.speed, "speed_available": self.speed_available,
+            "rows": rows,
+            "message": self.message,
+            "matches": count,
+            "searching": self.searching(),
+            "paused": !self.live,
+        }})
+        .to_string()
+    }
+}
+
+/// Notices when a game has closed its last window but keeps running.
+#[derive(Default)]
+struct Closing {
+    seen: bool,
+    since: Option<Instant>,
+}
+
+impl Closing {
+    fn hung(&mut self, window: Option<bool>, now: Instant) -> bool {
+        match window {
+            Some(true) => {
+                self.seen = true;
+                self.since = None;
+            }
+            Some(false) if self.seen => {
+                return now.duration_since(*self.since.get_or_insert(now)) >= HUNG;
+            }
+            // Not opened yet, or unknown.
+            _ => (),
+        }
+        false
+    }
+}
+
+/// Serves one game process until it ends or the trainer disconnects.
+pub(super) async fn run(process: Process, stream: DuplexStream, _token: &str, wolf: bool) {
+    let mut lines = Framed::new(stream, LinesCodec::new());
+    // WOLF preserves display-precision matching. Generic scans use exact bytes.
+    let mut engine = Engine::new(process, wolf);
+    #[cfg(target_os = "linux")]
+    let mut runner: Option<memory::SpeedRunner> = None;
+    let mut closing = Closing::default();
+    let mut tick = tokio::time::interval(FREEZE);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ticks = 0u32;
+    loop {
+        let mut show = false;
+        tokio::select! {
+            line = lines.next() => {
+                let Some(Ok(line)) = line else { return };
+                if let Ok(command) = serde_json::from_str(&line) {
+                    if engine.command(command).is_err() { return; }
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if let Some(runner) = runner.as_mut()
+                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
+                        && value["cmd"] == "set_speed"
+                        && let Some(speed) = value["speed"].as_f64()
+                        && (0.25..=10.).contains(&speed)
+                    {
+                        match runner.set(speed as f32).await {
+                            Ok(speed) => { engine.speed = speed; engine.message.clear(); }
+                            Err(e) => engine.message = format!("Proton-SpeedHack: {e}"),
+                        }
+                    }
+                }
+                show = true;
+            }
+            _ = tick.tick() => {
+                if !engine.process.alive() { return; }
+                // Proton starts its signal listener alongside the game.
+                #[cfg(target_os = "linux")]
+                if runner.is_none() && ticks < 5 * LOOK && ticks.is_multiple_of(LOOK) {
+                    runner = memory::SpeedRunner::find(_token);
+                    engine.speed_available = runner.is_some();
+                }
+                if wolf && ticks.is_multiple_of(LOOK)
+                    && closing.hung(engine.process.has_window(), Instant::now())
+                {
+                    eprintln!("The game closed its window but did not exit. Ending its process.");
+                    if let Err(e) = engine.process.kill() {
+                        eprintln!("Could not end the game: {e}");
+                    }
+                    return;
+                }
+                engine.hold();
+                show = engine.live;
+                ticks = ticks.wrapping_add(1);
+            }
+            _ = tokio::task::yield_now(), if engine.searching() => {
+                engine.step();
+                show |= !engine.searching();
+            }
+        }
+        if show && lines.send(engine.snapshot()).await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "wolfrpg/tests.rs"]
+mod tests;

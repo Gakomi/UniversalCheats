@@ -341,12 +341,14 @@ fn denied(pid: u32) -> io::Error {
 fn explain(pid: u32, scope: u32, ours: bool) -> String {
     match scope {
         2.. => format!(
-            "This system blocks access to the memory of other programs, even games started here (kernel.yama.ptrace_scope = {scope}). WOLF RPG Editor games need the usual setting, 1."
+            "This system blocks memory access even for games started here (kernel.yama.ptrace_scope = {scope})."
         ),
         1 if !ours => format!(
             "The game is already running (process {pid}), but UniversalCheats did not start it, so Linux denies access to its memory (kernel.yama.ptrace_scope = 1). Close it, then use Launch & Connect, or start it from Steam with the launch option --wrap %command%."
         ),
-        _ => format!("Linux denied access to the memory of the game (process {pid})."),
+        _ => format!(
+            "Linux denied access to the game (process {pid}). Try Launch & Connect or --wrap %command%."
+        ),
     }
 }
 

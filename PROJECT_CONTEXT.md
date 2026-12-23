@@ -44,7 +44,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   non-normal multiplier until reset, then release it at 1×. Unreal resolves
   WorldSettings again after map loads. Advanced `scale` edits keep their
   original conditional restore behavior.
-- WOLF Linux launches detect `speedhack_setup_env` in the Proton script.
+- WOLF and generic Linux launches detect `speedhack_setup_env` in the Proton script.
   `wolfrpg/linux.rs` configures the runner and checks the per-launch token,
   helper name and signal handlers before sending Proton-SpeedHack 8.0-5
   `SIGUSR1` commands. Its implementation packs tenths starting at bit 5
@@ -70,7 +70,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   as `.before-recovery`.
 - Unity Mono and IL2CPP have desktop BepInEx plugins. Unknown Unity
   backends remain detection-only. Unreal supports UE4SS on desktop.
-  Godot 3 and 4 need no loader. WOLF RPG Editor games are edited from outside.
+  Godot 3 and 4 need no loader. WOLF and generic games are edited from outside.
 
 ## Settings and value locks
 
@@ -229,12 +229,26 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   template. Tested with 3.6.3, 4.0.4 and 4.8, Linux and Windows (Wine), and by
   hand with a 4.5.2 C# export.
 
-## WOLF RPG Editor
+## Generic / Memory Trainer and WOLF RPG Editor
+
+- The seventh mode, `EngineKind::GenericMemory`, is selected only after
+  dedicated detectors fail, for Windows executables or native Linux ELF
+  games. Both desktop memory engines use `Scripts::Memory`. Android shows
+  a desktop-only message. Launch and attach repeat the anti-cheat scan.
+- `generic_memory.rs` shares the scanner, lock loop and OS backends. Generic
+  attach requires the selected executable and normal OS permissions. Linux
+  launches tag the process tree and check images under the game's directory;
+  Wine can hand off to a child. Generic sessions never kill windowless games.
+- Each `Search` retains a single numeric type. All runs i32/i64/f32/f64
+  and interleaves results. Short and byte scans use two- and one-byte
+  strides. Unknown snapshots share a 1 GiB budget. Pausing periodic
+  snapshots leaves the lock loop active. Quick saves labels and type tags;
+  use Bind after a restart.
 
 - `detector.rs::wolf` needs an `.exe` plus `Data.wolf`, `Data/*.wolf`, a
   `Data.pak` starting with `DX`, or unpacked `BasicData/` and `MapData/`.
   `Config.exe` and `Editor.exe` are replaced by the game's executable.
-- `src/bridges/wolfrpg.rs` installs nothing. `find` picks the process of the
+- `src/bridges/wolfrpg.rs` checks for stale copies. `find` picks the process of the
   selected executable with the most writable memory. The engine speaks the
   newline JSON protocol over an in-process stream, so `exchange`, `Freeze`
   and the Unity edit schema are shared. Row IDs are `<hex address> <type>`.
@@ -251,7 +265,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   the process. `strays` finds copies out of reach before a launch.
 - `launcher/linux.rs::in_steam_runtime` puts the runtime named by Proton's
   `toolmanifest.vdf` in front of it. Without it a system that lacks 32-bit
-  PulseAudio libraries falls back to ALSA. Only WOLF uses this so far.
+  PulseAudio libraries falls back to ALSA. Both memory modes use this.
   `release_pipes` keeps lingering Wine programs from holding Steam's pipes.
 - Yama's default `ptrace_scope=1` allows access to descendants only, and Wine
   detaches the game. `adopt_descendants` sets `PR_SET_CHILD_SUBREAPER` before
@@ -278,7 +292,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `find` with an empty value starts without a number; `filter` carries the kind
   of comparison in `kind` and a number in `value`; `clear` drops the results.
   Work is sliced to 3 to 4 ms per step.
-- WOLF RPG copies the writable memory for an unknown value (`Block`: bytes and
+- Both memory modes copy writable memory for an unknown value (`Block`: bytes and
   one bit per address) and turns to a list once at most 5,000,000 remain.
 - The UI sends `view` with the open tab, or `none`. Bridges only sample rows for
   that tab, plus pinned and locked rows.
@@ -304,7 +318,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   then at growing intervals. A lock with action `path` follows it by itself.
 - While a value is pinned, every tab edits and locks it under its path
   (`Quick::address`), or it could be locked twice.
-- WOLF RPG keeps `pin`. Its entries lose address and lock at the end of the
+- Both memory modes keep `pin`. Their entries lose address and lock at the end of the
   session (`QuickEntry::unbind`) and get a new address through **Bind…**.
 
 ## Ren'Py
@@ -406,6 +420,8 @@ cargo test --locked unity_mock_round_trip -- --ignored
 UNIVERSALCHEATS_GODOT=/path/to/Test.x86_64 cargo test --locked godot_round_trip -- --ignored
 # Optional WOLF RPG Editor game (Linux display, Wine or Proton; use a copy):
 UNIVERSALCHEATS_WOLF=/path/to/Game.exe cargo test --locked real_wolf_game -- --ignored
+# Synthetic Windows game with an editable score (Linux, Wine and MinGW):
+cargo test --locked wine_memory_game -- --ignored
 # Optional real Unity or Unreal game (use a copy; it is closed by force):
 UNIVERSALCHEATS_GAME=/path/to/game.exe cargo test --locked real_game_smoke -- --ignored --nocapture
 # Optional RGSS bridge test (any Ruby from 1.8, once per version 1, 2 and 3):
