@@ -109,6 +109,14 @@ jobs:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           CARGO_APK_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
+          if [[ -z "$KEYSTORE" && -z "$CARGO_APK_RELEASE_KEYSTORE_PASSWORD" ]]; then
+            # The offline signer stages only the APK on a child of the tagged commit.
+            git fetch --no-tags --depth=2 origin "refs/heads/signed-apk/$GITHUB_REF_NAME"
+            test "$(git rev-parse FETCH_HEAD^)" = "$(git rev-parse HEAD)"
+            git show FETCH_HEAD:universal_cheats-android-arm64.apk > universal_cheats-android-arm64.apk
+            bash android/verify-release.sh universal_cheats-android-arm64.apk "$GITHUB_REF_NAME"
+            exit 0
+          fi
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.3.13750724"
           export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
           export CARGO_APK_RELEASE_KEYSTORE="$RUNNER_TEMP/release.jks"
