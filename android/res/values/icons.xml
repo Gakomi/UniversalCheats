@@ -1,0 +1,4 @@
+<resources>
+    <color name="space">#090d2c</color>
+    <item type="mipmap" name="ic_launcher_round">@mipmap/ic_launcher</item>
+</resources>

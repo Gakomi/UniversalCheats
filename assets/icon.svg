@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+ <defs>
+  <radialGradient id="space" cx=".68" cy=".29" r=".75">
+   <stop stop-color="#6543cd"/><stop offset=".52" stop-color="#21175a"/><stop offset="1" stop-color="#080c2a"/>
+  </radialGradient>
+  <linearGradient id="orbit" x2="1" y2=".3">
+   <stop stop-color="#04cbff"/><stop offset=".36" stop-color="#88ffff"/><stop offset=".66" stop-color="#809aff"/><stop offset="1" stop-color="#da66ff"/>
+  </linearGradient>
+  <linearGradient id="pad" x2=".28" y2="1">
+   <stop stop-color="white"/><stop offset=".56" stop-color="#cef7ff"/><stop offset="1" stop-color="#82abff"/>
+  </linearGradient>
+  <filter id="glow" x="-.5" y="-.5" width="2" height="2"><feGaussianBlur stdDeviation="9"/></filter>
+  <path id="ring" d="M37 353C-2 256 418 72 473 148C531 243 76 450 37 353Z"/>
+  <path id="controller" d="M184 171Q148 166 130 210C113 248 87 340 119 354Q145 368 189 308H323Q367 368 393 354C425 340 399 248 382 210Q364 166 328 171Q256 185 184 171Z"/>
+  <path id="star" d="M0-19Q2-2 16 0Q2 2 0 19Q-2 2-16 0Q-2-2 0-19"/>
+ </defs>
+ <circle cx="256" cy="256" r="205" fill="url(#space)" stroke="#564dbb" stroke-width="5"/>
+ <g fill="#e1faff">
+  <use href="#star" transform="translate(165 121)"/><use href="#star" transform="translate(327 106) scale(.7)"/>
+  <use href="#star" transform="translate(307 396) scale(.8)"/>
+  <circle cx="202" cy="97" r="4"/><circle cx="254" cy="127" r="5"/><circle cx="95" cy="227" r="4"/>
+  <circle cx="416" cy="308" r="5"/><circle cx="259" cy="421" r="4"/><circle cx="340" cy="379" r="3"/>
+ </g>
+ <g stroke="url(#orbit)" fill="none">
+  <use href="#ring" stroke-width="22" filter="url(#glow)"/>
+  <use href="#ring" stroke-width="13"/>
+ </g>
+ <use href="#controller" transform="translate(0 11)" fill="#6041df" stroke="#101131" stroke-width="16"/>
+ <use href="#controller" fill="url(#pad)" stroke="#141334" stroke-width="7"/>
+ <path d="M144 241H198M171 214V268" stroke="#161540" stroke-width="19" stroke-linecap="round"/>
+ <g fill="#713beb"><circle cx="342" cy="217" r="11"/><circle cx="342" cy="265" r="11"/></g>
+ <g fill="#008bc7"><circle cx="318" cy="241" r="11"/><circle cx="366" cy="241" r="11"/></g>
+ <path d="M232 221V248A24 24 0 0 0 280 248V221" stroke="#211855" stroke-width="18" stroke-linecap="round" fill="none"/>
+ <path d="M37 353C58 406 239 346 367 264" fill="none" stroke="url(#orbit)" stroke-width="14" stroke-linecap="round"/>
+ <use href="#star" transform="translate(402 240) scale(1.35)" fill="white"/>
+</svg>

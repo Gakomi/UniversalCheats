@@ -2,6 +2,7 @@
     package="io.github.gakomi.universalcheats">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
@@ -12,7 +13,13 @@
         <package android:name="com.winlator"/>
         <package android:name="com.winlator.cmod"/>
     </queries>
-    <application android:label="UniversalCheats" android:theme="@android:style/Theme.Material.NoActionBar">
+    <application android:label="UniversalCheats" android:theme="@android:style/Theme.Material.NoActionBar"
+        android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round">
+        <provider android:name="androidx.core.content.FileProvider"
+            android:authorities="io.github.gakomi.universalcheats.updates"
+            android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths"/>
+        </provider>
         <activity android:name=".TrainerActivity" android:exported="true"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:resizeableActivity="true" android:launchMode="singleTask">

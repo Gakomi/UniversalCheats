@@ -58,6 +58,15 @@ jobs:
         run: dotnet build bridges_src/unity -c Release
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Verify Windows icon
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $exe = (Resolve-Path "target/${{ matrix.target }}/release/${{ matrix.binary }}").Path
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
+          if (!$icon) { throw "Missing application icon" }
+          $icon.Dispose()
 
       - name: Stage artifact
         shell: bash
@@ -81,6 +90,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-arm64
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
       - name: Select preinstalled Android SDK
         run: |
           sdk="$RUNNER_TEMP/sdk"
@@ -99,15 +112,9 @@ jobs:
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.3.13750724"
           export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
           export CARGO_APK_RELEASE_KEYSTORE="$RUNNER_TEMP/release.jks"
-          if [[ -n "$KEYSTORE" ]]; then
-            echo "$KEYSTORE" | base64 --decode > "$CARGO_APK_RELEASE_KEYSTORE"
-          else
-            echo "::warning::Using a one-build signing key. Later APKs will require reinstalling."
-            export CARGO_APK_RELEASE_KEYSTORE_PASSWORD="$(openssl rand -hex 24)"
-            keytool -genkeypair -keystore "$CARGO_APK_RELEASE_KEYSTORE" \
-              -storepass:env CARGO_APK_RELEASE_KEYSTORE_PASSWORD -alias android \
-              -keyalg RSA -dname CN=UniversalCheats -validity 10000
-          fi
+          : "${KEYSTORE:?Configure ANDROID_KEYSTORE_BASE64 for stable APK signing}"
+          : "${CARGO_APK_RELEASE_KEYSTORE_PASSWORD:?Configure ANDROID_KEYSTORE_PASSWORD}"
+          printf '%s' "$KEYSTORE" | base64 --decode > "$CARGO_APK_RELEASE_KEYSTORE"
           bash android/build.sh
           git diff --exit-code Cargo.lock
           cp target/release/apk/universal_cheats.apk universal_cheats-android-arm64.apk
@@ -135,3 +142,4 @@ jobs:
             dist/universal_cheats-windows-x86_64.exe
             dist/universal_cheats-android-arm64.apk
           generate_release_notes: true
+          fail_on_unmatched_files: true

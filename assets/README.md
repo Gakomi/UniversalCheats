@@ -1,3 +1,13 @@
+# Universe + Games icon
+
+Render the source SVG from the repository root with librsvg and ImageMagick:
+
+```sh
+rsvg-convert assets/icon.svg -o assets/icon.png
+magick assets/icon.png -define icon:auto-resize=256,128,64,48,32,24,16 assets/icon.ico
+magick assets/icon.png -resize 302x302 -gravity center -background none -extent 432x432 android/res/drawable-nodpi/ic_foreground.png
+```
+
 # Font fallback
 
 `unifont-16.0.04.otf.zlib` contains the unmodified

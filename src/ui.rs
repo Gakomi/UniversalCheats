@@ -233,6 +233,9 @@ fn editable_stat(version: Option<Engine>, index: usize) -> bool {
 }
 
 pub struct Trainer {
+    updater: crate::updater::Updater,
+    #[cfg(not(target_os = "android"))]
+    installer: crate::installer::Installer,
     compact: bool,
     #[cfg(target_os = "android")]
     mobile: crate::android_ui::Mobile,
@@ -244,7 +247,6 @@ pub struct Trainer {
     overlay: crate::overlay::Overlay,
     #[cfg(not(target_os = "android"))]
     wrapped_game: bool,
-    #[cfg(not(target_os = "android"))]
     show_settings: bool,
     #[cfg(not(target_os = "android"))]
     download: Option<bridges::Download>,
@@ -294,7 +296,17 @@ impl Trainer {
         let settings = SharedSettings::new(crate::config::AppSettings::load().into());
         #[cfg(not(target_os = "android"))]
         let start_hidden = wrapped.is_some();
+        #[cfg(target_os = "android")]
+        let start_hidden = false;
+        let startup = !start_hidden && !cfg!(test);
         let trainer = Self {
+            updater: crate::updater::Updater::new(startup),
+            #[cfg(not(target_os = "android"))]
+            installer: if startup {
+                crate::installer::Installer::new()
+            } else {
+                Default::default()
+            },
             compact: false,
             #[cfg(target_os = "android")]
             mobile: Default::default(),
@@ -306,7 +318,6 @@ impl Trainer {
             overlay: crate::overlay::Overlay::new(start_hidden, settings.clone()),
             #[cfg(not(target_os = "android"))]
             wrapped_game: false,
-            #[cfg(not(target_os = "android"))]
             show_settings: false,
             #[cfg(not(target_os = "android"))]
             download: None,
@@ -862,6 +873,9 @@ impl Trainer {
     }
 
     fn ready(&self) -> bool {
+        if self.updater.installing {
+            return false;
+        }
         #[cfg(target_os = "android")]
         {
             self.mobile.available()
@@ -1477,12 +1491,17 @@ impl Trainer {
                     ui.spacing_mut().item_spacing = egui::vec2(8., 7.);
                     ui.spacing_mut().button_padding = egui::vec2(10., 6.);
                 }
+                #[cfg(not(target_os = "android"))]
+                self.installer.modal(ctx);
+                self.updater.banner(ui, self.session.is_none() && self.ready());
                 egui::Frame::new().fill(Color32::from_rgb(103, 31, 24)).inner_margin(8).corner_radius(6).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(egui::Label::new(RichText::new(WARNING).strong().color(Color32::WHITE)).wrap());
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.heading("UniversalCheats");
+                    #[cfg(target_os = "android")]
+                    ui.toggle_value(&mut self.show_settings, "Settings");
                     ui.checkbox(&mut self.translator.enabled, "Translate to English")
                         .on_hover_text("100% offline built-in RPG glossary + local MarianMT (downloads ja/zh/ko model once on first use).");
                     #[cfg(not(target_os = "android"))]
@@ -1524,10 +1543,13 @@ impl Trainer {
                         locks.clear();
                     }
                 });
-                #[cfg(not(target_os = "android"))]
                 if self.show_settings {
                     egui::Frame::new().fill(panel_fill).inner_margin(12).corner_radius(8).show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        self.updater.settings(ui);
+                        #[cfg(not(target_os = "android"))]
+                        ui.add_enabled_ui(!self.updater.installing, |ui| self.installer.settings(ui));
+                        #[cfg(not(target_os = "android"))]
                         self.overlay.settings_ui(ui);
                     });
                 }

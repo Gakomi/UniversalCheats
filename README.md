@@ -5,6 +5,19 @@
 
 Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Experimental Android support covers RPG Maker and Ren'Py. Includes live search, a saved list of favorite values per game, CJK fonts and optional English translation.
 
+## Install and update
+
+Download your platform's file from [GitHub Releases](https://github.com/Gakomi/UniversalCheats/releases/latest). On Linux, run `chmod +x universal_cheats-linux-x86_64` before opening it. On first desktop launch choose **Install UniversalCheats to System** or **Keep portable**. Installation only affects your account. Open the installed copy from your application menu for future sessions.
+
+- **Linux / Steam Deck:** `./universal_cheats-linux-x86_64 --install` copies the executable to `~/.local/bin/universal_cheats` and installs the launcher and icon under `~/.local/share/`.
+- **Windows:** `universal_cheats-windows-x86_64.exe --install` installs to `%LOCALAPPDATA%\Programs\UniversalCheats` and adds a Start Menu shortcut. Add `--desktop` or select **Create Desktop shortcut** for a desktop link.
+- **Repair:** **Settings → Reinstall / Repair Desktop Shortcut** copies the running version to the install location if needed and recreates the shortcuts. On Windows check **Create Desktop shortcut** to repair that link.
+- **Android:** install `universal_cheats-android-arm64.apk`. See [Android setup](#android-arm64-android-11) for permissions and runtime requirements.
+
+On startup the app checks GitHub for a newer stable release in the background. `--wrap` skips both the startup check and installation prompt. **Settings → Check for Updates** runs a manual check. Disconnect any game, then select **One-Click Update** in the banner. The app checks the download's size, file header and GitHub SHA-256 digest.
+
+Desktop updates replace the running copy in its current directory and relaunch it. That directory must be writable. Android opens the system installer; allow **Install unknown apps** for UniversalCheats if asked and confirm installation. A matching signing key keeps app data and downloaded runners intact. **Do not uninstall to resolve a signature error** without backing up your data: uninstalling removes private files.
+
 ## Engine support
 
 | Engine | Compatibility |
@@ -279,7 +292,7 @@ rustup target add aarch64-linux-android
 bash android/build.sh
 ```
 
-Output: `target/release/apk/universal_cheats.apk`. For updates signed with the same key, configure GitHub Actions secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD`. Without a configured keystore each tag uses a new signing key, requiring uninstall and reinstall. Uninstalling removes private packages and translation data.
+Output: `target/release/apk/universal_cheats.apk`. The build fetches a SHA-256-pinned AndroidX Core archive for FileProvider. Release builds require GitHub Actions secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD`. Keep the same signing key across releases and back it up securely. The v0.3.3 and v0.3.4 APKs used different certificates. Updating either in place requires its original key.
 
 ## Adding UniversalCheats as a Non-Steam Game
 
@@ -308,15 +321,12 @@ cargo build --release --locked
 ### Steam Deck (Gaming Mode)
 
 1. Switch to **Desktop Mode** (`STEAM` button → **Power → Switch to Desktop**).
-2. Place the Linux `universal_cheats` binary in a permanent folder (for example, `~/Applications/universal_cheats`) and ensure it is executable:
-   ```bash
-   chmod +x ~/Applications/universal_cheats
-   ```
-3. Open Steam in Desktop Mode, click **Games → Add a Non-Steam Game to My Library…**, browse to `~/Applications/universal_cheats`, and add it.
+2. Install the Linux download using the first-run prompt above.
+3. Open Steam in Desktop Mode, click **Games → Add a Non-Steam Game to My Library…**, select **UniversalCheats** or browse to `~/.local/bin/universal_cheats`, and add it.
 4. Do **not** force a Proton compatibility tool on `UniversalCheats` itself—it is a native Linux binary.
 5. Return to **Gaming Mode**, find **UniversalCheats** in your Library under **Non-Steam**, and launch it.
 6. Use the D-pad and **A** to select your game from **Detected Steam Games** and click **Launch & Connect**.
-   - To use the game's Steam compatibility settings with Unity or Unreal, set the game's launch options to `"/home/deck/Applications/universal_cheats" --wrap %command%` and launch the game from its own Steam entry.
+   - To use the game's Steam compatibility settings with Unity or Unreal, set the game's launch options to `"/home/deck/.local/bin/universal_cheats" --wrap %command%` and launch the game from its own Steam entry.
 7. Toggle the overlay anytime with **`View + A`** or **`L1 + R1 + View`**, or the combination chosen in **Settings**.
 8. Use **Resume Game / Hide Overlay** (or press the combo again) to return cleanly to the game.
 

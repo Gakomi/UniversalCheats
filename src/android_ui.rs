@@ -21,7 +21,36 @@ thread_local! {
     pub static ACTIVITY: std::cell::RefCell<Option<android_activity::AndroidApp>> = const { std::cell::RefCell::new(None) };
 }
 
-fn dispatch(action: &str, pkg: &str, target: &str) -> i32 {
+pub fn cache_dir() -> Option<PathBuf> {
+    use jni::{
+        JavaVM, jni_sig, jni_str,
+        objects::{JObject, JString},
+    };
+    ACTIVITY.with_borrow(|app| {
+        let app = app.as_ref()?;
+        JavaVM::singleton()
+            .and_then(|vm| {
+                vm.with_local_frame(8, |env| {
+                    // AndroidApp owns the Activity reference throughout this JNI frame.
+                    let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr().cast()) };
+                    let result = env
+                        .call_method(
+                            &activity,
+                            jni_str!("updateCache"),
+                            jni_sig!("()Ljava/lang/String;"),
+                            &[],
+                        )?
+                        .l()?;
+                    Ok(PathBuf::from(
+                        JString::cast_local(env, result)?.try_to_string(env)?,
+                    ))
+                })
+            })
+            .ok()
+    })
+}
+
+pub fn dispatch(action: &str, pkg: &str, target: &str) -> i32 {
     use jni::{
         JavaVM, jni_sig, jni_str,
         objects::{JObject, JValue},

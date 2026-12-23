@@ -1,5 +1,24 @@
 fn main() {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winres::WindowsResource::new();
+        if cfg!(not(windows)) && std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-gnu") {
+            res.set_windres_path("x86_64-w64-mingw32-windres")
+                .set_ar_path("x86_64-w64-mingw32-ar");
+        }
+        res.set_icon("assets/icon.ico")
+            .compile()
+            .expect("Windows icon resource");
+        // GNU ld discards archive members without referenced symbols. Link
+        // the compiled resource directly into the binary as well.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+            println!(
+                "cargo:rustc-link-arg-bin=universal_cheats={}",
+                out.join("resource.o").display()
+            );
+        }
+    }
     for (name, source) in [
         ("mono", "mono/UniversalCheatsUnityBridge"),
         ("il2cpp", "il2cpp/UniversalCheatsUnityBridge"),

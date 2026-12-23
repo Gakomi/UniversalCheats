@@ -11,12 +11,15 @@ mod gamepad;
 #[cfg(target_os = "linux")]
 mod gamescope;
 #[cfg(not(target_os = "android"))]
+pub mod installer;
+#[cfg(not(target_os = "android"))]
 mod overlay;
 mod state;
 #[cfg(not(target_os = "android"))]
 mod steam;
 mod translator;
 mod ui;
+mod updater;
 
 #[cfg(not(target_os = "android"))]
 static GAMESCOPE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
@@ -97,6 +100,11 @@ pub fn run(
         android_app: Some(app),
         #[cfg(not(target_os = "android"))]
         viewport: eframe::egui::ViewportBuilder::default()
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+                    .expect("bundled icon"),
+            )
+            .with_app_id("universal_cheats")
             .with_visible(wrapped.is_none())
             .with_maximized(true)
             // Gamescope ignores maximizing and would stretch a small window.

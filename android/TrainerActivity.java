@@ -5,17 +5,58 @@ import android.content.Intent;
 import android.net.Uri;
 import android.os.*;
 import android.provider.Settings;
+import androidx.core.content.FileProvider;
 import java.io.File;
 
 public final class TrainerActivity extends NativeActivity {
     private static final String GN = "app.gamenative";
     private static final String CMOD = "com.winlator.cmod";
 
+    public String updateCache() { return getCacheDir().getAbsolutePath(); }
+
+    private int installUpdate() {
+        File apk = new File(getCacheDir(), "updates/universal_cheats-update.apk");
+        android.content.pm.PackageManager pm = getPackageManager();
+        android.content.pm.PackageInfo info = pm.getPackageArchiveInfo(apk.getPath(),
+                android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES);
+        if (info == null || !getPackageName().equals(info.packageName) || info.signingInfo == null)
+            return -1;
+        for (android.content.pm.Signature signer : info.signingInfo.getApkContentsSigners()) {
+            if (!pm.hasSigningCertificate(getPackageName(), signer.toByteArray(),
+                    android.content.pm.PackageManager.CERT_INPUT_RAW_X509)) return -1;
+        }
+        if (!pm.canRequestPackageInstalls()) {
+            runOnUiThread(() -> {
+                try {
+                    startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:" + getPackageName())), 42);
+                } catch (RuntimeException error) {
+                    android.widget.Toast.makeText(this, "Enable Install unknown apps in Settings",
+                            android.widget.Toast.LENGTH_LONG).show();
+                }
+            });
+            return 0;
+        }
+        Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".updates", apk);
+        startActivity(new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK));
+        return 1;
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == 42 && getPackageManager().canRequestPackageInstalls())
+            dispatch("update", "", "");
+    }
+
     // Called from android_main, on the native rendering thread.
     public int dispatch(String action, String pkg, String target) {
         Intent service = new Intent(this, BridgeService.class);
         try {
             switch (action) {
+                case "update":
+                    return installUpdate();
                 case "files":
                     if (Environment.isExternalStorageManager()) return 1;
                     try {

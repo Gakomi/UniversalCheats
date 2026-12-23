@@ -1,0 +1,4 @@
+-keep class io.github.gakomi.universalcheats.** { *; }
+-keep class androidx.core.content.FileProvider { public <init>(); }
+-dontwarn androidx.annotation.**
+-dontwarn kotlin.**

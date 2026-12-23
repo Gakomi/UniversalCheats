@@ -362,8 +362,23 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   intents and permissions) and `BridgeService` (notification and wake lock).
   GameNative or Winlator manages the container and runs the game.
   Test app switching, background lifetime and file restoration on a device.
-- `.github/workflows/release.yml` builds Linux, Windows and Android artifacts
-  for release tags. See the README for APK signing and installation.
+- `assets/icon.svg` is the source for desktop PNG/ICO and Android adaptive
+  foreground assets. `lib.rs` sets the eframe icon and `build.rs` embeds the
+  Windows resources. See `assets/README.md` for rendering commands.
+- `installer.rs` handles per-user desktop installation, the portable preference,
+  launcher repair and `--install` (`--desktop` on Windows). `--wrap` skips the
+  first-run prompt and startup network check.
+- `updater.rs` queries the latest GitHub release on a worker thread. Keep the
+  `v` + Cargo semver tag and `universal_cheats-linux-x86_64`,
+  `universal_cheats-windows-x86_64.exe`, `universal_cheats-android-arm64.apk`
+  names in sync with `.github/workflows/release.yml`. The updater requires
+  GitHub asset digests. Run `cargo test --locked --lib updater::tests::github_download -- --ignored`
+  to verify a live download without executing it.
+- Updates require user confirmation and an idle trainer. Desktop replacements
+  roll back on spawn failure. Android checks the package and signer and shares
+  only `cache/updates/` via AndroidX FileProvider. Keep JNI entry points in
+  `android/r8.pro`. Release CI requires a persistent `ANDROID_KEYSTORE_BASE64`
+  and `ANDROID_KEYSTORE_PASSWORD`; changing keys breaks in-place updates.
 
 ## Verification
 
