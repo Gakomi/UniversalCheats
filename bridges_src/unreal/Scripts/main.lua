@@ -63,11 +63,12 @@ local locks, tracks = {}, {}
 local found, job = {}, nil
 local view = ""
 local original, applied, changedWorld
+local speed
 local message = ""
 
 local function restore()
-    if applied and valid(changedWorld) and changedWorld.TimeDilation == applied then
-        changedWorld.TimeDilation = original
+    if applied and valid(changedWorld) and (speed or changedWorld.TimeDilation == applied) then
+        changedWorld.TimeDilation = speed and 1 or original
     end
     changedWorld, applied = nil, nil
 end
@@ -445,6 +446,17 @@ end
 
 -- Only accept the trainer's fixed scalar command format. No Lua evaluation.
 local function apply(line)
+    local factor = line:match('^%s*{%s*"cmd"%s*:%s*"set_speed"%s*,%s*"speed"%s*:%s*([%d%.]+)%s*}%s*$')
+    if factor then
+        factor = parseScale(factor)
+        assert(factor >= 0.25, "Invalid speed")
+        speed = factor
+        if factor == 1 then
+            setScale(1)
+            speed, changedWorld, applied = nil, nil, nil
+        end
+        return
+    end
     local op, rest = line:match('^{"op":"(%a+)",(.*)$')
     if op then line = "{" .. rest end
     local action, id, kind, value = line:match(
@@ -490,6 +502,7 @@ local function apply(line)
     elseif action == "clear" then
         found, job = {}, nil
     elseif action == "scale" then
+        speed = nil
         setScale(parseScale(value))
     else
         local slot = find(action, id, kind)
@@ -624,6 +637,7 @@ local function step()
         if work() or bind() then due = true end
         message = problem or message
         hold()
+        if speed then pcall(setScale, speed) end
         if due and not pending then
             nextFrame = TICKS + FRAME
             return snapshot()

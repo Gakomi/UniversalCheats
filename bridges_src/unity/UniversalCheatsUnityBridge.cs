@@ -88,6 +88,8 @@ namespace UniversalCheats
     public sealed class Command
     {
         public string op, type, action, id, kind, value;
+        public string cmd;
+        public float speed;
     }
 
     internal sealed class Bridge
@@ -109,6 +111,7 @@ namespace UniversalCheats
         private float quietUntil, nextSnapshot, nextPrefs, nextWindow, nextBind, bindDelay = FirstBind;
         private int scene;
         private float? originalScale, appliedScale;
+        private float? speed;
         private string message = "", view = "", filter = "";
         private bool scanned, stopped, borderless, stale = true, scenes = true;
         private volatile bool connected;
@@ -205,7 +208,9 @@ namespace UniversalCheats
         // Undo the time scale and drop everything that belongs to a connection.
         private void Release()
         {
-            if (originalScale.HasValue && Time.timeScale == appliedScale) Time.timeScale = originalScale.Value;
+            if (speed.HasValue) Time.timeScale = 1f;
+            else if (originalScale.HasValue && Time.timeScale == appliedScale) Time.timeScale = originalScale.Value;
+            speed = null;
             originalScale = null;
             while (commands.TryDequeue(out _)) { }
             slots.Clear();
@@ -328,6 +333,7 @@ namespace UniversalCheats
                 } catch (Exception e) { bind = null; nextBind = now + 60; message = "Quick list: " + e.Message; }
             }
             Hold(now);
+            if (speed.HasValue && Time.timeScale != speed.Value) Time.timeScale = speed.Value;
             if (now < nextSnapshot) return;
             nextSnapshot = now + 0.35f;
             Interlocked.Exchange(ref latest, new Frame { unity = new Snapshot {
@@ -588,6 +594,12 @@ namespace UniversalCheats
 
         private void Apply(Command cmd)
         {
+            if (cmd.cmd == "set_speed" && cmd.speed >= 0.25f && cmd.speed <= 10f) {
+                Time.timeScale = cmd.speed;
+                originalScale = null;
+                speed = cmd.speed == 1f ? (float?)null : cmd.speed;
+                return;
+            }
             if (cmd.type != "unity") return;
             if (cmd.action == "scan") { DiscoverKeys(); scan = null; stale = true; return; }
             if (cmd.action == "class") { filter = cmd.id.Trim(); scan = null; stale = true; return; }
@@ -601,6 +613,7 @@ namespace UniversalCheats
             if (cmd.action == "scale") {
                 float scale = (float)Parse("Float", cmd.value);
                 CheckScale(scale);
+                speed = null;
                 SetScale(scale);
                 return;
             }

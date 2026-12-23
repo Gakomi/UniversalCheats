@@ -28,6 +28,8 @@ mod memory;
 pub(super) use memory::Process;
 #[cfg(target_os = "linux")]
 pub(super) use memory::adopt_descendants;
+#[cfg(target_os = "linux")]
+pub(super) use memory::configure_speed;
 
 pub(super) struct WolfRpg;
 
@@ -352,6 +354,8 @@ struct Command {
 }
 
 struct Engine {
+    speed: f32,
+    speed_available: bool,
     process: Process,
     buffer: Vec<u8>,
     kind: Kind,
@@ -367,6 +371,8 @@ struct Engine {
 impl Engine {
     fn new(process: Process) -> Self {
         Self {
+            speed: 1.,
+            speed_available: false,
             process,
             buffer: vec![0; CHUNK + 8],
             kind: Kind::Int,
@@ -689,7 +695,7 @@ impl Engine {
             .collect();
         let copied: usize = self.blocks.iter().map(Block::count).sum();
         serde_json::json!({"type": "unity", "unity": {
-            "scale": 1,
+            "scale": self.speed, "speed_available": self.speed_available,
             "rows": rows,
             "message": self.message,
             "matches": self.matches.addresses.len() + copied,
@@ -724,9 +730,11 @@ impl Closing {
 }
 
 /// Serves one game process until it ends or the trainer disconnects.
-pub(super) async fn run(process: Process, stream: DuplexStream) {
+pub(super) async fn run(process: Process, stream: DuplexStream, _token: &str) {
     let mut lines = Framed::new(stream, LinesCodec::new());
     let mut engine = Engine::new(process);
+    #[cfg(target_os = "linux")]
+    let mut runner: Option<memory::SpeedRunner> = None;
     let mut closing = Closing::default();
     let mut tick = tokio::time::interval(FREEZE);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -736,12 +744,32 @@ pub(super) async fn run(process: Process, stream: DuplexStream) {
         tokio::select! {
             line = lines.next() => {
                 let Some(Ok(line)) = line else { return };
-                let Ok(command) = serde_json::from_str(&line) else { continue };
-                if engine.command(command).is_err() { return; }
+                if let Ok(command) = serde_json::from_str(&line) {
+                    if engine.command(command).is_err() { return; }
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if let Some(runner) = runner.as_mut()
+                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
+                        && value["cmd"] == "set_speed"
+                        && let Some(speed) = value["speed"].as_f64()
+                        && (0.25..=10.).contains(&speed)
+                    {
+                        match runner.set(speed as f32).await {
+                            Ok(speed) => { engine.speed = speed; engine.message.clear(); }
+                            Err(e) => engine.message = format!("Proton-SpeedHack: {e}"),
+                        }
+                    }
+                }
                 show = true;
             }
             _ = tick.tick() => {
                 if !engine.process.alive() { return; }
+                // Proton starts its signal listener alongside the game.
+                #[cfg(target_os = "linux")]
+                if runner.is_none() && ticks < 5 * LOOK && ticks.is_multiple_of(LOOK) {
+                    runner = memory::SpeedRunner::find(_token);
+                    engine.speed_available = runner.is_some();
+                }
                 if ticks.is_multiple_of(LOOK)
                     && closing.hung(engine.process.has_window(), Instant::now())
                 {

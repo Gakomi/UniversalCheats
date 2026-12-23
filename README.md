@@ -20,6 +20,19 @@ Select the game folder or executable, or choose a detected Steam game. Back up y
 
 UniversalCheats checks the game directory for anti-cheat markers including EasyAntiCheat, BattlEye, ACE and Vanguard. A match or unreadable directory blocks bridge installation. The scan cannot certify offline play or detect every protection system. It skips linked subdirectories and cannot see system-wide services. If unsure, do not launch.
 
+## Speed Hack
+
+Once connected, use the **0.25×–10×** slider or **1×**, **1.5×**, **2×**, **3×**, **5×**, **10×** buttons at the top of the engine’s first tab. Choose **1×** to return control to the game. Speed resets on disconnect.
+
+On desktop, **Settings → Speed Toggle (1× ↔ Fast Speed)** lets you choose a keyboard key, controller combination, or both. The shortcuts start disabled. The fast target defaults to **3×**. Tap the shortcut while playing to switch speeds with the overlay closed. Choose a different binding from the overlay toggle. If global keys are unavailable (for example on native Wayland), use the controller option.
+
+- **RPG Maker → Party & Gold:** MV/MZ advance game logic independently of rendering and WebAudio. XP/VX/VX Ace adjust the original frame rate and balance logic updates against rendered frames. No special Proton build is needed.
+- **Ren'Py → Store Variables:** Changes dialogue, skip and auto-forward timing, pauses, transitions and animations. Instant text stays instant. The bridge restores the original preferences.
+- **Unity, Unreal and Godot → Speed & TimeScale:** The bridge keeps applying the speed, including after scene changes. This can interfere with games that pause by setting their time scale to zero. Real-time effects and audio can run at their usual speed. **Advanced** retains the older one-time scale and lock controls.
+- **WOLF RPG Editor → Search by Value:** On Linux, select [Proton-SpeedHack](https://github.com/LtSquigs/Proton-SpeedHack) (8.0-5 signal interface) for a direct launch, or wrap its Proton command. UniversalCheats configures the runner automatically. The bar is disabled without a compatible helper, including on Windows and stock Proton. The helper accepts tenths (0.25× rounds to 0.3×); the displayed value is the requested rounded speed. Avoid using the runner's own shortcut during the session.
+
+Start with a small increase. High speeds can skip visual details, make input harder to time or cause physics issues. Custom engine scripts may change the result.
+
 ## Automatic loader setup (Unity and Unreal)
 
 Unity and Unreal games need a mod loader: BepInEx or UE4SS. If the game already has one, UniversalCheats uses it and only adds and removes its own plugin or mod. If not, the game panel shows **Will auto-provision temporary BepInEx** or **UE4SS**, and **Launch & Connect** does the rest:
@@ -52,7 +65,7 @@ Earlier versions started these games in a separate prefix. Progress from such a 
 
 Select the game root or `Project/Binaries/Win64/Project-Win64-Shipping.exe`. Select the specific shipping executable if several exist. An existing UE4SS is used if `UE4SS.dll` and `Mods/` are beside that executable or under `ue4ss/`. LuaSocket is not needed: the mod and trainer exchange small files in the mod's `ipc` folder. If the trainer stays at **Waiting for game**, check `UE4SS.log`; UE4SS may not support that game.
 
-- **Speed & TimeScale** edits `WorldSettings.TimeDilation` from 0.05× to 10×. On disconnect the mod restores the original value if the game still uses the trainer setting.
+- **Speed & TimeScale** controls `WorldSettings.TimeDilation`. Advanced one-time edits support 0.05× to 10×.
 - **Globals** lists the game instance, game mode, game state, player state, player controller and controlled pawn. It is read again every few seconds and after a level change. **Object & Property Inspector** scans all player controllers, player states and pawns. Enter a short class name and choose **Find class** to add another class. Integer, float and boolean properties can be edited, including those in simple structs. Network and input settings that every actor has are left out. Scans are limited to 128 objects and snapshots to 4,096 properties.
 - **Search by Value** finds a number anywhere in the game. See [Search by Value](#search-by-value).
 - **☆** pins a property to the [★ Quick tab](#-quick-tab). Disconnecting leaves property edits in place; games may save those changes.
@@ -63,7 +76,7 @@ The temporary mod is `Mods/UniversalCheatsUEBridge/`. A temporary UE4SS is insta
 
 Select an offline game. An existing **BepInEx 5 (Mono)** or **BepInEx 6 (IL2CPP)** is used as it is. An incomplete `BepInEx/` folder must be completed or removed first. Unknown backends are detection-only.
 
-- **Speed & TimeScale:** Set scaled time from 0× to 10×. Games can override the setting or use unscaled time.
+- **Speed & TimeScale** controls `Time.timeScale`. Advanced one-time edits also allow 0× (pause).
 - **PlayerPrefs:** Scan saved keys or look up an exact key. **Set saves edits to disk immediately.** Back up preferences first.
 - **Class & Object Inspector:** Search active components by class, object, field or value. Large games show the first 4,096 fields; use **Find in game** with part of a class or object name to list others. Engine and interface classes appear only this way. The list is updated when you press **Rescan** and a few seconds after a scene change. The inspector supports mutable integer, float, boolean and string fields.
 - **Search by Value:** Find a number in any active component. See [Search by Value](#search-by-value).
@@ -77,7 +90,7 @@ In exclusive full screen a game minimizes itself when the overlay opens. The tra
 
 Select the game's executable (`.exe`, `.x86_64`) or its folder. Games are recognized by a Godot resource pack, either `<Game>.pck` beside the executable or inside it. The badge shows the major version and whether the game uses C#.
 
-- **Speed & TimeScale** edits `Engine.time_scale` from 0.05× to 10×. On disconnect the original value returns if the game still uses the trainer setting.
+- **Speed & TimeScale** controls `Engine.time_scale`. Advanced one-time edits support 0.05× to 10×.
 - **Autoloads & Globals** lists the variables of the game's autoloads, the singletons where many games keep money and progress. It updates every few seconds.
 - **Node & Property Inspector** lists the script variables of all nodes, the current scene first. **Rescan** updates the list.
 - **Search by Value** finds a number in any node. See [Search by Value](#search-by-value).

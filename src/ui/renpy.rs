@@ -43,6 +43,9 @@ impl Inspector {
             return;
         };
         let mut state = state.lock().unwrap();
+        if self.tab == 0 {
+            super::speed_bar(ui, session, &mut state, message);
+        }
         if self.tab == SEARCH {
             let engine = EngineKind::RenPy;
             return scan::show(

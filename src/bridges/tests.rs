@@ -330,22 +330,18 @@ fn godot_round_trip() {
     wait("rejected speed", &|d| {
         !d.message.is_empty() && d.scale == 1.
     });
-    send("scale", "", "Float", "2");
+    session.set_speed(2.).unwrap();
     wait("speed", &|d| d.scale == 2. && d.message.is_empty());
     let target = search_and_pin(&session, &state, "Global.gold", "43", "99");
+    session.set_speed(3.).unwrap();
     send("class", "", "", "");
     send("view", "global", "", "");
-    lock_until(
-        &session,
-        &state,
-        [target, unity_edit("scale", "", "Float", "3")],
-        |s| {
-            s.unity
-                .rows
-                .iter()
-                .any(|r| r.name == "held" && r.value.parse::<i32>().unwrap() >= 20)
-        },
-    );
+    lock_until(&session, &state, [target], |s| {
+        s.unity
+            .rows
+            .iter()
+            .any(|r| r.name == "held" && r.value.parse::<i32>().unwrap() >= 20)
+    });
     session.disconnect().unwrap();
     // Nothing is left behind, even though the game still runs.
     assert_eq!(files(&game.root), before);
@@ -425,7 +421,7 @@ fn unreal_mock_round_trip() {
             if data.rows.len() == 2 && !sent {
                 send("lookup", "Inventory", "", "");
             } else if data.rows.len() == 3 && !sent {
-                send("scale", "", "Float", "2");
+                session.set_speed(2.).unwrap();
                 for row in &data.rows {
                     let value = match row.name.as_str() {
                         "金" => "42",
@@ -448,12 +444,10 @@ fn unreal_mock_round_trip() {
         std::thread::sleep(Duration::from_millis(40));
     }
     let target = search_and_pin(&session, &state, "GameInstance.金", "42", "99");
-    lock_until(
-        &session,
-        &state,
-        [target, unity_edit("scale", "", "Float", "3")],
-        |_| root.join("restored.held").exists(),
-    );
+    session.set_speed(3.).unwrap();
+    lock_until(&session, &state, [target], |_| {
+        root.join("restored.held").exists()
+    });
     session.disconnect().unwrap();
     assert!(!dir.exists());
     while !restored.exists() && start.elapsed() < Duration::from_secs(10) {
@@ -533,7 +527,7 @@ fn unity_mock_round_trip() {
                 ];
                 if !sent {
                     assert!(snapshot.labels().any(|label| label.contains("勇者")));
-                    send("scale", "", "Float", "2");
+                    session.set_speed(2.).unwrap();
                     for (name, value) in expected {
                         let row = data.rows.iter().find(|r| r.name == name).unwrap();
                         send(&row.group, &row.id, &row.kind, value);
@@ -568,12 +562,8 @@ fn unity_mock_round_trip() {
     coins("6");
     send("path", "PlayerPrefs/coins", "Int", "8");
     coins("8");
-    lock_until(
-        &session,
-        &state,
-        [target, unity_edit("scale", "", "Float", "3")],
-        |_| root.join("held").exists(),
-    );
+    session.set_speed(3.).unwrap();
+    lock_until(&session, &state, [target], |_| root.join("held").exists());
     session.disconnect().unwrap();
     assert!(
         !root
@@ -611,7 +601,7 @@ default _private_value = 19
 label main_menu:
     $ import time
     $ deadline = time.time() + 15
-    while time.time() < deadline and money != 43:
+    while time.time() < deadline and (money != 43 or affection != 7.5):
         $ renpy.pause(0.1, hard=True)
     $ kept = 0
     while time.time() < deadline and kept < 12:
@@ -647,6 +637,7 @@ label main_menu:
             let snapshot = state.lock().unwrap();
             let store = &snapshot.store;
             if !sent && store.get("money") == Some(&json!(42)) {
+                session.set_speed(1.5).unwrap();
                 assert!(!store.contains_key("_private_value") && !store.contains_key("bag"));
                 assert_eq!(store["hero"], "夏");
                 for (key, value) in [
@@ -664,6 +655,7 @@ label main_menu:
                 }
                 sent = true;
             } else if sent
+                && snapshot.speed == Some(1.5)
                 && store["money"] == 43
                 && store["affection"] == 2.25
                 && store["met"] == true
@@ -1108,6 +1100,13 @@ fn end_to_end() {
         let state = SharedState::default();
         let mut session = launch_and_connect(&game, state.clone(), &options).unwrap();
         wait(|| session.live(), &session);
+        assert_eq!(state.lock().unwrap().speed, Some(1.));
+        for speed in [0.25, 1.5, 10., 1.] {
+            session.set_speed(speed).unwrap();
+            wait(|| state.lock().unwrap().speed == Some(speed), &session);
+        }
+        assert!(session.set_speed(f32::NAN).is_err());
+        assert!(session.set_speed(10.1).is_err());
         assert_eq!(state.lock().unwrap().items[&1].name, "Potion");
         for edit in [
             Edit::Gold { value: 500 },

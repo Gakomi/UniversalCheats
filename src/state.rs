@@ -191,6 +191,8 @@ pub struct UnityRow {
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct UnityState {
+    #[serde(default)]
+    pub speed_available: bool,
     pub scale: f32,
     pub rows: Vec<UnityRow>,
     pub message: String,
@@ -219,6 +221,7 @@ pub struct Named<T> {
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct GameState {
+    pub speed: Option<f32>,
     /// Trainer-side only. Snapshots from the game never contain locks.
     #[serde(skip)]
     pub locks: Locks,

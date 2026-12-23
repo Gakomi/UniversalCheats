@@ -6,6 +6,46 @@
     "use strict";
     var socket = new WebSocket("__BRIDGE_URL__");
     var timer, last = "", locks = {}, toggleCode = 33;
+    var speed = 1, speedAccum = 0, original;
+
+    function updateMain() {
+        // MZ's PIXI ticker already accounts for elapsed time and renders.
+        var mz = typeof this.determineRepeatNumber === "function";
+        var elapsed = 1;
+        if (!mz && this._deltaTime && typeof this._currentTime === "number") {
+            var now = performance.now();
+            elapsed = Math.max(0, Math.min((now - this._currentTime) / 1000, 0.25)) / this._deltaTime;
+            this._currentTime = now;
+        }
+        speedAccum += speed * elapsed;
+        var ticks = Math.floor(speedAccum + 1e-9);
+        speedAccum -= ticks;
+        for (var i = 0; i < ticks; ++i) {
+            if (mz) original.apply(this, arguments);
+            else {
+                this.updateInputData();
+                this.changeScene();
+                this.updateScene();
+            }
+        }
+        if (!mz) {
+            this.renderScene();
+            if (this.requestUpdate) this.requestUpdate();
+        }
+    }
+
+    function setSpeed(value) {
+        if (typeof value !== "number" || !isFinite(value)) return;
+        speed = Math.max(0.25, Math.min(value, 10));
+        speedAccum = 0;
+        if (speed === 1) {
+            if (original && SceneManager.updateMain === updateMain) SceneManager.updateMain = original;
+            original = null;
+        } else if (!original) {
+            original = SceneManager.updateMain;
+            SceneManager.updateMain = updateMain;
+        }
+    }
 
     function ready() {
         return window.$gameParty && window.$gameActors && window.$gameSwitches &&
@@ -45,7 +85,7 @@
             if (id && item) items[id] = { name: item.name, value: $gameParty._items[id] || 0 };
         });
         return {
-            gold: $gameParty._gold, actors: actors, items: items,
+            speed: speed, gold: $gameParty._gold, actors: actors, items: items,
             switches: named($dataSystem.switches, $gameSwitches._data, false),
             variables: named($dataSystem.variables, $gameVariables._data, 0)
         };
@@ -162,7 +202,8 @@
                 hold();
                 return;
             }
-            apply(c);
+            if (c.cmd === "set_speed") setSpeed(c.speed);
+            else apply(c);
         }
         catch (error) { report(error); }
         last = "";
@@ -178,6 +219,7 @@
     }
     if (window.addEventListener) window.addEventListener("keydown", toggleKey, false);
     socket.onclose = function () {
+        setSpeed(1);
         clearInterval(timer);
         locks = {};
         if (window.removeEventListener) window.removeEventListener("keydown", toggleKey, false);

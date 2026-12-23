@@ -147,7 +147,7 @@ struct Status {
     connected: bool,
     toggle: bool,
     text: String,
-    edits: Option<mpsc::Sender<Edit>>,
+    edits: Option<mpsc::Sender<String>>,
 }
 
 pub struct Session {
@@ -193,6 +193,15 @@ impl Session {
         self.status.borrow().edits.is_some()
     }
     pub fn send(&self, edit: Edit) -> Result<(), String> {
+        self.enqueue(serde_json::to_string(&edit).map_err(|e| e.to_string())?)
+    }
+    pub fn set_speed(&self, speed: f32) -> Result<(), String> {
+        if !(0.25..=10.0).contains(&speed) {
+            return Err("Speed must be between 0.25× and 10×".into());
+        }
+        self.enqueue(format!(r#"{{"cmd":"set_speed","speed":{speed}}}"#))
+    }
+    fn enqueue(&self, edit: String) -> Result<(), String> {
         self.status
             .borrow()
             .edits
@@ -308,6 +317,11 @@ pub(super) fn launch_and_connect(
             #[cfg(target_os = "linux")]
             {
                 super::wolfrpg::adopt_descendants()?;
+                super::wolfrpg::configure_speed(
+                    &mut command,
+                    &path,
+                    options.settings.lock().unwrap().fast_speed(),
+                );
                 launcher::release_pipes(&mut command);
             }
             Installation::None
@@ -327,6 +341,15 @@ pub(super) fn launch_and_connect(
             _ => command,
         };
     }
+    #[cfg(not(target_os = "android"))]
+    let speed_token = if command
+        .get_envs()
+        .any(|(k, _)| k == "UNIVERSALCHEATS_WOLF_SPEED")
+    {
+        path.clone()
+    } else {
+        String::new()
+    };
     #[cfg(not(target_os = "android"))]
     let mut launch_details = launcher::details(&command);
     #[cfg(target_os = "android")]
@@ -413,7 +436,7 @@ pub(super) fn launch_and_connect(
                     result = async {
                         #[cfg(not(target_os = "android"))]
                         if let Some(exe) = memory {
-                            return serve_memory(&exe, &state, &tx).await;
+                            return serve_memory(&exe, &state, &tx, &speed_token).await;
                         }
                         match files {
                             // The bound port still keeps other sessions out.
@@ -441,6 +464,7 @@ async fn serve_memory(
     exe: &std::path::Path,
     state: &SharedState,
     status: &watch::Sender<Status>,
+    token: &str,
 ) -> io::Result<String> {
     use super::wolfrpg;
     use std::time::Instant;
@@ -454,7 +478,7 @@ async fn serve_memory(
                 let (session, side) = tokio::io::duplex(1024 * 1024);
                 // The engine closes its side when the game exits.
                 tokio::join!(
-                    wolfrpg::run(process, side),
+                    wolfrpg::run(process, side, token),
                     exchange(Framed::new(session, LinesCodec::new()), state, status, None),
                 );
                 // One that ends right away was a launcher or is starting again.
@@ -527,7 +551,7 @@ async fn exchange<S, E>(
 ) where
     S: Stream<Item = Result<String, E>> + Sink<String> + Unpin,
 {
-    let (edits, mut commands) = mpsc::channel::<Edit>(128);
+    let (edits, mut commands) = mpsc::channel::<String>(128);
     status.send_modify(|s| {
         s.connected = true;
         s.text = "Connected · Load a save or start a game".into();
@@ -554,12 +578,11 @@ async fn exchange<S, E>(
                     if socket.send(text).await.is_err() { break 'session; }
                 }
             }
-            Some(edit) = commands.recv() => {
+            Some(text) = commands.recv() => {
                 // An unlock must reach the bridge before edits made after it.
                 for text in freeze.commands(state) {
                     if socket.send(text).await.is_err() { break 'session; }
                 }
-                let Ok(text) = serde_json::to_string(&edit) else { continue };
                 if socket.send(text).await.is_err() { break; }
             }
             frame = socket.next() => {
@@ -568,6 +591,7 @@ async fn exchange<S, E>(
                         Ok(Incoming {kind: Kind::Overlay,..}) => status.send_modify(|s| s.toggle = !s.toggle),
                         Ok(Incoming {kind: Kind::Unity, unity: Some(unity), ..}) => {
                             let mut state = state.lock().unwrap();
+                            state.speed = Some(unity.scale);
                             state.unity = unity;
                             freeze.observe(&state);
                             drop(state);
@@ -642,7 +666,7 @@ async fn rgss_tcp_protocol() {
         client.send(r#"{"type":"snapshot","state":{"gold":42,"actors":{},"items":{},"switches":{},"variables":{}}}"#).await.unwrap();
         let sender = rx.wait_for(|s| s.edits.is_some()).await.unwrap().edits.clone().unwrap();
         assert_eq!(state.lock().unwrap().gold, 42);
-        sender.send(Edit::Item { id: 5, value: 9 }).await.unwrap();
+        sender.send(serde_json::to_string(&Edit::Item { id: 5, value: 9 }).unwrap()).await.unwrap();
         assert_eq!(client.next().await.unwrap().unwrap(), r#"{"type":"item","id":5,"value":9}"#);
         let lock = r#"{"op":"lock","type":"gold","value":42}"#;
         state.lock().unwrap().locks.insert(LockKey::Gold, Edit::Gold { value: 42 });
@@ -651,7 +675,7 @@ async fn rgss_tcp_protocol() {
         client.send(r#"{"type":"snapshot","state":{"gold":7,"actors":{},"items":{},"switches":{},"variables":{}}}"#).await.unwrap();
         assert_eq!(client.next().await.unwrap().unwrap(), lock);
         state.lock().unwrap().locks.clear();
-        sender.send(Edit::Gold { value: 1 }).await.unwrap();
+        sender.send(serde_json::to_string(&Edit::Gold { value: 1 }).unwrap()).await.unwrap();
         assert_eq!(client.next().await.unwrap().unwrap(), r#"{"op":"unlock","type":"gold","value":42}"#);
         assert_eq!(client.next().await.unwrap().unwrap(), r#"{"type":"gold","value":1}"#);
     }).await.unwrap();
@@ -685,7 +709,7 @@ async fn loopback_protocol() {
         client.send(Message::text(r#"{"type":"snapshot","state":{"gold":100,"actors":{},"items":{},"switches":{},"variables":{"7":{"name":"Score","value":-42}}}}"#)).await.unwrap();
         let sender = rx.wait_for(|s| s.edits.is_some()).await.unwrap().edits.clone().unwrap();
         assert_eq!(state.lock().unwrap().variables[&7].value, -42);
-        sender.send(Edit::Gold { value: 123 }).await.unwrap();
+        sender.send(serde_json::to_string(&Edit::Gold { value: 123 }).unwrap()).await.unwrap();
         let frame = client.next().await.unwrap().unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(frame.to_text().unwrap()).unwrap(), serde_json::json!({"type":"gold","value":123}));
         settings.lock().unwrap().toggle_key = crate::config::ToggleKey::F8;

@@ -4,6 +4,9 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const root = fs.existsSync("www") ? "www/js/" : "js/";
 global.window = global;
+global.SceneManager = {
+    updateMain() {}, updateInputData() {}, changeScene() {}, updateScene() {}, renderScene() {}
+};
 let frames = [];
 global.requestAnimationFrame = callback => frames.push(callback);
 global.$gameParty = {

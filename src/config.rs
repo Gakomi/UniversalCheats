@@ -10,11 +10,26 @@ use std::{
 
 pub type SharedSettings = Arc<Mutex<AppSettings>>;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub toggle_key: ToggleKey,
     pub toggle_pad: PadCombo,
+    pub speed_key: Option<ToggleKey>,
+    pub speed_pad: PadCombo,
+    pub fast_percent: u16,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            toggle_key: ToggleKey::default(),
+            toggle_pad: PadCombo::default(),
+            speed_key: None,
+            speed_pad: PadCombo::Disabled,
+            fast_percent: 300,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +192,9 @@ impl PadCombo {
 
 #[cfg(not(target_os = "android"))]
 impl AppSettings {
+    pub fn fast_speed(self) -> f32 {
+        f32::from(self.fast_percent.clamp(105, 1000)) / 100.0
+    }
     /// Active shortcuts for the header and tooltips.
     pub fn shortcuts(&self) -> String {
         match self.toggle_pad {
@@ -330,6 +348,9 @@ fn settings_round_trip_and_fall_back() {
             let settings = AppSettings {
                 toggle_key,
                 toggle_pad,
+                speed_key: Some(ToggleKey::F6),
+                speed_pad: PadCombo::Sticks,
+                fast_percent: 155,
             };
             settings.write(&path).unwrap();
             assert_eq!(AppSettings::read(&path), settings);
@@ -337,6 +358,9 @@ fn settings_round_trip_and_fall_back() {
     }
     fs::write(&path, r#"{"toggle_key":"F8"}"#).unwrap();
     assert_eq!(AppSettings::read(&path).toggle_key, ToggleKey::F8);
+    assert_eq!(AppSettings::read(&path).speed_key, None);
+    assert_eq!(AppSettings::read(&path).speed_pad, PadCombo::Disabled);
+    assert_eq!(AppSettings::read(&path).fast_speed(), 3.);
     fs::write(&path, r#"{"toggle_key":"Nope"}"#).unwrap();
     assert_eq!(AppSettings::read(&path), AppSettings::default());
 }

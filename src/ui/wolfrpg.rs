@@ -66,6 +66,12 @@ impl Inspector {
             return;
         };
         let state = &mut *state;
+        ui.add_enabled_ui(state.unity.speed_available, |ui| {
+            super::speed_bar(ui, session, state, message);
+        });
+        if !state.unity.speed_available {
+            ui.weak("WOLF speed requires a Linux launch through Proton-SpeedHack.");
+        }
         state.names = quick.names();
         let (data, locks) = (&state.unity, &mut state.locks);
         let mut send = |locks: &mut Locks, edit| *message = submit(session, locks, edit);

@@ -90,6 +90,9 @@ impl Inspector {
             return;
         };
         let mut state = state.lock().unwrap();
+        if self.tab == 0 {
+            super::speed_bar(ui, session, &mut state, message);
+        }
         let GameState {
             unity: data, locks, ..
         } = &mut *state;
@@ -98,38 +101,29 @@ impl Inspector {
             super::status_banner(ui, &data.message);
         }
         if self.tab == 0 {
-            ui.heading(format!("Time scale · {:.2}×", data.scale));
-            let mut scale = data.scale;
-            let restore = command("scale", "", "Float", scale.to_string());
-            highlight(ui, locks.contains_key(&restore.key()), 34.);
-            ui.horizontal(|ui| {
-                lock_button(ui, locks, restore);
-                if ui
-                    .add(
-                        egui::Slider::new(&mut scale, (if unity { 0.0 } else { 0.05 })..=10.0)
-                            .step_by(0.05),
-                    )
-                    .changed()
-                {
-                    send(locks, command("scale", "", "Float", scale.to_string()));
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                for speed in [0.0, 0.5, 1.0, 2.0, 4.0] {
-                    if !unity && speed == 0.0 {
-                        continue;
+            ui.collapsing("Advanced · one-time scale and lock", |ui| {
+                let mut scale = data.scale;
+                let restore = command("scale", "", "Float", scale.to_string());
+                highlight(ui, locks.contains_key(&restore.key()), 34.);
+                ui.horizontal(|ui| {
+                    lock_button(ui, locks, restore);
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut scale, (if unity { 0.0 } else { 0.05 })..=10.0)
+                                .step_by(0.05),
+                        )
+                        .changed()
+                    {
+                        send(locks, command("scale", "", "Float", scale.to_string()));
                     }
-                    if ui.button(format!("{speed}×")).clicked() {
-                        send(locks, command("scale", "", "Float", speed.to_string()));
-                    }
-                }
-            });
-            ui.weak(if unreal {
-                "WorldSettings.TimeDilation · Games may override this value."
-            } else if godot {
-                "Engine.time_scale · Games may override this value or use real time."
-            } else {
-                "0× pauses scaled time. Games may override this value or use unscaled time."
+                });
+                ui.weak(if unreal {
+                    "WorldSettings.TimeDilation · Games may override this value."
+                } else if godot {
+                    "Engine.time_scale · Games may override this value or use real time."
+                } else {
+                    "0× pauses scaled time. Games may override this value or use unscaled time."
+                });
             });
             return;
         }

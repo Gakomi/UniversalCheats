@@ -15,6 +15,40 @@ mod scan;
 mod unity;
 mod wolfrpg;
 
+fn change_speed(session: &Session, state: &mut GameState, speed: f32, message: &mut String) {
+    if let Err(error) = session.set_speed(speed) {
+        *message = error;
+    } else {
+        state
+            .locks
+            .remove(&LockKey::Unity("scale".into(), String::new()));
+        state.speed = Some(speed);
+    }
+}
+
+fn speed_bar(ui: &mut Ui, session: &Session, state: &mut GameState, message: &mut String) {
+    let mut speed = state.speed.unwrap_or(1.);
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Speed Hack");
+        let slider = egui::Slider::new(&mut speed, 0.25..=10.)
+            .step_by(0.05)
+            .fixed_decimals(2)
+            .suffix("×")
+            .clamping(egui::SliderClamping::Edits);
+        if ui.add(slider).changed() {
+            change_speed(session, state, speed, message);
+        }
+        for value in [1., 1.5, 2., 3., 5., 10.] {
+            if ui
+                .selectable_label(speed == value, format!("{value}×"))
+                .clicked()
+            {
+                change_speed(session, state, value, message);
+            }
+        }
+    });
+}
+
 /// Leaves 1066 points of the Steam Deck's 1280 pixels.
 #[cfg(not(target_os = "android"))]
 const DECK_ZOOM: f32 = 1.2;
@@ -356,6 +390,7 @@ impl Trainer {
             .overlay
             .waiting_for_toggle(self.session.as_ref().is_some_and(Session::toggle))
         {
+            self.handle_speed_toggle();
             if self.session.as_ref().is_some_and(Session::finished) {
                 self.disconnect();
                 return false;
@@ -898,6 +933,9 @@ impl Trainer {
             let bar = &mut self.search;
             return scan::show(ui, bar, quick, engine, session, state, translator, message);
         }
+        if self.tab == Tab::Party {
+            speed_bar(ui, session, state, message);
+        }
         let locks = &mut state.locks;
         let mut edited = None;
         match self.tab {
@@ -1304,6 +1342,30 @@ impl eframe::App for Trainer {
 }
 
 impl Trainer {
+    #[cfg(not(target_os = "android"))]
+    fn handle_speed_toggle(&mut self) {
+        if std::mem::take(&mut self.overlay.speed_toggle)
+            && let Some(session) = self.session.as_ref().filter(|s| s.live())
+        {
+            let fast = self.options.settings.lock().unwrap().fast_speed();
+            let mut state = self.state.lock().unwrap();
+            if self
+                .game
+                .as_ref()
+                .is_some_and(|game| game.engine == EngineKind::WolfRpg)
+                && !state.unity.speed_available
+            {
+                return;
+            }
+            let speed = if state.speed.unwrap_or(1.) == 1. {
+                fast
+            } else {
+                1.
+            };
+            change_speed(session, &mut state, speed, &mut self.message);
+        }
+    }
+
     fn render(&mut self, ctx: &egui::Context) {
         // Use physical width so changing the zoom cannot flip the breakpoint.
         let pixels = ctx.screen_rect().width() * ctx.pixels_per_point();
@@ -1357,6 +1419,8 @@ impl Trainer {
             self.wrapped_game || self.session.as_ref().is_some_and(Session::connected),
             self.session.as_ref().is_some_and(Session::toggle),
         );
+        #[cfg(not(target_os = "android"))]
+        self.handle_speed_toggle();
         #[cfg(not(target_os = "android"))]
         self.poll_download(ctx);
         let alpha = alpha_from_pct(self.opacity_pct);
@@ -1562,6 +1626,7 @@ fn deck_launcher_and_settings_fit() {
     trainer.scanning = None;
     let texts = deck_frame(&ctx, &mut trainer, None);
     assert!(trainer.compact);
+    assert!(texts.iter().any(|(text, _)| text.contains("Speed Toggle")));
     assert!(
         texts
             .iter()
@@ -1608,12 +1673,21 @@ fn deck_game_panels_fit() {
         ),
         (EngineKind::Unity(UnityBackend::Mono), Scripts::Unity, unity),
         (
+            EngineKind::Unreal,
+            Scripts::Unreal,
+            &["Speed & TimeScale", "Globals"],
+        ),
+        (
             EngineKind::Godot {
                 major: 4,
                 csharp: false,
             },
             Scripts::Godot,
-            &["Autoloads & Globals", "Search by Value"],
+            &[
+                "Speed & TimeScale",
+                "Autoloads & Globals",
+                "Search by Value",
+            ],
         ),
         (EngineKind::WolfRpg, Scripts::WolfRpg, &["Search by Value"]),
     ] {
@@ -1696,6 +1770,14 @@ fn deck_game_panels_fit() {
         };
         for tab in tabs {
             let mut texts = click(&mut trainer, tab);
+            if tab == &tabs[0] {
+                for label in ["Speed Hack", "1×", "1.5×", "2×", "3×", "5×", "10×"] {
+                    assert!(
+                        texts.iter().any(|(text, _)| text == label),
+                        "{engine:?}: {label}"
+                    );
+                }
+            }
             let snapshot = !matches!(engine, EngineKind::Unity(_) | EngineKind::Godot { .. })
                 && engine != EngineKind::WolfRpg;
             if *tab == "Search by Value" && snapshot {

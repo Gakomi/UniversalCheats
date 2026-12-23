@@ -69,6 +69,7 @@ var snapshot = null
 var next_snapshot = 0
 var original_scale = null
 var applied_scale = null
+var speed = null
 
 
 func _ready():
@@ -94,6 +95,8 @@ func _process(_delta):
 		return
 	_receive()
 	_hold()
+	if speed != null and Engine.time_scale != speed:
+		Engine.time_scale = speed
 	var current = get_tree().current_scene
 	var id = 0 if current == null else current.get_instance_id()
 	if id != scene:
@@ -159,7 +162,10 @@ func _link(now):
 
 # Undo the time scale and drop everything that belongs to a connection.
 func _release():
-	if original_scale != null and Engine.time_scale == applied_scale:
+	if speed != null:
+		Engine.time_scale = 1.0
+		speed = null
+	elif original_scale != null and Engine.time_scale == applied_scale:
 		Engine.time_scale = original_scale
 	original_scale = null
 	line.resize(0)
@@ -220,7 +226,18 @@ func _receive():
 func _command(text):
 	var cmd = parse_json(text) #3
 	var cmd = JSON.parse_string(text) #4
-	if typeof(cmd) != TYPE_DICTIONARY or cmd.get("type") != "unity":
+	if typeof(cmd) != TYPE_DICTIONARY:
+		return
+	if cmd.get("cmd") == "set_speed":
+		var factor = float(cmd.get("speed", 0))
+		if factor >= 0.25 and factor <= 10:
+			message = ""
+			next_snapshot = 0
+			original_scale = null
+			Engine.time_scale = factor
+			speed = null if factor == 1.0 else factor
+		return
+	if cmd.get("type") != "unity":
 		return
 	var id = str(cmd.get("id", ""))
 	var value = str(cmd.get("value", ""))
@@ -267,6 +284,7 @@ func _command(text):
 		if walk != null and walk.goal != null:
 			walk = null
 	elif action == "scale":
+		speed = null
 		_set_scale(_parse("Double", value))
 	elif action == "path":
 		_write(tracks[id].slot if tracks.has(id) else null, _parse(cmd.get("kind"), value))

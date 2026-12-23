@@ -159,6 +159,9 @@ pub struct Overlay {
     saved: AppSettings,
     save_error: Option<String>,
     hotkey: Option<(GlobalHotKeyManager, HotKey)>,
+    speed_key: Option<HotKey>,
+    requested_speed: Option<ToggleKey>,
+    pub speed_toggle: bool,
     /// When the shortcut was pressed, until its release is reported.
     #[cfg(target_os = "linux")]
     held: Option<Instant>,
@@ -208,6 +211,9 @@ impl Overlay {
             saved,
             save_error: None,
             hotkey: None,
+            speed_key: None,
+            requested_speed: None,
+            speed_toggle: false,
             #[cfg(target_os = "linux")]
             held: None,
             #[cfg(target_os = "linux")]
@@ -236,15 +242,28 @@ impl Overlay {
     /// Reserve the configured key while the overlay is active. Cheap when
     /// nothing changed, so it can follow the settings every frame.
     fn sync_hotkey(&mut self) {
-        let wanted = self.active.then(|| self.settings().toggle_key);
-        if wanted == self.requested {
+        let settings = self.settings();
+        let wanted = self.active.then_some(settings.toggle_key);
+        let speed = settings
+            .speed_key
+            .filter(|key| self.active && Some(*key) != wanted);
+        if wanted == self.requested && speed == self.requested_speed {
             return;
         }
         self.requested = wanted;
+        self.requested_speed = speed;
         if let Some((manager, key)) = self.hotkey.take() {
+            if let Some(speed) = self.speed_key.take() {
+                let _ = manager.unregister(speed);
+            }
             let _ = manager.unregister(key);
         }
         self.hotkey = wanted.and_then(Self::register_hotkey);
+        self.speed_key = speed.and_then(|key| {
+            let key = HotKey::new(None, key.code()?);
+            self.hotkey.as_ref()?.0.register(key).ok()?;
+            Some(key)
+        });
         #[cfg(target_os = "linux")]
         {
             self.held = None;
@@ -361,6 +380,13 @@ impl Overlay {
         // Drain every event; one may belong to a shortcut that was just replaced.
         let mut pressed = false;
         for event in GlobalHotKeyEvent::receiver().try_iter() {
+            if self.speed_key.is_some_and(|key| key.id() == event.id)
+                && event.state == HotKeyState::Pressed
+                && !self.capturing
+                && self.pads.capture.is_none()
+            {
+                self.speed_toggle = true;
+            }
             if Some(event.id) != id {
                 continue;
             }
@@ -399,6 +425,7 @@ impl Overlay {
             self.last = Some(Instant::now());
         }
         let combo = self.settings().toggle_pad;
+        let speed = self.settings().speed_pad;
         let Some(pad) = &mut self.pad else { return };
         while let Some(event) = pad.next_event() {
             let Some((key_down, held)) = self.pads.event(event.id.into(), event.event) else {
@@ -416,6 +443,10 @@ impl Overlay {
             let Control::Button(button) = key_down else {
                 continue;
             };
+            if self.active && chord(speed, button, |k| held.contains(&Control::Button(k))) {
+                self.speed_toggle = true;
+                continue;
+            }
             let Some((ctx, raw)) = input.as_mut() else {
                 continue;
             };
@@ -698,6 +729,49 @@ impl Overlay {
                 };
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Speed Toggle (1× ↔ Fast Speed)");
+            egui::ComboBox::from_id_salt("speed-key")
+                .selected_text(
+                    next.speed_key
+                        .map_or_else(|| "Disabled".into(), ToggleKey::label),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut next.speed_key, None, "Disabled");
+                    for key in ToggleKey::ALL {
+                        if key != next.toggle_key {
+                            ui.selectable_value(&mut next.speed_key, Some(key), key.label());
+                        }
+                    }
+                });
+            egui::ComboBox::from_id_salt("speed-pad")
+                .selected_text(next.speed_pad.label())
+                .show_ui(ui, |ui| {
+                    for pad in PadCombo::ALL {
+                        ui.selectable_value(&mut next.speed_pad, pad, pad.label());
+                    }
+                });
+            let mut fast = next.fast_speed();
+            if ui
+                .add(
+                    egui::Slider::new(&mut fast, 1.05..=10.)
+                        .step_by(0.05)
+                        .suffix("×"),
+                )
+                .changed()
+            {
+                next.fast_percent = (fast * 100.).round() as u16;
+            }
+        });
+        if next.speed_key == Some(next.toggle_key)
+            || combos(next.speed_pad)
+                .iter()
+                .any(|keys| combos(next.toggle_pad).contains(keys))
+        {
+            ui.weak("Choose separate overlay and speed shortcuts. The overlay has priority.");
+        } else if self.active && next.speed_key.is_some() && self.speed_key.is_none() {
+            ui.weak("Speed key unavailable. Try another key or a controller.");
+        }
         if let Some(e) = &self.pad_error {
             ui.weak(format!("Controller input unavailable: {e}"));
         } else if let Some(pad) = &self.pad {

@@ -21,7 +21,13 @@ class Win32API
   end
 end
 module Graphics
+  class << self
+    attr_accessor :frame_rate, :renders
+  end
+  self.frame_rate = ARGV[0] == "1" ? 40 : 60
+  self.renders = 0
   def self.update
+    self.renders += 1
     :updated
   end
 end
@@ -119,4 +125,16 @@ $game_party.gain_gold(-7)
 hero.hp -= 1
 Graphics.update
 raise "unlock" unless $game_party.gold == 633 && hero.hp == 64
+base = Graphics.frame_rate
+exchange(%({ "cmd": "set_speed", "speed": 0.25 }\n))
+raise "slow" unless Graphics.frame_rate == 15 && $wire.include?('"speed":0.25')
+exchange(%({"cmd":"set_speed","speed":1.5}\n))
+raise "compound" unless Graphics.frame_rate == base * 1.5
+exchange(%({"cmd":"set_speed","speed":10}\n))
+raise "cap" unless Graphics.frame_rate == 240
+Graphics.renders = 0
+(base * 10).times { Graphics.update }
+raise "logic ratio" unless Graphics.renders == 240
+RpgmCheatsBridge.close
+raise "restore" unless Graphics.frame_rate == base && Graphics.update == :updated
 puts "Ruby #{RUBY_VERSION} RGSS#{$version}: OK"

@@ -42,6 +42,7 @@ module RpgmCheatsBridge
       end
 
       def token
+        @text.sub!(/\A\s+/, "")
         part = @text.slice!(/\A(?:"(?:[^"\\\x00-\x1f]|\\(?:["\\\/bfnrt]|u[0-9a-fA-F]{4}))*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[\[\]{},:])/)
         raise "Invalid JSON" unless part
         part
@@ -140,7 +141,7 @@ module RpgmCheatsBridge
         next unless item && id > 0
         items[id] = {"name"=>item.name, "value"=>quantity(id)}
       end
-      {"gold"=>$game_party.gold, "actors"=>party, "items"=>items,
+      {"speed"=>@speed || 1.0, "gold"=>$game_party.gold, "actors"=>party, "items"=>items,
        "switches"=>named($data_system.switches, $game_switches, true),
        "variables"=>named($data_system.variables, $game_variables, false)}
     end
@@ -233,6 +234,11 @@ module RpgmCheatsBridge
 
     # Returns true when an edit should be followed by a fresh snapshot.
     def command(c)
+      if c["cmd"] == "set_speed"
+        value = c["speed"]
+        set_speed(value.to_f) if value.is_a?(Numeric) && value.to_f.finite?
+        return true
+      end
       unless c["op"]
         apply(c)
         return true
@@ -281,7 +287,31 @@ module RpgmCheatsBridge
       n == -1 || n == 0xffffffff
     end
 
+    def set_speed(value)
+      @speed = [[value, 0.25].max, 10.0].min
+      @frames = 0.0
+      if @speed == 1.0
+        Graphics.frame_rate = @base if @base
+        @base = nil
+      else
+        @base ||= Graphics.frame_rate
+        Graphics.frame_rate = [[(@base * @speed).round, 15].max, 240].min
+      end
+    end
+
+    # One call per native scene tick. Above the FPS cap, return immediately
+    # for surplus ticks so the game runs Input and scene logic itself. Calling
+    # scene.update here would recurse through update_basic on VX Ace.
+    def renders
+      return 1 unless @base
+      @frames += Graphics.frame_rate / (@base * @speed)
+      count = (@frames + 1e-9).floor
+      @frames -= count
+      count
+    end
+
     def close
+      set_speed(1.0)
       @close.call(@sock) if @sock && !failed(@sock)
       @cleanup.call if @started
       @sock, @started = nil, false
@@ -298,7 +328,7 @@ module RpgmCheatsBridge
         line = @input.slice!(0,i+1).chomp
         fresh = true
         begin
-          fresh = command(Json::Parser.new(line).parse)
+          fresh = command(Json::Parser.new(line.strip).parse)
         rescue StandardError => e
           @output << Json.dump({"type"=>"error","message"=>e.to_s}) + "\n"
         end
@@ -338,7 +368,8 @@ class << Graphics
   unless method_defined?(:rpgmcheats_update)
     alias rpgmcheats_update update
     def update
-      result = rpgmcheats_update
+      result = nil
+      RpgmCheatsBridge.renders.times { result = rpgmcheats_update }
       RpgmCheatsBridge.tick
       result
     end

@@ -14,6 +14,160 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
+// Only opt in when the actual Proton script implements the SpeedHack API.
+// Tag this launch so a second game's Wine helper can never be selected by name.
+pub(crate) fn configure_speed(cmd: &mut std::process::Command, token: &str, speed: f32) {
+    let supported = std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(Path::new)
+        .any(|p| {
+            p.ends_with("proton")
+                && p.is_file()
+                && fs::read_to_string(p).is_ok_and(|s| s.contains("def speedhack_setup_env("))
+        });
+    if supported {
+        cmd.env("UNIVERSALCHEATS_WOLF_SPEED", token)
+            .env("SPEEDHACK_SPEED", speed.to_string())
+            .env("SPEEDHACK_TOGGLE", "1")
+            .env("SPEEDHACK_KEYS", "control,shift,alt,f12");
+    }
+}
+
+pub(super) struct SpeedRunner {
+    pid: i32,
+    marker: String,
+    active: bool,
+}
+
+impl SpeedRunner {
+    pub(super) fn find(token: &str) -> Option<Self> {
+        if token.is_empty() {
+            return None;
+        }
+        let marker = format!("UNIVERSALCHEATS_WOLF_SPEED={token}");
+        fs::read_dir("/proc").ok()?.flatten().find_map(|dir| {
+            let pid = dir.file_name().to_str()?.parse().ok()?;
+            let runner = Self {
+                pid,
+                marker: marker.clone(),
+                active: false,
+            };
+            runner.matches().then_some(runner)
+        })
+    }
+
+    fn matches(&self) -> bool {
+        let root = format!("/proc/{}", self.pid);
+        fs::read_to_string(format!("{root}/comm"))
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("steam.exe"))
+            && fs::read(format!("{root}/environ")).is_ok_and(|s| {
+                s.split(|b| *b == 0)
+                    .any(|entry| entry == self.marker.as_bytes())
+            })
+            && fs::read_to_string(format!("{root}/status")).is_ok_and(|s| {
+                let mask = (1 << (libc::SIGUSR1 - 1)) | (1 << (libc::SIGUSR2 - 1));
+                s.lines()
+                    .find_map(|line| {
+                        u64::from_str_radix(line.strip_prefix("SigCgt:")?.trim(), 16).ok()
+                    })
+                    .is_some_and(|bits| bits & mask == mask)
+            })
+    }
+
+    fn toggle(&mut self, tenths: u32) -> io::Result<()> {
+        if !self.matches() {
+            return Err(io::Error::other("Speed helper unavailable"));
+        }
+        // Proton-SpeedHack 8.0-5 steam_helper/steam.cpp: update the multiplier
+        // (bit 4), toggle its keyboard listener (3) and toggle scaling (2).
+        let payload = (tenths << 5) | 0x1c;
+        // SAFETY: the helper reads sival_int; the pointer is never dereferenced.
+        let result = unsafe {
+            libc::sigqueue(
+                self.pid,
+                libc::SIGUSR1,
+                libc::sigval {
+                    sival_ptr: payload as *mut _,
+                },
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.active = !self.active;
+        Ok(())
+    }
+
+    pub(super) async fn set(&mut self, speed: f32) -> io::Result<f32> {
+        let tenths = (speed * 10.).round() as u32;
+        // The helper latches its multiplier on activation. Separate the two
+        // edges because concurrent non-realtime signals can coalesce.
+        if self.active {
+            self.toggle(10)?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if tenths != 10 {
+            self.toggle(tenths)?;
+        }
+        Ok(tenths as f32 / 10.)
+    }
+}
+
+impl Drop for SpeedRunner {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.toggle(10);
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires Python 3 and Linux /proc"]
+async fn proton_speed_round_trip() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("proton");
+    fs::write(
+        &script,
+        r#"
+import ctypes, os, signal
+def speedhack_setup_env():
+    assert os.environ["SPEEDHACK_SPEED"] == "3"
+    assert os.environ["SPEEDHACK_TOGGLE"] == "1"
+speedhack_setup_env()
+ctypes.CDLL(None).prctl(15, b"steam.exe", 0, 0, 0)
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+for sig in (signal.SIGUSR1, signal.SIGUSR2):
+    signal.signal(sig, lambda *args: None)
+print("ready", flush=True)
+for factor in (15, 10, 30, 10):
+    info = signal.sigtimedwait({signal.SIGUSR1}, 3)
+    assert info and info.si_status == (factor << 5 | 28), info
+    print("ok", flush=True)
+"#,
+    )
+    .unwrap();
+    let mut cmd = Command::new("python3");
+    cmd.arg(script).stdout(Stdio::piped());
+    let token = temp.path().to_str().unwrap();
+    configure_speed(&mut cmd, token, 3.);
+    let mut child = cmd.spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "ready");
+    assert!(SpeedRunner::find("wrong session").is_none());
+    let mut runner = SpeedRunner::find(token).unwrap();
+    runner.set(1.5).await.unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "ok");
+    runner.set(3.).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(lines.next().unwrap().unwrap(), "ok");
+    }
+    drop(runner);
+    assert!(child.wait().unwrap().success());
+}
+
 /// One game process. Its memory is accessed with `process_vm_readv` and
 /// `process_vm_writev`, which never stop the game, unlike a debugger.
 pub(crate) struct Process {

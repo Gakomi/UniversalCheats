@@ -20,6 +20,39 @@ Steam scans omit games that fail detection. Manual selection shows the error.
 through `Bridge`. Keep this check ahead of any installation, recovery or
 process launch. Both the UI and desktop `--wrap` path use this entry point.
 
+## Live speed control
+
+- `Session::set_speed` validates 0.25–10 and queues `{"cmd":"set_speed","speed":1.5}`
+  on the same connection as edits. Speed is session-local. `GameState.speed`
+  comes from RPG Maker and Ren'Py snapshots or the inspector's `scale` field.
+  The shared bar in `ui.rs` releases any existing advanced scale lock.
+  Desktop Settings persist the optional key, controller chord and fast target
+  (`fast_percent`, default 300). Process shortcut events even while the
+  Gamescope wrapper is waiting to show its first window.
+- MV accumulates fractional logic ticks with elapsed time and renders once;
+  MZ repeats its original `updateMain` inside PIXI's existing ticker.
+  Neither changes WebAudio. RGSS uses the pre-edit frame rate, clamped to
+  15–240 FPS after scaling. Skipping or repeating native renders accounts
+  for the limits without recursively entering `scene.update`. Restore the
+  original update method or rate on disconnect. Run `node tests/speed.js`
+  and `ruby tests/mock-rgss.rb VERSION` for versions 1, 2 and 3.
+- Ren'Py changes preferences on the main thread. The display clock uses
+  `time_mult` with `perf_base` or a continuous wrapper on older engines.
+  A 1× reset preserves elapsed virtual time and restores skip, text and
+  auto-forward settings. The socket thread uses real time.
+- Unity `Update`, Unreal's game-thread loop and Godot `_process` reapply a
+  non-normal multiplier until reset, then release it at 1×. Unreal resolves
+  WorldSettings again after map loads. Advanced `scale` edits keep their
+  original conditional restore behavior.
+- WOLF Linux launches detect `speedhack_setup_env` in the Proton script.
+  `wolfrpg/linux.rs` configures the runner and checks the per-launch token,
+  helper name and signal handlers before sending Proton-SpeedHack 8.0-5
+  `SIGUSR1` commands. Its implementation packs tenths starting at bit 5
+  (zero based). The helper latches changes on activation and sends no
+  acknowledgment. Dropping the active runner requests a reset. Test with
+  `cargo test --locked proton_speed_round_trip -- --ignored`. Other runners
+  and Windows keep memory editing with speed disabled.
+
 ## Detection and editing
 
 - `src/steam.rs` reads library folders and app manifests on desktop. It keeps
@@ -105,7 +138,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `LoopInGameThreadWithDelay`; older UE4SS falls back to `LoopAsync`. Object
   references are dropped before a level loads. The UI reuses Unity's scalar
   row and edit schema with Unreal snapshot aliases. Time dilation is
-  conditionally restored on disconnect. Property edits can persist in saves.
+  reset on disconnect (conditional for advanced edits). Property edits can persist in saves.
 - Property classes are compared by name because `PropertyTypes` lacks
   `DoubleProperty`, the type of every UE5 Blueprint float.
 - `SETTINGS` in `unreal.rs` rewrites a temporary `UE4SS-settings.ini`. Only
@@ -156,7 +189,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - PlayerPrefs discovery uses the game's Windows registry names or Linux
   `prefs` XML, plus exact-key lookup. Unity getters verify types. A committed
   edit calls `PlayerPrefs.Save()` and persists after disconnect. Field edits
-  remain subject to game logic. The plugin restores the initial time scale
+  remain subject to game logic. For advanced edits the plugin restores the initial time scale
   if the game still uses the last trainer setting.
 - `src/ui/unity.rs` contains time controls, PlayerPrefs, class/object search,
   and value search. Only names enter translation. Real

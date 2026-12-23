@@ -12,7 +12,7 @@ impl Client {
         let exe = std::env::current_exe().unwrap();
         let process = Process::open(std::process::id(), &exe).unwrap();
         let (client, side) = tokio::io::duplex(1024 * 1024);
-        tokio::spawn(run(process, side));
+        tokio::spawn(run(process, side, ""));
         Self {
             lines: Framed::new(client, LinesCodec::new()),
             state: Value::Null,
