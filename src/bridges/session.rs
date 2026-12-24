@@ -258,7 +258,12 @@ impl Session {
     /// A live connection that leads nowhere.
     #[cfg(all(test, not(target_os = "android")))]
     pub fn test() -> Self {
-        let (edits, _) = mpsc::channel(1);
+        Self::listening().0
+    }
+    /// The same with what is sent to the game.
+    #[cfg(all(test, not(target_os = "android")))]
+    pub fn listening() -> (Self, mpsc::Receiver<String>) {
+        let (edits, sent) = mpsc::channel(64);
         let (_, status) = watch::channel(Status {
             connected: true,
             edits: Some(edits),
@@ -270,12 +275,13 @@ impl Session {
             let _ = stopped.blocking_recv();
             Ok(String::new())
         });
-        Self {
+        let session = Self {
             launch_details: String::new(),
             status,
             stop: Some(stop),
             worker: Some(worker),
-        }
+        };
+        (session, sent)
     }
     /// The same before the game has connected.
     #[cfg(all(test, not(target_os = "android")))]

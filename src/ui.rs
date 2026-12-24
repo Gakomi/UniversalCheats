@@ -24,6 +24,8 @@ mod share;
 #[cfg(test)]
 mod tests;
 pub(crate) mod theme;
+#[cfg(not(target_os = "android"))]
+mod toast;
 mod unity;
 pub(crate) mod widgets;
 mod wolfrpg;
@@ -126,6 +128,8 @@ pub struct Trainer {
     #[cfg(not(target_os = "android"))]
     overlay: crate::overlay::Overlay,
     #[cfg(not(target_os = "android"))]
+    toast: toast::Toast,
+    #[cfg(not(target_os = "android"))]
     wrapped_game: bool,
     show_settings: bool,
     show_details: bool,
@@ -205,6 +209,8 @@ impl Trainer {
             #[cfg(not(target_os = "android"))]
             overlay: crate::overlay::Overlay::new(start_hidden, settings.clone()),
             #[cfg(not(target_os = "android"))]
+            toast: Default::default(),
+            #[cfg(not(target_os = "android"))]
             wrapped_game: false,
             show_settings: false,
             show_details: false,
@@ -262,6 +268,8 @@ impl Trainer {
             .waiting_for_toggle(self.session.as_ref().is_some_and(Session::toggle))
         {
             self.handle_speed_toggle();
+            self.follow_values();
+            self.handle_value_keys();
             if self.session.as_ref().is_some_and(Session::finished) {
                 let restore = self
                     .game
@@ -455,6 +463,31 @@ impl Trainer {
             };
             change_speed(session, &mut state, speed, &mut self.message);
         }
+    }
+
+    /// Shortcuts of the pinned values, also while the trainer is hidden.
+    #[cfg(not(target_os = "android"))]
+    fn handle_value_keys(&mut self) {
+        let mut said = Vec::new();
+        for press in std::mem::take(&mut self.overlay.pressed) {
+            let session = self.session.as_ref();
+            let quick = &mut self.quick;
+            said.extend(quick.press(press, session, &self.state, &self.ram, &self.translator));
+        }
+        if self.overlay.is_hidden() {
+            // Not every place can show a message above the game.
+            said.iter().for_each(|line| eprintln!("{line}"));
+        }
+        self.toast.say(said);
+        self.quick
+            .sync_keys(&mut self.overlay, self.session.is_some());
+    }
+
+    /// Keeps the pinned values up to date with the running game.
+    fn follow_values(&mut self) {
+        self.quick.sync(self.session.as_ref(), &self.state);
+        let running = self.game.as_ref().filter(|_| self.session.is_some());
+        self.ram.sync(&mut self.quick, running);
     }
 
     /// The connection as a colored pill, with details for the pointer.
@@ -657,9 +690,7 @@ impl Trainer {
             }
             self.disconnect();
         }
-        self.quick.sync(self.session.as_ref(), &self.state);
-        let running = self.game.as_ref().filter(|_| self.session.is_some());
-        self.ram.sync(&mut self.quick, running);
+        self.follow_values();
         self.quick.save_when_due(ctx);
         if let Some(speed) = self.state.lock().unwrap().held.chosen_speed.take() {
             self.recent.set_speed(&self.selection, speed);
@@ -684,6 +715,10 @@ impl Trainer {
         );
         #[cfg(not(target_os = "android"))]
         self.handle_speed_toggle();
+        #[cfg(not(target_os = "android"))]
+        self.handle_value_keys();
+        #[cfg(not(target_os = "android"))]
+        self.toast.show(ctx, self.overlay.is_hidden());
         #[cfg(not(target_os = "android"))]
         self.poll_download(ctx);
         #[cfg(target_os = "android")]

@@ -338,7 +338,7 @@ Generic searches match the exact bytes for each selected type. Other modes match
 
 ## ★ Quick tab
 
-The first tab of every game holds the values you use most. Choose **☆** beside any value in another tab to pin it. In the Quick tab you can edit it, lock it, give it a name of your own, or remove it with **★**.
+The first tab of every game holds the values you use most. Choose **☆** beside any value in another tab to pin it. In the Quick tab you can edit it, lock it, give it a name of your own, [move it](#change-the-order), give it [hotkeys](#hotkeys-and-step), or remove it with **★**.
 
 To pin a value without searching for it, use **Add**:
 
@@ -351,12 +351,44 @@ To pin a value without searching for it, use **Add**:
 | Godot | `Node.variable`, such as `Global.gold` or `Player.stats["vit"]` |
 | Generic / Memory Trainer and WOLF RPG Editor | A name and a type. Choose **Bind…** beside a search result to connect it, or pin a result with **☆**. For Process RAM in Unreal games, use **☆** |
 
-The list is saved for each game with names and locks in `~/.config/UniversalCheats/quick_lists/` (`%APPDATA%\UniversalCheats\quick_lists\` on Windows). At the next launch the tab opens by itself, and **locked values are held again as soon as they exist in the game**. This also applies to a new game, so remove locks you no longer want.
+The list is saved for each game with its order, names, locks, hotkeys and steps in `~/.config/UniversalCheats/quick_lists/` (`%APPDATA%\UniversalCheats\quick_lists\` on Windows). At the next launch the tab opens by itself, and **locked values are held again as soon as they exist in the game**. This also applies to a new game, so remove locks you no longer want.
 
 - Unity, Unreal and Godot values are found again by their path, also after a scene change. Values whose object does not exist yet show **Not in the game right now**. If several objects have the same path, add ` [2]` for the second one, and so on. Their order can differ between sessions.
 - After a game update, a renamed value is no longer found. Remove it and pin the new one.
 - Values in process memory (Generic / Memory Trainer, WOLF RPG Editor and Process RAM in Unreal games) are found again by their [lasting path](#lasting-paths). Their locks are not saved.
 - A Steam game is recognized by its AppID, any other game by its folder. Moving such a folder starts a new list.
+
+### Change the order
+
+Drag the handle **⋮⋮** on the left of a value up or down with the mouse, a trackpad or a finger. A line shows where the value will go, and the list scrolls when you reach its edge. Let go to drop it there; the new order is saved right away. Press Escape before letting go to leave everything as it was.
+
+### Hotkeys and step
+
+Choose **⌨** beside a value to open its **Hotkeys & Step** drawer. The button is lit if the value has a hotkey; point at it to see which.
+
+| Setting | What it does |
+| --- | --- |
+| **Step Amount** | How much **Increase** and **Decrease** change the value: any whole or decimal number above 0. It starts at 100 for gold and other large numbers, and at 1 or 10 for smaller ones. The buttons beside it change the value by one step right away |
+| **Lock Key** | Locks the value at its current amount, or releases it |
+| **Increase (+)** | Adds the step. If the value is locked, it is held at the new amount |
+| **Decrease (−)** | Subtracts the step in the same way |
+
+Give each of them a key, a controller shortcut or both:
+
+- **Press Key…** takes the next key you press, also with Ctrl, Alt or Shift, such as `F6`, `G` or `Ctrl+1`. Escape cancels. Enter, Space, Tab, Backspace and Escape cannot be used.
+- **Press Controller…** records one to three buttons that you hold together within 2.5 seconds.
+- **Clear** removes both.
+
+They work in the game while the trainer is hidden, and in the trainer itself. A short message shows the result, such as `Locked: Gold (99999)`, `Unlocked: Gold` or `Gold: 1100 (+100)`.
+
+- **While a game is connected, the game does not receive these keys.** Pick keys it does not need. Without a game, they are free for other programs.
+- The same hotkey can be used for several values. It then changes all of them.
+- The shortcuts for the overlay and the speed come first. A hotkey that is already used for them is refused.
+- In the trainer, a single controller button moves around as usual, so only combinations of two or three buttons change values there. Letters and numbers go into the text field you are typing in.
+- A value never passes the limit of its type, and gold, items and stats never go below 0. A whole number cannot change by a decimal step. Text and on/off values only have a **Lock Key**.
+- **No message above the game:** in Gaming Mode, and with `--wrap` until you open the trainer for the first time. The hotkeys work there, too. Exclusive fullscreen can also hide the message.
+- Under native Wayland (without XWayland) keys only work in the trainer. Use a controller there.
+- **Android** tells no app which keys are pressed in a game, so there are no hotkeys. **±** opens the step and its two buttons. Hotkeys in an imported list are kept for when you use it on a computer again.
 
 ### Lasting paths
 
@@ -371,7 +403,7 @@ A value in process memory has another address every time the game starts. When y
 
 ### Export and import a list
 
-**Export Quick List** saves the list as a `.json` file in `Downloads/UniversalCheats` (`Download/UniversalCheats` on Android). An existing file is never replaced. **Import Quick List** shows the files in that folder; outside Gaming Mode, desktop versions can also **Browse…** for one. Imported values are added to your list, and a file for another engine is refused. Only import files you trust: they can contain locks, which change the game right away.
+**Export Quick List** saves the list as a `.json` file in `Downloads/UniversalCheats` (`Download/UniversalCheats` on Android). An existing file is never replaced. **Import Quick List** shows the files in that folder; outside Gaming Mode, desktop versions can also **Browse…** for one. The file includes the order, names, locks, hotkeys and steps. Imported values are added to your list, and a file for another engine is refused. Only import files you trust: they can contain locks, which change the game right away, and hotkeys, which are active at once.
 
 ## Bulk actions and quick amounts
 
@@ -405,7 +437,7 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
   - Toggle the overlay with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers. These are defaults; see [Custom overlay shortcuts](#custom-overlay-shortcuts).
   - On Android, a draggable bubble opens the trainer above the running game. See [Floating Overlay Bubble](#floating-overlay-bubble).
   - Navigate the UI with a controller (D-pad Up/Down to cycle controls, Left/Right to adjust values, A/Start to activate, B to cancel, Y for backspace, X for the built-in on-screen keyboard, triggers for Arrow Up/Down, bumpers to scroll).
-- **★ Quick tab:** Pin, name and lock favorite values in all seven modes. Pinned values are found again after a restart, also in process memory if there is a [lasting path](#lasting-paths). The list is saved for each game and can be exported and imported. See [★ Quick tab](#-quick-tab).
+- **★ Quick tab:** Pin, name and lock favorite values in all seven modes, and drag them into your own order. Give each value its own keyboard or controller hotkeys to lock it and to increase or decrease it by a step you choose, without leaving the game. Pinned values are found again after a restart, also in process memory if there is a [lasting path](#lasting-paths). The list is saved for each game and can be exported and imported. See [★ Quick tab](#-quick-tab).
 - **Recent Games:** Relaunch one of your last 8 games with one click, at its preferred speed. See [Recent Games](#recent-games).
 - **Bulk actions:** Lock, set or multiply every value of a filtered list. See [Bulk actions](#bulk-actions-and-quick-amounts).
 - **Value Lock (`🔒`):** Hold editable values in place in all seven modes. See [Value Lock](#value-lock-).
@@ -430,11 +462,13 @@ Open **Settings** in the top bar. Changes apply immediately, including during a 
 
 While the overlay is active, the trainer reserves the key system-wide where the platform allows it, so the game may not receive it. Pick a key the game does not use. Under native Wayland the system-wide key is unavailable; use a controller, or press the key in an RPG Maker MV/MZ game window.
 
+Hotkeys for single values are set in the [★ Quick tab](#hotkeys-and-step).
+
 Settings are saved in `~/.config/UniversalCheats/settings.json` (`%APPDATA%\UniversalCheats\settings.json` on Windows). Custom shortcuts are not available on Android.
 
 ## Value Lock (🔒)
 
-Choose **🔒** beside a value to hold it at its current amount, or at the amount you typed into its field. Locked rows are tinted. Edit a locked value to move the lock to the new amount, or choose **🔒** again to release it. **🔓 Unlock All** appears in the top bar while anything is locked.
+Choose **🔒** beside a value to hold it at its current amount, or at the amount you typed into its field. Locked rows are tinted. Edit a locked value to move the lock to the new amount, or choose **🔒** again to release it. A value in the ★ Quick tab can also have a [hotkey](#hotkeys-and-step) for that. **🔓 Unlock All** appears in the top bar while anything is locked.
 
 | Engine | Lockable values |
 | --- | --- |
@@ -614,5 +648,5 @@ cargo clippy --locked --all-targets -- -D warnings
 For Windows cross-compilation from Linux:
 
 ```bash
-cargo build --locked --target x86_64-pc-windows-gnu
+cargo build --release --locked --target x86_64-pc-windows-gnu
 ```

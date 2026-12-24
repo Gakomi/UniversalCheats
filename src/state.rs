@@ -1,4 +1,7 @@
-use crate::bridges::Edit;
+use crate::{
+    bridges::Edit,
+    config::{Binding, lenient},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -85,7 +88,8 @@ fn same(a: &Value, b: &Value) -> bool {
 /// A value pinned to the Quick tab. Unity, Unreal and Godot values are keyed by
 /// a path such as `Player/PlayerStats.hp`, which the bridge looks up again after
 /// a restart. Values in process memory have one if a route to them was found.
-/// Of a mere address, which changes every time, only `kind` is saved.
+/// Of a mere address, which changes every time, only its type and what the user
+/// chose are saved.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuickEntry {
     pub key: LockKey,
@@ -97,6 +101,40 @@ pub struct QuickEntry {
     /// The locked value, held again in the next session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<Edit>,
+    /// Locks the value or lets it go.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Binding::is_empty"
+    )]
+    pub lock_binding: Binding,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Binding::is_empty"
+    )]
+    pub increase_binding: Binding,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Binding::is_empty"
+    )]
+    pub decrease_binding: Binding,
+    /// By how much the two count. Chosen by the size of the value at first.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub step_amount: Option<serde_json::Number>,
+}
+
+/// What a shortcut does with a pinned value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickAction {
+    Lock,
+    Increase,
+    Decrease,
 }
 
 impl QuickEntry {
@@ -106,6 +144,28 @@ impl QuickEntry {
             label: String::new(),
             kind: String::new(),
             lock: None,
+            lock_binding: Binding::default(),
+            increase_binding: Binding::default(),
+            decrease_binding: Binding::default(),
+            step_amount: None,
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn bindings(&self) -> [(QuickAction, &Binding); 3] {
+        [
+            (QuickAction::Lock, &self.lock_binding),
+            (QuickAction::Increase, &self.increase_binding),
+            (QuickAction::Decrease, &self.decrease_binding),
+        ]
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn binding_mut(&mut self, action: QuickAction) -> &mut Binding {
+        match action {
+            QuickAction::Lock => &mut self.lock_binding,
+            QuickAction::Increase => &mut self.increase_binding,
+            QuickAction::Decrease => &mut self.decrease_binding,
         }
     }
 
@@ -119,7 +179,8 @@ impl QuickEntry {
         self.is_address() || is_memory_path(&self.key)
     }
 
-    /// Keeps the label and type of an address until the value is found again.
+    /// Keeps the label, type and shortcuts of an address until the value is found
+    /// again.
     pub fn unbind(&mut self) {
         if self.is_address() {
             self.release();
@@ -496,7 +557,7 @@ fn number(edit: &Edit) -> Option<(f64, bool)> {
 }
 
 /// Whether two edits of the same value set it to the same amount.
-fn same_value(a: &Edit, b: &Edit) -> bool {
+pub fn same_value(a: &Edit, b: &Edit) -> bool {
     match (a, b) {
         (Edit::Variable { value: a, .. }, Edit::Variable { value: b, .. })
         | (Edit::Store { value: a, .. }, Edit::Store { value: b, .. }) => same(a, b),

@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.4
+# UniversalCheats · v0.4.5
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -430,7 +430,10 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   and imports lists with their engine as files in the user's download folder;
   imports only add entries. Tests never use
   the real folder: `folder()` returns `None` in them.
-- An entry is a `LockKey`, a label and the locked `Edit`. `restore_locks` puts
+- An entry is a `LockKey`, a label, the locked `Edit`, three `Binding`s
+  (`lock_binding`, `increase_binding`, `decrease_binding`) and `step_amount`.
+  Empty ones are left out of the file, and `lenient` drops only what it cannot
+  read. `restore` puts
   the locks into `Held::locks` right after a launch, and `sync` copies
   changes back every frame. Changing the serialized form of `LockKey` or `Edit`
   breaks saved lists.
@@ -444,6 +447,32 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   then at growing intervals. A lock with action `path` follows it by itself.
 - While a value is pinned, every tab edits and locks it under its path
   (`Quick::address`), or it could be locked twice.
+- `Quick::rows` places the rows itself, as the open drawer (one at a time) has
+  another height. A drag starts at the handle, which only senses drags, so it is
+  no stop for controller navigation. The payload `Lifted` has the index, the
+  number of entries and the last position, since egui forgets the pointer
+  outside of the window. A press while a value is lifted means that the system
+  took the first touch away. `reorder` saves at once. There are no buttons to
+  move entries, by request.
+- `ui/quick/hotkeys.rs` holds the drawer and `Quick::act`, which locks and
+  counts for hotkeys and for the buttons of the drawer. A step starts at the
+  lock if there is one. `Recent` remembers what was sent for 1.5 s, or quick
+  presses would all start from the same old snapshot. The first step comes from
+  `default_step` and is saved, so that it does not change with the value.
+- `Overlay::bind` gets all bindings in every frame. `ValueKeys` reserves the
+  keys with a `GlobalHotKeyManager` of its own, but only while a game is
+  connected and our window has no focus: in the window, `own_keys` reads them
+  from egui, so text fields keep working. Digits and signs reserve the key of
+  the number pad as well, because egui does not tell them apart. Pressed keys
+  and controller shortcuts reach `Quick::press` through `Overlay::pressed`, also
+  in the loop of `wait_for_wrapper`. Overlay and speed shortcuts win.
+- `ui/toast.rs` shows the result inside the window, or in a small viewport above
+  the game that takes neither the focus nor clicks. Gamescope would show that
+  viewport instead of the game, and `wait_for_wrapper` has no window yet. The
+  text then goes to stderr, and to the trainer if it is opened within 10 s.
+- Try hotkeys and the toast with a window manager: `kwin_wayland --virtual
+  --xwayland` in a namespace of its own runs `--wrap` with a copy of
+  `tests/mock-game.js`. XTest needs `XwaylandEisNoPrompt=true` in `kwinrc`.
 - Both memory modes keep `pin`. An entry without a path in memory loses its address and
   lock at the end of the session (`QuickEntry::unbind`) and gets a new address
   through **Bind…**.

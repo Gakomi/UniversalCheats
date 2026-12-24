@@ -14,14 +14,17 @@ use crate::{
     config::{QuickList, Unsaved},
     detector::{EngineKind, Game},
     state::{
-        ActorField, Followed, GameState, Held, LockKey, MATCH, MEMORY, PATH, QuickEntry,
-        RouteState, SharedState, UnityRow, UnityState, is_memory_path, toggle_lock,
+        ActorField, Followed, GameState, Held, LockKey, MATCH, MEMORY, PATH, QuickAction,
+        QuickEntry, RouteState, SharedState, UnityRow, UnityState, is_memory_path, toggle_lock,
     },
     translator::Translator,
 };
 use eframe::egui::{self, RichText, Ui, containers::menu::MenuButton};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+mod hotkeys;
+#[cfg(all(test, not(target_os = "android")))]
+mod tests;
 
 const PREFS: &str = "PlayerPrefs/";
 
@@ -379,6 +382,25 @@ fn star(ui: &mut Ui, pinned: bool) -> bool {
         .clicked()
 }
 
+/// Opens the step and the shortcuts of an entry. It stands out if there are any.
+fn drawer_button(ui: &mut Ui, entry: &QuickEntry, open: bool) -> bool {
+    #[cfg(target_os = "android")]
+    let (glyph, set, hint) = ("±", entry.step_amount.is_some(), "Step (+ / −)".to_owned());
+    #[cfg(not(target_os = "android"))]
+    let (glyph, set, hint) = {
+        let mut hint = String::from("Hotkeys & Step (+ / − / 🔒)");
+        let set = entry.bindings().into_iter().filter(|(_, b)| !b.is_empty());
+        let set = set.map(|(action, binding)| {
+            hint += &format!("\n{action:?}: {}", binding.label());
+        });
+        let set = set.count() > 0;
+        ("⌨", set, hint)
+    };
+    widgets::toggle(ui, open || set, glyph, theme::CYAN)
+        .on_hover_text(hint)
+        .clicked()
+}
+
 fn path_key(path: &str) -> LockKey {
     LockKey::Unity(PATH.into(), path.into())
 }
@@ -496,6 +518,29 @@ pub(super) struct Quick {
     bulk: Bulk,
     share: Share,
     note: String,
+    /// The entry whose step and shortcuts are shown, and how high that is.
+    drawer: Option<usize>,
+    drawer_height: f32,
+    /// What is typed as its step.
+    step_text: Option<String>,
+    recent: hotkeys::Recent,
+    #[cfg(not(target_os = "android"))]
+    keys: hotkeys::Keys,
+}
+
+/// An entry on its way to another place in the list.
+struct Lifted {
+    index: usize,
+    /// Of the whole list. The drag ends if an entry comes or goes.
+    entries: usize,
+    /// Where it was last held. egui forgets this outside of the window.
+    at: egui::Pos2,
+}
+
+/// What to do after a row was drawn.
+enum Chosen {
+    Remove,
+    Step(QuickAction),
 }
 
 impl Drop for Quick {
@@ -589,7 +634,7 @@ impl Quick {
             }
             if known {
                 // Found by hand although it was in the list already.
-                self.list.entries.remove(index);
+                self.take(index);
             } else {
                 entry.key = key;
             }
@@ -635,6 +680,7 @@ impl Quick {
         self.unbind();
         self.connected = false;
         self.editor.clear();
+        self.recent.clear();
         self.save();
     }
 
@@ -642,9 +688,41 @@ impl Quick {
         self.list.entries.iter().position(|e| e.key == *key)
     }
 
-    fn remove(&mut self, index: usize, held: &mut Held) -> QuickEntry {
+    fn take(&mut self, index: usize) -> QuickEntry {
         self.unsaved.mark();
+        self.drawer = self.drawer.filter(|open| *open != index);
+        if let Some(open) = &mut self.drawer {
+            *open -= usize::from(*open > index);
+        }
+        #[cfg(not(target_os = "android"))]
+        self.keys.reset();
+        self.list.entries.remove(index)
+    }
+
+    /// Moves an entry in front of the one that is at `gap` now, and saves the
+    /// new order right away.
+    fn reorder(&mut self, index: usize, gap: usize) {
+        let to = gap - usize::from(gap > index);
+        if to == index {
+            return;
+        }
         let entry = self.list.entries.remove(index);
+        self.list.entries.insert(to, entry);
+        self.drawer = self.drawer.map(|open| {
+            if open == index {
+                return to;
+            }
+            let open = open - usize::from(open > index);
+            open + usize::from(open >= to)
+        });
+        #[cfg(not(target_os = "android"))]
+        self.keys.reset();
+        self.unsaved.mark();
+        self.save();
+    }
+
+    fn remove(&mut self, index: usize, held: &mut Held) -> QuickEntry {
+        let entry = self.take(index);
         match &entry.key {
             // The session stops following it, unless it is still locked.
             LockKey::Unity(action, path) if action == PATH => {
@@ -672,8 +750,7 @@ impl Quick {
         if star(ui, position.is_some()) {
             match position {
                 Some(index) => {
-                    self.list.entries.remove(index);
-                    self.unsaved.mark();
+                    self.take(index);
                 }
                 None => self.push(QuickEntry::new(key)),
             }
@@ -959,61 +1036,206 @@ impl Quick {
                 widgets::banner(ui, message);
             }
         }
-        let stacked = ui.available_width() < 820.;
-        let height = if stacked { 68. } else { 34. };
-        let mut removed = None;
-        widgets::list(ui, "quick").show_rows(ui, height, self.list.entries.len(), |ui, range| {
-            for index in range {
-                let (live, state) = if apart(&self.list.entries[index]) {
-                    (ram.live().or(live), &mut *memory)
-                } else {
-                    (live, &mut *state)
-                };
-                let row = ui.push_id(index, |ui| {
-                    self.row(ui, index, stacked, live, state, translator, message)
-                });
-                if row.inner {
-                    removed = Some(index);
-                }
+        let mut chosen = None;
+        self.rows(ui, |quick, ui, index, stacked, lifted| {
+            let (live, state) = if apart(&quick.list.entries[index]) {
+                (ram.live().or(live), &mut *memory)
+            } else {
+                (live, &mut *state)
+            };
+            if let Some(action) =
+                quick.row(ui, index, stacked, lifted, live, state, translator, message)
+            {
+                chosen = Some((index, action));
             }
         });
-        if let Some(index) = removed {
-            let held = if apart(&self.list.entries[index]) {
-                &mut memory.held
-            } else {
-                &mut state.held
-            };
-            let entry = self.remove(index, held);
-            // Without its row, this lock would be hard to find again.
-            if matches!(entry.key, LockKey::Unity(..)) {
-                held.locks.remove(&entry.key);
+        let Some((index, action)) = chosen else {
+            return;
+        };
+        let (live, state) = if apart(&self.list.entries[index]) {
+            (ram.live(), &mut *memory)
+        } else {
+            (live, state)
+        };
+        match action {
+            Chosen::Step(action) => {
+                let done = self.act(index, action, live, state, translator);
+                *message = done.err().unwrap_or_default();
+            }
+            Chosen::Remove => {
+                let entry = self.remove(index, &mut state.held);
+                // Without its row, this lock would be hard to find again.
+                if matches!(entry.key, LockKey::Unity(..)) {
+                    state.held.locks.remove(&entry.key);
+                }
             }
         }
     }
 
-    /// Returns whether to remove the entry.
+    /// The list, whose entries can be dragged to another place. `row` draws one
+    /// of them. While it is dragged, it is drawn above the others.
+    fn rows(&mut self, ui: &mut Ui, mut row: impl FnMut(&mut Self, &mut Ui, usize, bool, bool)) {
+        let stacked = ui.available_width() < 820.;
+        let height = if stacked { 68. } else { 34. };
+        let count = self.list.entries.len();
+        let (pressed, pointer) = ui.input(|i| {
+            let pointer = &i.pointer;
+            (pointer.any_pressed(), pointer.interact_pos())
+        });
+        let mut lifted = egui::DragAndDrop::payload::<Lifted>(ui.ctx());
+        lifted.take_if(|l| l.entries != count);
+        if lifted.is_some() && pressed {
+            // The system took the finger away without letting go. This is a new
+            // touch somewhere else.
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            lifted = None;
+        }
+        let pointer = pointer.or(lifted.as_ref().map(|l| l.at));
+        let lifted = lifted.map(|l| l.index);
+        let (open, drawer) = (self.drawer, self.drawer_height);
+        widgets::list(ui, "quick").show_viewport(ui, |ui, _| {
+            let gap = ui.spacing().item_spacing.y;
+            let area = ui.max_rect();
+            let top = |index: usize| {
+                let above = open.is_some_and(|open| open < index);
+                area.top() + index as f32 * (height + gap) + if above { drawer } else { 0. }
+            };
+            ui.set_height(top(count) - gap - area.top());
+            let seen = ui.clip_rect();
+            for index in 0..count {
+                let extra = if open == Some(index) { drawer } else { 0. };
+                let size = egui::vec2(area.width(), height + extra);
+                let place = egui::Rect::from_min_size(egui::pos2(area.left(), top(index)), size);
+                let builder = egui::UiBuilder::new().id_salt(index).max_rect(place);
+                if lifted == Some(index) {
+                    let slot = place.with_max_y(place.top() + height);
+                    let line = egui::Stroke::new(1_f32, theme::tint(theme::CYAN, 70));
+                    ui.painter().rect_stroke(
+                        slot,
+                        theme::RADIUS - 2,
+                        line,
+                        egui::StrokeKind::Inside,
+                    );
+                    let layer = egui::LayerId::new(egui::Order::Tooltip, "lifted value".into());
+                    ui.scope_builder(builder.layer_id(layer), |ui| {
+                        ui.set_clip_rect(egui::Rect::EVERYTHING);
+                        ui.set_opacity(0.8);
+                        let card = egui::Frame::new()
+                            .fill(theme::CARD)
+                            .stroke(egui::Stroke::new(1.5_f32, theme::CYAN))
+                            .corner_radius(theme::RADIUS)
+                            .shadow(ui.visuals().popup_shadow);
+                        ui.painter().add(card.paint(slot.expand(2.)));
+                        row(self, ui, index, stacked, true);
+                    });
+                    let up = pointer.map_or(0., |pointer| pointer.y - slot.center().y);
+                    let moved = egui::emath::TSTransform::from_translation(egui::vec2(0., up));
+                    ui.ctx().transform_layer_shapes(layer, moved);
+                } else if place.intersects(seen) {
+                    ui.scope_builder(builder, |ui| row(self, ui, index, stacked, false));
+                }
+            }
+            if let (Some(index), Some(pointer)) = (lifted, pointer) {
+                let before = |index: &usize| top(*index) + height / 2. < pointer.y;
+                self.drag(ui, index, (0..count).filter(before).count(), pointer, &top);
+            }
+        });
+    }
+
+    /// Shows where a dragged entry would go, and puts it there.
+    fn drag(
+        &mut self,
+        ui: &Ui,
+        index: usize,
+        gap: usize,
+        pointer: egui::Pos2,
+        top: &impl Fn(usize) -> f32,
+    ) {
+        if ui.input(|i| i.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            self.reorder(index, gap);
+            return;
+        }
+        self.lift(ui, index, pointer);
+        let seen = ui.clip_rect();
+        if gap != index && gap != index + 1 {
+            let y = top(gap) - ui.spacing().item_spacing.y / 2.;
+            let y = y.clamp(seen.top() + 2., seen.bottom() - 2.);
+            let across = ui.max_rect().x_range();
+            // Above the lifted row, which is at the same place.
+            let layer = egui::LayerId::new(egui::Order::Debug, "drop value".into());
+            let painter = ui.ctx().layer_painter(layer);
+            painter.hline(across, y, egui::Stroke::new(3_f32, theme::CYAN));
+            painter.circle_filled(egui::pos2(across.min + 3., y), 5., theme::CYAN);
+        }
+        // Near an edge, the list moves on.
+        let past =
+            (pointer.y - seen.bottom() + 34.).max(0.) - (seen.top() + 34. - pointer.y).max(0.);
+        if past != 0. {
+            let time = ui.input(|i| i.stable_dt).min(0.1);
+            let delta = egui::vec2(0., -past.clamp(-60., 60.) * 12. * time);
+            ui.scroll_with_delta_animation(delta, egui::style::ScrollAnimation::none());
+        }
+        ui.ctx().request_repaint();
+    }
+
+    fn lift(&self, ui: &Ui, index: usize, at: egui::Pos2) {
+        let entries = self.list.entries.len();
+        egui::DragAndDrop::set_payload(ui.ctx(), Lifted { index, entries, at });
+    }
+
+    /// The handle on the left. It takes no part in the way of the controller
+    /// from one button to the next.
+    fn handle(&self, ui: &mut Ui, index: usize, lifted: bool) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(22., 30.), egui::Sense::empty());
+        let id = egui::Id::new(("quick handle", index));
+        let grip = ui.interact(rect.expand2(egui::vec2(3., 1.)), id, egui::Sense::DRAG);
+        if grip.drag_started() {
+            self.lift(ui, index, rect.center());
+            ui.ctx().request_repaint();
+        }
+        let color = if lifted || grip.hovered() {
+            theme::CYAN
+        } else {
+            theme::MUTED
+        };
+        for x in [-3., 3.] {
+            for y in [-6., 0., 6.] {
+                let dot = rect.center() + egui::vec2(x, y);
+                ui.painter().circle_filled(dot, 1.6, color);
+            }
+        }
+        if !lifted {
+            grip.on_hover_cursor(egui::CursorIcon::Grab)
+                .on_hover_text("Drag to change the order");
+        }
+    }
+
+    /// Returns what was chosen in the row. `lifted` is while it is dragged.
     #[allow(clippy::too_many_arguments)]
     fn row(
         &mut self,
         ui: &mut Ui,
         index: usize,
         stacked: bool,
+        lifted: bool,
         live: Option<&Session>,
         state: &mut GameState,
         translator: &Translator,
         message: &mut String,
-    ) -> bool {
-        let (editor, engine) = (&mut self.editor, self.engine);
-        let entry = &mut self.list.entries[index];
-        let key = entry.key.clone();
+    ) -> Option<Chosen> {
+        let engine = self.engine;
+        let key = self.list.entries[index].key.clone();
         let now = live.and_then(|_| state.current(&key));
         let held = state.held.locks.get(&key).cloned();
-        let locked = held.is_some() || live.is_none() && entry.lock.is_some();
+        let locked = held.is_some() || live.is_none() && self.list.entries[index].lock.is_some();
         theme::row(ui, index, locked, if stacked { 66. } else { 32. });
-        let mut removed = false;
+        let mut chosen = None;
         let mut unbind = false;
         ui.horizontal(|ui| {
             ui.set_height(32.);
+            self.handle(ui, index, lifted);
+            let (editor, entry) = (&mut self.editor, &mut self.list.entries[index]);
             // A lock can wait for its value, but only a value can be locked.
             match (&now, held) {
                 (Some(now), None) if lockable(now) => {
@@ -1024,12 +1246,22 @@ impl Quick {
                     ui.add_enabled_ui(false, |ui| widgets::toggle(ui, locked, "🔒", theme::AMBER));
                 }
             }
-            removed = star(ui, true);
+            if star(ui, true) {
+                chosen = Some(Chosen::Remove);
+            }
+            let open = self.drawer == Some(index);
+            if drawer_button(ui, entry, open) {
+                self.drawer = (!open).then_some(index);
+                self.step_text = None;
+                #[cfg(not(target_os = "android"))]
+                self.keys.reset();
+            }
             let name = describe(state, engine, &key, translator);
+            let space = ui.available_width() - 90.;
             let label = widgets::field(&mut entry.label)
                 .hint_text("Name")
                 .char_limit(64)
-                .desired_width(150.);
+                .desired_width(space.clamp(80., 150.));
             if ui.add(label).changed() {
                 self.unsaved.mark();
             }
@@ -1053,7 +1285,9 @@ impl Quick {
             } else {
                 // Values in memory have the button Unbind, too.
                 let unbind = if entry.in_memory() { 72. } else { 0. };
-                ui.available_width() - editor_width(ui.max_rect().width()) - unbind
+                // The handle and the button of the drawer are only in this tab.
+                let editor = editor_width(ui.max_rect().width() - 74.);
+                ui.available_width() - editor - unbind
             };
             name_label(ui, width.max(60.), &name);
             if !stacked {
@@ -1072,6 +1306,7 @@ impl Quick {
         });
         if stacked {
             let name = describe(state, engine, &key, translator);
+            let (editor, entry) = (&mut self.editor, &self.list.entries[index]);
             ui.horizontal(|ui| {
                 ui.set_height(30.);
                 unbind = value(
@@ -1087,7 +1322,17 @@ impl Quick {
                 );
             });
         }
+        if self.drawer == Some(index) && !lifted {
+            let drawer = ui.scope(|ui| self.drawer(ui, index, now.as_ref()));
+            chosen = chosen.or(drawer.inner.map(Chosen::Step));
+            let height = drawer.response.rect.height() + ui.spacing().item_spacing.y;
+            if (height - self.drawer_height).abs() > 0.5 {
+                self.drawer_height = height;
+                ui.ctx().request_repaint();
+            }
+        }
         if unbind {
+            let entry = &mut self.list.entries[index];
             match &key {
                 LockKey::Unity(action, path) if action == PATH => {
                     state.held.followed.remove(path);
@@ -1102,7 +1347,7 @@ impl Quick {
             entry.release();
             self.unsaved.mark();
         }
-        removed
+        chosen
     }
 
     /// Adding values by hand, and sharing the list.
@@ -1356,10 +1601,15 @@ fn value(
 
 /// A name that takes a fixed width, so that the values line up.
 pub(super) fn name_label(ui: &mut Ui, width: f32, name: &str) {
+    column(ui, width, name.into());
+}
+
+fn column(ui: &mut Ui, width: f32, text: RichText) {
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     ui.allocate_ui_with_layout(egui::vec2(width, 24.), layout, |ui| {
         ui.set_width(width);
-        ui.add(egui::Label::new(name).truncate())
+        let name = text.text().to_owned();
+        ui.add(egui::Label::new(text).truncate())
             .on_hover_text(name);
     });
 }

@@ -1,4 +1,4 @@
-use crate::config::{AppSettings, PadCombo, SharedSettings, ToggleKey};
+use crate::config::{AppSettings, Binding, KeyCombo, PadCombo, Press, SharedSettings, ToggleKey};
 use crate::gamepad::{Capture, Control, Pads, custom_matches};
 use eframe::egui::{self, Event, Key, Modifiers, RawInput, ViewportCommand as Cmd, WindowLevel};
 use gilrs::{Button, Gilrs};
@@ -107,6 +107,87 @@ fn chord(combo: PadCombo, button: Button, pressed: impl Fn(Button) -> bool) -> b
         .any(|set| set.contains(&button) && set.iter().all(|b| pressed(*b)))
 }
 
+/// Whether `key`, which was just pressed, completes a shortcut.
+fn completes(combo: PadCombo, key: Control, held: &[Control]) -> bool {
+    match combo {
+        PadCombo::Custom(keys) => custom_matches(keys, held),
+        _ => matches!(key, Control::Button(b)
+            if chord(combo, b, |k| held.contains(&Control::Button(k)))),
+    }
+}
+
+/// Whether holding `keys` triggers a shortcut from the settings.
+fn collides(combo: PadCombo, keys: &[Control]) -> bool {
+    match combo {
+        PadCombo::Custom(own) => custom_matches(own, keys),
+        _ => combos(combo)
+            .iter()
+            .any(|set| set.iter().all(|b| keys.contains(&Control::Button(*b)))),
+    }
+}
+
+/// The keys of pinned values. The system hands them to us instead of the game.
+#[derive(Default)]
+struct ValueKeys {
+    keys: Vec<KeyCombo>,
+    pads: Vec<PadCombo>,
+    manager: Option<GlobalHotKeyManager>,
+    reserved: Vec<HotKey>,
+    /// Those the system refused, until the shortcuts change.
+    refused: Vec<HotKey>,
+}
+
+impl ValueKeys {
+    /// On X11 every call waits for up to 50 ms, so ask for all keys at once.
+    fn reserve(&mut self, wanted: bool) {
+        let keys = self.keys.iter().filter(|_| wanted);
+        let mut next: Vec<_> = keys.flat_map(|key| key.hotkeys()).collect();
+        next.retain(|key| !self.refused.contains(key));
+        if next == self.reserved || cfg!(test) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if !*crate::USE_X11 {
+            return;
+        }
+        if self.manager.is_none() {
+            self.manager = GlobalHotKeyManager::new().ok();
+        }
+        let Some(manager) = &self.manager else { return };
+        if !self.reserved.is_empty() {
+            let _ = manager.unregister_all(&self.reserved);
+        }
+        if !next.is_empty() && manager.register_all(&next).is_err() {
+            // The answer names one of them at most.
+            let _ = manager.unregister_all(&next);
+            next.retain(|key| match manager.register(*key) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("Shortcut unavailable: {e}");
+                    self.refused.push(*key);
+                    false
+                }
+            });
+        }
+        self.reserved = next;
+    }
+
+    fn of(&self, id: u32) -> Option<KeyCombo> {
+        let mut keys = self.keys.iter();
+        keys.find(|key| key.hotkeys().iter().any(|key| key.id() == id))
+            .copied()
+    }
+
+    /// The shortcut that `key` has just completed. `ours` is while the
+    /// controller moves around in our window, which needs the single buttons.
+    fn pad(&self, key: Control, held: &[Control], ours: bool) -> Option<PadCombo> {
+        let mut pads = self.pads.iter().filter(|_| !ours || held.len() > 1);
+        pads.find(|pad| completes(**pad, key, held)).copied()
+    }
+}
+
+const TAKEN: &str = "This shortcut is already used in Settings.";
+
 /// Asks the X server whether the shortcut key is really held down.
 #[cfg(target_os = "linux")]
 struct KeyState {
@@ -168,7 +249,16 @@ pub struct Overlay {
     key_state: Option<KeyState>,
     /// Key last passed to the system, even if registration failed.
     requested: Option<ToggleKey>,
+    values: ValueKeys,
+    /// Shortcuts of pinned values that were pressed.
+    pub pressed: Vec<Press>,
     capturing: bool,
+    /// The key or buttons being recorded are for a pinned value.
+    for_value: bool,
+    /// Those, or why they cannot be used.
+    pub recorded: Option<Result<Press, &'static str>>,
+    /// Whether keys go to our window.
+    focused: bool,
     keyboard: Option<Keyboard>,
     active: bool,
     manual: bool,
@@ -218,7 +308,12 @@ impl Overlay {
             #[cfg(target_os = "linux")]
             key_state: None,
             requested: None,
+            values: Default::default(),
+            pressed: Vec::new(),
             capturing: false,
+            for_value: false,
+            recorded: None,
+            focused: false,
             keyboard: None,
             active: start_hidden,
             manual: start_hidden,
@@ -292,9 +387,105 @@ impl Overlay {
         }
     }
 
+    /// Follows the shortcuts of the pinned values. Cheap when nothing changed.
+    pub fn bind<'a>(&mut self, bindings: impl Iterator<Item = &'a Binding>) {
+        let (mut keys, mut pads) = (Vec::new(), Vec::new());
+        for binding in bindings {
+            let key = binding.key.filter(|key| !self.taken(Press::Key(*key)));
+            keys.extend(key.filter(|key| !keys.contains(key)));
+            pads.extend(binding.pad.filter(|pad| !pads.contains(pad)));
+        }
+        if keys != self.values.keys {
+            self.values.keys = keys;
+            self.values.refused.clear();
+        }
+        self.values.pads = pads;
+        // Our own window gets every key by itself. Reserved ones would be
+        // missing in its text fields.
+        let away = self.hidden || !self.focused;
+        self.values.reserve(self.active && away && !self.capturing);
+    }
+
+    /// Whether the overlay or the speed already uses a shortcut.
+    fn taken(&self, press: Press) -> bool {
+        let settings = self.settings();
+        match press {
+            Press::Key(key) => {
+                key.is(settings.toggle_key) || settings.speed_key.is_some_and(|speed| key.is(speed))
+            }
+            Press::Pad(PadCombo::Custom(keys)) => {
+                let keys: Vec<_> = keys.into_iter().flatten().collect();
+                [settings.toggle_pad, settings.speed_pad]
+                    .iter()
+                    .any(|combo| collides(*combo, &keys))
+            }
+            Press::Pad(_) => false,
+        }
+    }
+
+    /// Why a shortcut does not work.
+    pub fn trouble(&self, binding: &Binding) -> Option<&'static str> {
+        let presses = [binding.key.map(Press::Key), binding.pad.map(Press::Pad)];
+        if presses.into_iter().flatten().any(|press| self.taken(press)) {
+            return Some(TAKEN);
+        }
+        let keys = binding.key?.hotkeys();
+        #[cfg(target_os = "linux")]
+        if !*crate::USE_X11 {
+            return Some("Under Wayland, keys only work in this window. Use a controller.");
+        }
+        keys.iter()
+            .all(|key| self.values.refused.contains(key))
+            .then_some("Another program uses this key.")
+    }
+
+    /// Records a key, or buttons of a controller, for a pinned value.
+    pub fn record(&mut self, pad: bool) {
+        self.cancel_capture();
+        self.for_value = true;
+        self.capturing = !pad;
+        self.pads.capture = pad.then(Capture::new);
+    }
+
+    /// What to show while that goes on.
+    pub fn recording(&self) -> Option<String> {
+        if !self.for_value {
+            return None;
+        }
+        if self.capturing {
+            return Some("Press a key… (Esc cancels)".into());
+        }
+        let pads = self.pads.capture.as_ref()?;
+        Some(format!("{} · Cancel", pads.progress()))
+    }
+
+    fn finish(&mut self, press: Press) {
+        self.recorded = Some(if self.taken(press) {
+            Err(TAKEN)
+        } else {
+            Ok(press)
+        });
+        self.for_value = false;
+    }
+
+    /// Shortcuts of pinned values while our window has the keyboard.
+    fn own_keys(&mut self, ctx: &egui::Context, raw: &mut RawInput) {
+        if !self.active || !self.focused || self.hidden || self.pads.capture.is_some() {
+            return;
+        }
+        let typing = ctx.wants_keyboard_input();
+        raw.events.retain(|event| {
+            let key = KeyCombo::pressed(event)
+                .filter(|key| self.values.keys.contains(key) && !(typing && key.types()));
+            self.pressed.extend(key.map(Press::Key));
+            key.is_none()
+        });
+    }
+
     /// Consume keyboard input until a supported key or Escape is pressed.
     fn capture(&mut self, raw: &mut RawInput) {
         let mut chosen = None;
+        let mut combo = None;
         let mut done = false;
         raw.events.retain(|event| match event {
             Event::Key {
@@ -304,8 +495,12 @@ impl Overlay {
                 ..
             } => {
                 if !done {
-                    chosen = ToggleKey::from_egui(*key);
-                    done = chosen.is_some() || *key == Key::Escape;
+                    if self.for_value {
+                        combo = KeyCombo::pressed(event);
+                    } else {
+                        chosen = ToggleKey::from_egui(*key);
+                    }
+                    done = chosen.is_some() || combo.is_some() || *key == Key::Escape;
                 }
                 false
             }
@@ -318,9 +513,13 @@ impl Overlay {
             // Ignore the tail of this key press once it becomes the shortcut.
             self.last = Some(Instant::now());
         }
+        if let Some(combo) = combo {
+            self.finish(Press::Key(combo));
+        }
     }
 
     pub fn input(&mut self, ctx: &egui::Context, raw: &mut RawInput) {
+        self.focused = raw.focused;
         if self.pads.capture.is_some()
             && raw.events.iter().any(|e| {
                 matches!(
@@ -337,6 +536,8 @@ impl Overlay {
         }
         if self.capturing {
             self.capture(raw);
+        } else {
+            self.own_keys(ctx, raw);
         }
         let toggle_key = self.settings().toggle_key.egui();
         let local = raw.events.iter().any(|e| {
@@ -379,12 +580,14 @@ impl Overlay {
         // Drain every event; one may belong to a shortcut that was just replaced.
         let mut pressed = false;
         for event in GlobalHotKeyEvent::receiver().try_iter() {
-            if self.speed_key.is_some_and(|key| key.id() == event.id)
-                && event.state == HotKeyState::Pressed
-                && !self.capturing
-                && self.pads.capture.is_none()
-            {
-                self.speed_toggle = true;
+            let idle = !self.capturing && self.pads.capture.is_none();
+            if event.state == HotKeyState::Pressed {
+                if self.speed_key.is_some_and(|key| key.id() == event.id) {
+                    self.speed_toggle |= idle;
+                    self.refuse();
+                } else if let Some(key) = self.values.of(event.id).filter(|_| idle && self.active) {
+                    self.pressed.push(Press::Key(key));
+                }
             }
             if Some(event.id) != id {
                 continue;
@@ -400,6 +603,7 @@ impl Overlay {
         self.recover_hotkey();
         if pressed && self.capturing {
             // The system swallowed the key that is already bound. Keep it.
+            self.refuse();
             self.capturing = false;
         } else if self.pads.capture.is_none() {
             self.toggle |= pressed;
@@ -420,32 +624,39 @@ impl Overlay {
             .is_some_and(|c| c.remaining().is_zero())
             && let Some(binding) = self.pads.capture.take().and_then(|c| c.binding())
         {
-            self.settings.lock().unwrap().toggle_pad = binding;
-            self.last = Some(Instant::now());
+            if self.for_value {
+                self.finish(Press::Pad(binding));
+            } else {
+                self.settings.lock().unwrap().toggle_pad = binding;
+                self.last = Some(Instant::now());
+            }
         }
         let combo = self.settings().toggle_pad;
         let speed = self.settings().speed_pad;
+        // Whether the controller moves around in our window right now.
+        let ours = !self.hidden && (self.focused || self.gamescope);
         let Some(pad) = &mut self.pad else { return };
         while let Some(event) = pad.next_event() {
             let Some((key_down, held)) = self.pads.event(event.id.into(), event.event) else {
                 continue;
             };
-            let matches = match combo {
-                PadCombo::Custom(keys) => custom_matches(keys, held),
-                _ => matches!(key_down, Control::Button(b)
-                    if chord(combo, b, |k| held.contains(&Control::Button(k)))),
-            };
-            if self.active && matches {
+            if self.active && completes(combo, key_down, held) {
                 self.toggle = true;
+                continue;
+            }
+            if self.active && completes(speed, key_down, held) {
+                self.speed_toggle = true;
+                continue;
+            }
+            if self.active
+                && let Some(pad) = self.values.pad(key_down, held, ours)
+            {
+                self.pressed.push(Press::Pad(pad));
                 continue;
             }
             let Control::Button(button) = key_down else {
                 continue;
             };
-            if self.active && chord(speed, button, |k| held.contains(&Control::Button(k))) {
-                self.speed_toggle = true;
-                continue;
-            }
             let Some((ctx, raw)) = input.as_mut() else {
                 continue;
             };
@@ -492,10 +703,17 @@ impl Overlay {
         }
     }
 
+    /// A recorded key which the system keeps for the settings.
+    fn refuse(&mut self) {
+        if self.capturing && self.for_value {
+            self.cancel_capture();
+            self.recorded = Some(Err(TAKEN));
+        }
+    }
+
     fn visible(&mut self, ctx: &egui::Context, visible: bool) {
         self.hidden = !visible;
-        self.capturing = false;
-        self.pads.capture = None;
+        self.cancel_capture();
         self.keyboard = None;
         self.focus_next = visible;
         ctx.send_viewport_cmd(Cmd::WindowLevel(if visible && self.active {
@@ -660,7 +878,12 @@ impl Overlay {
         }
     }
 
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
     pub fn cancel_capture(&mut self) {
+        self.for_value = false;
         self.capturing = false;
         self.pads.capture = None;
     }
@@ -676,20 +899,21 @@ impl Overlay {
                         ui.selectable_value(&mut next.toggle_key, key, key.label());
                     }
                 });
-            let label = if self.capturing {
+            let capturing = self.capturing && !self.for_value;
+            let label = if capturing {
                 "Press a key… (Esc cancels)"
             } else {
                 "Press Key to Bind…"
             };
             if ui
-                .add(egui::Button::new(label).selected(self.capturing))
+                .add(egui::Button::new(label).selected(capturing))
                 .on_hover_text(
                     "PageUp/Down, Home, End, Insert, Grave or F1–F12. Choose Pause from the list.",
                 )
                 .clicked()
             {
-                self.capturing = !self.capturing;
-                self.pads.capture = None;
+                self.cancel_capture();
+                self.capturing = !capturing;
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -707,25 +931,18 @@ impl Overlay {
                         }
                     }
                 });
-            let label = self.pads.capture.as_ref().map_or_else(
+            let record = self.pads.capture.as_ref().filter(|_| !self.for_value);
+            let label = record.map_or_else(
                 || "Press Controller Button(s) to Bind…".to_owned(),
-                |record| {
-                    let keys = record
-                        .binding()
-                        .map_or_else(|| "Hold 1–3 buttons".into(), |combo| combo.label());
-                    format!("{keys} · {:.1}s · Cancel", record.remaining().as_secs_f32())
-                },
+                |record| format!("{} · Cancel", record.progress()),
             );
+            let recording = record.is_some();
             if ui
-                .add(egui::Button::new(label).selected(self.pads.capture.is_some()))
+                .add(egui::Button::new(label).selected(recording))
                 .clicked()
             {
-                self.capturing = false;
-                self.pads.capture = if self.pads.capture.is_some() {
-                    None
-                } else {
-                    Some(Capture::new())
-                };
+                self.cancel_capture();
+                self.pads.capture = (!recording).then(Capture::new);
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -917,4 +1134,110 @@ fn capture_rebinds_live_and_swallows_the_key() {
     press(&mut overlay, Key::Escape);
     assert!(!overlay.capturing);
     assert_eq!(settings.lock().unwrap().toggle_key, ToggleKey::F8);
+}
+
+#[test]
+fn shortcuts_of_values_are_recorded_and_followed() {
+    let settings = SharedSettings::default();
+    let mut overlay = Overlay::new(false, settings);
+    overlay.active = true;
+    let ctx = egui::Context::default();
+    let press = |overlay: &mut Overlay, pressed: Key, focused: bool| {
+        let mut raw = RawInput {
+            focused,
+            ..Default::default()
+        };
+        key(&mut raw, pressed, false);
+        overlay.input(&ctx, &mut raw);
+        (std::mem::take(&mut overlay.pressed), raw.events.len())
+    };
+    // The key of the overlay stays its own.
+    overlay.record(false);
+    assert!(overlay.recording().unwrap().contains("Esc"));
+    press(&mut overlay, Key::PageUp, true);
+    assert_eq!(overlay.recorded.take(), Some(Err(TAKEN)));
+    assert!(overlay.recording().is_none() && !overlay.toggle);
+    overlay.record(false);
+    press(&mut overlay, Key::Enter, true);
+    assert!(overlay.recording().is_some());
+    press(&mut overlay, Key::Escape, true);
+    assert!(overlay.recording().is_none() && overlay.recorded.is_none());
+    overlay.record(false);
+    press(&mut overlay, Key::G, true);
+    let Some(Ok(combo)) = overlay.recorded.take() else {
+        panic!();
+    };
+    assert_eq!(overlay.settings().toggle_key, ToggleKey::default());
+
+    let mut binding = Binding::default();
+    assert!(press(&mut overlay, Key::G, true).0.is_empty());
+    binding.set(combo);
+    overlay.bind([&binding, &binding].into_iter());
+    assert_eq!(overlay.values.keys.len(), 1);
+    assert_eq!(press(&mut overlay, Key::G, true), (vec![combo], 1));
+    assert_eq!(press(&mut overlay, Key::H, true), (vec![], 2));
+    // Another window has the keyboard, so the system reports the key.
+    assert_eq!(press(&mut overlay, Key::G, false), (vec![], 2));
+    let Press::Key(key) = combo else { panic!() };
+    let id = key.hotkeys()[0].id();
+    assert_eq!(overlay.values.of(id), Some(key));
+    overlay.bind(std::iter::empty());
+    assert_eq!(press(&mut overlay, Key::G, true), (vec![], 2));
+
+    // While a name is typed, a letter is only a letter.
+    overlay.bind([&binding].into_iter());
+    let mut text = String::new();
+    let _ = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.text_edit_singleline(&mut text).request_focus();
+        });
+    });
+    assert_eq!(press(&mut overlay, Key::G, true), (vec![], 2));
+
+    // The overlay got the same key afterwards. It has priority.
+    assert_eq!(overlay.trouble(&binding).filter(|t| *t == TAKEN), None);
+    let page = KeyCombo::try_from("PageUp".to_owned()).unwrap();
+    binding.set(Press::Key(page));
+    assert_eq!(overlay.trouble(&binding), Some(TAKEN));
+    overlay.bind([&binding].into_iter());
+    assert!(overlay.values.keys.is_empty());
+}
+
+#[test]
+fn controllers_trigger_values() {
+    use Button::*;
+    let pad = |buttons: &[Button]| {
+        PadCombo::Custom(std::array::from_fn(|i| {
+            buttons.get(i).map(|b| Control::Button(*b))
+        }))
+    };
+    let mut overlay = Overlay::new(false, SharedSettings::default());
+    let mut binding = Binding::default();
+    binding.set(Press::Pad(pad(&[Select, DPadUp])));
+    let mut single = Binding::default();
+    single.set(Press::Pad(pad(&[RightThumb])));
+    overlay.bind([&binding, &single, &Binding::default()].into_iter());
+    let hit = |button, held: &[Button], ours| {
+        let held: Vec<_> = held.iter().map(|b| Control::Button(*b)).collect();
+        overlay.values.pad(Control::Button(button), &held, ours)
+    };
+    for ours in [false, true] {
+        assert_eq!(hit(DPadUp, &[Select, DPadUp], ours), binding.pad);
+        assert_eq!(hit(DPadUp, &[Select, DPadUp, South], ours), None);
+        assert_eq!(hit(DPadUp, &[DPadUp], ours), None);
+    }
+    // In our window, a single button moves around.
+    assert_eq!(hit(RightThumb, &[RightThumb], false), single.pad);
+    assert_eq!(hit(RightThumb, &[RightThumb], true), None);
+    // The default for the overlay is View + A or L1 + R1 + View.
+    for (buttons, taken) in [
+        (&[Select, South][..], true),
+        (&[South, Select], true),
+        (&[Select, South, North], true),
+        (&[LeftTrigger, RightTrigger], false),
+        (&[Select, DPadUp], false),
+    ] {
+        let press = Press::Pad(pad(buttons));
+        assert_eq!(overlay.taken(press), taken, "{buttons:?}");
+    }
 }

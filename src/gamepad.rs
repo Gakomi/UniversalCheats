@@ -72,6 +72,14 @@ impl Capture {
             .contains(&self.best.len())
             .then(|| PadCombo::Custom(std::array::from_fn(|i| self.best.get(i).copied())))
     }
+
+    /// The buttons so far and the time that is left.
+    pub fn progress(&self) -> String {
+        let keys = self
+            .binding()
+            .map_or_else(|| "Hold 1–3 buttons".into(), PadCombo::label);
+        format!("{keys} · {:.1}s", self.remaining().as_secs_f32())
+    }
 }
 
 #[derive(Default)]

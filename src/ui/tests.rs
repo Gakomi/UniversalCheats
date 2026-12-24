@@ -8,7 +8,7 @@ use crate::{
 
 /// Draws the trainer on a Steam Deck. Returns every visible text with its
 /// place, after checking that nothing sticks out on the right.
-fn deck_frame(
+pub(super) fn deck_frame(
     ctx: &egui::Context,
     trainer: &mut Trainer,
     click: Option<egui::Pos2>,
@@ -286,7 +286,7 @@ fn glyphs_of_buttons_have_a_font() {
     let mut found = false;
     let _ = ctx.run(Default::default(), |ctx| {
         let font = egui::TextStyle::Button.resolve(&ctx.style());
-        found = ctx.fonts(|f| f.has_glyphs(&font, "🔒🔓★☆↑↓≠↺−×●…"));
+        found = ctx.fonts(|f| f.has_glyphs(&font, "🔒🔓★☆↑↓≠↺−×●…⌨±"));
     });
     assert!(found);
 }
@@ -369,7 +369,7 @@ fn sample(texture: &egui::ColorImage, u: f32, v: f32) -> [f32; 4] {
 }
 
 /// A connected game with the values of a usual save.
-fn demo(engine: EngineKind, title: &str, scripts: Scripts) -> Trainer {
+pub(super) fn demo(engine: EngineKind, title: &str, scripts: Scripts) -> Trainer {
     let mut trainer = Trainer::new(None);
     trainer.scanning = None;
     let game = Game {
@@ -778,6 +778,21 @@ fn screens() -> Vec<Screen> {
                 "☆",
                 "★ Quick (",
                 "🔒",
+            ],
+        ),
+        (
+            "quick-drawer",
+            mv,
+            Scripts::Unavailable,
+            &[
+                "Party & Gold",
+                "☆",
+                "Variables",
+                "☆",
+                "☆",
+                "★ Quick (",
+                "⌨",
+                "Press Key…",
             ],
         ),
         ("home", mv, Scripts::Unavailable, &[]),

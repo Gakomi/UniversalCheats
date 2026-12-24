@@ -3,6 +3,8 @@ use crate::{
     detector::{EngineKind, Game},
     state::QuickEntry,
 };
+#[cfg(not(target_os = "android"))]
+use eframe::egui::{Event, Key};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -197,6 +199,217 @@ impl PadCombo {
         }
         .into()
     }
+}
+
+/// A key for one pinned value, with the keys to hold. Unlike a `ToggleKey` it
+/// can be a letter or a number. Saved as text, such as `Ctrl+F6`.
+#[cfg(not(target_os = "android"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct KeyCombo {
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    key: Key,
+}
+
+#[cfg(not(target_os = "android"))]
+impl KeyCombo {
+    /// The names of the key for the system. Those of the number pad count as
+    /// the same key, as egui does not tell them apart.
+    fn names(key: Key) -> Vec<String> {
+        let name = key.name();
+        let names: &[&str] = match key {
+            Key::Minus => &["Minus", "NumpadSubtract"],
+            Key::Slash => &["Slash", "NumpadDivide"],
+            Key::Period => &["Period", "NumpadDecimal"],
+            Key::Plus => &["NumpadAdd"],
+            Key::Equals => &["Equal"],
+            Key::Backtick => &["Backquote"],
+            Key::OpenBracket => &["BracketLeft"],
+            Key::CloseBracket => &["BracketRight"],
+            Key::Comma | Key::Semicolon | Key::Backslash => &[name],
+            Key::Insert | Key::Delete | Key::Home | Key::End => &[name],
+            Key::PageUp | Key::PageDown => &[name],
+            Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
+                return vec![format!("Arrow{name}")];
+            }
+            _ if name.len() == 1 && name.as_bytes()[0].is_ascii_digit() => {
+                return vec![format!("Digit{name}"), format!("Numpad{name}")];
+            }
+            _ if name.len() == 1 => return vec![format!("Key{name}")],
+            _ if Self::function(key) => &[name],
+            _ => &[],
+        };
+        names.iter().map(|name| (*name).into()).collect()
+    }
+
+    /// F1 to F24.
+    fn function(key: Key) -> bool {
+        let number = key.name().strip_prefix('F').and_then(|n| n.parse().ok());
+        number.is_some_and(|n: u32| n <= 24)
+    }
+
+    /// The key that was pressed, if it can be a shortcut.
+    pub fn pressed(event: &Event) -> Option<Self> {
+        let Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        } = event
+        else {
+            return None;
+        };
+        let known = |key: Key| !Self::names(key).is_empty();
+        let digit = |key: Key| key.name().len() == 1 && key.name().as_bytes()[0].is_ascii_digit();
+        let key = match physical_key {
+            // Shift and French keyboards type other characters with them, and
+            // the number pad has arrows without Num Lock. X11 only needs to know
+            // the place of the key, while Windows has the arrow in mind.
+            Some(place) if digit(*place) && (!cfg!(windows) || !known(*key)) => *place,
+            Some(Key::Equals) if *key == Key::Plus => Key::Equals,
+            // This + is a key of its own, which has no name for the system.
+            Some(place) if *key == Key::Plus && *place != Key::Plus => return None,
+            _ => *key,
+        };
+        known(key).then_some(Self {
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+            key,
+        })
+    }
+
+    /// Whether a text field has its own use for it.
+    pub fn types(self) -> bool {
+        !Self::function(self.key) && !matches!(self.key, Key::Insert | Key::PageUp | Key::PageDown)
+    }
+
+    pub fn is(self, key: ToggleKey) -> bool {
+        key.egui() == Some(self.key)
+    }
+
+    /// What to reserve system-wide.
+    pub fn hotkeys(self) -> Vec<global_hotkey::hotkey::HotKey> {
+        use global_hotkey::hotkey::{HotKey, Modifiers};
+        let mut hold = Modifiers::empty();
+        hold.set(Modifiers::CONTROL, self.ctrl);
+        hold.set(Modifiers::ALT, self.alt);
+        hold.set(Modifiers::SHIFT, self.shift);
+        let names = Self::names(self.key);
+        let codes = names.iter().filter_map(|name| name.parse().ok());
+        codes.map(|code| HotKey::new(Some(hold), code)).collect()
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl From<KeyCombo> for String {
+    fn from(combo: KeyCombo) -> Self {
+        let hold = [
+            (combo.ctrl, "Ctrl+"),
+            (combo.alt, "Alt+"),
+            (combo.shift, "Shift+"),
+        ];
+        let hold = hold.iter().filter(|(on, _)| *on).map(|(_, name)| *name);
+        hold.chain([combo.key.name()]).collect()
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl TryFrom<String> for KeyCombo {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let mut parts: Vec<_> = text.split('+').collect();
+        let key = parts.pop().and_then(Key::from_name);
+        let key = key.filter(|key| !Self::names(*key).is_empty());
+        let mut hold = |name| {
+            let place = parts.iter().position(|part| *part == name);
+            place.map(|place| parts.remove(place)).is_some()
+        };
+        let (ctrl, alt, shift) = (hold("Ctrl"), hold("Alt"), hold("Shift"));
+        match key {
+            Some(key) if parts.is_empty() => Ok(Self {
+                ctrl,
+                alt,
+                shift,
+                key,
+            }),
+            _ => Err(format!("Unknown key {text}")),
+        }
+    }
+}
+
+/// What was pressed to trigger a shortcut of a pinned value.
+#[cfg(not(target_os = "android"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Press {
+    Key(KeyCombo),
+    Pad(PadCombo),
+}
+
+/// The shortcuts for one action of a pinned value. Either one triggers it.
+#[cfg(not(target_os = "android"))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Binding {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<KeyCombo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pad: Option<PadCombo>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl Binding {
+    pub fn is_empty(&self) -> bool {
+        self.key.is_none() && self.pad.is_none()
+    }
+
+    pub fn set(&mut self, press: Press) {
+        match press {
+            Press::Key(key) => self.key = Some(key),
+            Press::Pad(pad) => self.pad = Some(pad),
+        }
+    }
+
+    pub fn is(&self, press: Press) -> bool {
+        match press {
+            Press::Key(key) => self.key == Some(key),
+            Press::Pad(pad) => self.pad == Some(pad),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let key = self.key.map(String::from);
+        let parts = [key, self.pad.map(PadCombo::label)];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    }
+}
+
+/// Android tells no app what is pressed in a game. Shortcuts of an imported
+/// list are kept as they are, for when it goes back to a computer.
+#[cfg(target_os = "android")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Binding(serde_json::Value);
+
+#[cfg(target_os = "android")]
+impl Binding {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_null()
+    }
+}
+
+/// A shortcut from another version must not make the whole list unreadable.
+pub fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -411,7 +624,7 @@ impl QuickList {
         Self::open_in(folder(), game.engine.label(), &identify(game))
     }
 
-    fn open_in(folder: Option<PathBuf>, engine: &str, game: &str) -> (Self, Option<String>) {
+    pub fn open_in(folder: Option<PathBuf>, engine: &str, game: &str) -> (Self, Option<String>) {
         let hash = Sha256::digest(format!("{engine}\n{game}"));
         let name: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
         let path = folder.map(|dir| dir.join("quick_lists").join(name + ".json"));
@@ -438,6 +651,7 @@ impl QuickList {
             entry.unbind();
             // Never hold a value under the key of another one.
             entry.lock.take_if(|lock| lock.key() != entry.key);
+            entry.step_amount.take_if(|step| !is_step(step));
         }
         list.engine = engine.into();
         list.game = game.into();
@@ -537,8 +751,28 @@ fn parse_list(engine: EngineKind, text: &str) -> Result<Vec<QuickEntry>, String>
             .take(64)
             .collect();
         entry.lock.take_if(|lock| lock.key() != entry.key);
+        entry.step_amount.take_if(|step| !is_step(step));
     }
     Ok(list.entries)
+}
+
+/// The direction comes from the shortcut, so an amount has no sign.
+fn is_step(step: &serde_json::Number) -> bool {
+    step.as_f64().is_some_and(|step| step > 0.)
+}
+
+/// Reads an amount for the shortcuts that count up and down.
+pub fn parse_step(text: &str) -> Option<serde_json::Number> {
+    let text = text.trim();
+    let step = match text.parse::<i64>() {
+        Ok(whole) => whole.into(),
+        // 2.0 is a whole number, too.
+        Err(_) => match text.parse::<f64>().ok()? {
+            number if number.fract() == 0. && number.abs() < 9e15 => (number as i64).into(),
+            number => serde_json::Number::from_f64(number)?,
+        },
+    };
+    is_step(&step).then_some(step)
 }
 
 /// Steam games keep their list when the library moves.
@@ -727,4 +961,140 @@ fn toggle_keys_map_to_every_input_api() {
     assert_eq!(ToggleKey::F12.dom_code(), 123);
     #[cfg(target_os = "linux")]
     assert_eq!(ToggleKey::F12.keysym(), 0xffc9);
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+fn typed(key: Key, place: Option<Key>, modifiers: eframe::egui::Modifiers) -> Option<String> {
+    let event = Event::Key {
+        key,
+        physical_key: place,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    KeyCombo::pressed(&event).map(String::from)
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn keys_of_values_are_saved_as_text() {
+    use eframe::egui::Modifiers as Hold;
+    let mut usable = 0;
+    for key in Key::ALL {
+        let names = KeyCombo::names(*key);
+        let Some(text) = typed(*key, None, Hold::CTRL | Hold::SHIFT) else {
+            assert!(names.is_empty(), "{key:?}");
+            continue;
+        };
+        usable += 1;
+        assert_eq!(text, format!("Ctrl+Shift+{}", key.name()));
+        let combo = KeyCombo::try_from(text).unwrap();
+        // The system knows every name.
+        assert_eq!(combo.hotkeys().len(), names.len(), "{key:?}");
+        let json = serde_json::to_string(&combo).unwrap();
+        assert_eq!(serde_json::from_str::<KeyCombo>(&json).unwrap(), combo);
+    }
+    assert!(usable > 75, "{usable}");
+    // These are needed to use the window, or do not exist for the system.
+    for key in [Key::Enter, Key::Tab, Key::Escape, Key::Space, Key::F30] {
+        assert_eq!(typed(key, None, Hold::NONE), None, "{key:?}");
+    }
+    for broken in ["", "Ctrl", "Ctrl+", "Meta+A", "Ctrl+Ctrl+A", "Enter", "+"] {
+        assert!(KeyCombo::try_from(broken.to_owned()).is_err(), "{broken}");
+    }
+    // The place on the keyboard counts for numbers and the plus.
+    let shift = Hold::SHIFT;
+    let press = |key, place| typed(key, Some(place), shift).unwrap();
+    assert_eq!(press(Key::Exclamationmark, Key::Num1), "Shift+1");
+    assert_eq!(press(Key::Plus, Key::Equals), "Shift+Equals");
+    assert_eq!(typed(Key::Plus, Some(Key::CloseBracket), shift), None);
+    let plain = |key, place| typed(key, Some(place), Hold::NONE).unwrap();
+    assert_eq!(plain(Key::Plus, Key::Plus), "Plus");
+    assert_eq!(plain(Key::A, Key::Q), "A");
+    let field = |key| KeyCombo::try_from(String::from(key)).unwrap().types();
+    assert!(field("A") && field("Ctrl+V") && !field("F6") && !field("PageUp"));
+}
+
+#[test]
+fn steps_are_positive_numbers() {
+    for (text, step) in [
+        ("100", Some("100")),
+        (" 2.0 ", Some("2")),
+        ("0.25", Some("0.25")),
+        ("1e3", Some("1000")),
+        ("0", None),
+        ("-5", None),
+        ("", None),
+        ("x", None),
+        ("NaN", None),
+        ("inf", None),
+    ] {
+        let parsed = parse_step(text).map(|step| step.to_string());
+        assert_eq!(parsed.as_deref(), step, "{text}");
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn shortcuts_of_values_are_saved_and_shared() {
+    use crate::{
+        detector::Engine,
+        gamepad::Control,
+        state::{LockKey, QuickAction},
+    };
+    use gilrs::Button;
+    let mut gold = QuickEntry::new(LockKey::Gold);
+    let text = serde_json::to_string(&gold).unwrap();
+    assert!(!text.contains("binding") && !text.contains("step"));
+    let key = |text: &str| Press::Key(KeyCombo::try_from(text.to_owned()).unwrap());
+    let pad = [Some(Button::Select), Some(Button::DPadUp), None];
+    let pad = Press::Pad(PadCombo::Custom(pad.map(|b| b.map(Control::Button))));
+    gold.binding_mut(QuickAction::Lock).set(key("F6"));
+    gold.binding_mut(QuickAction::Increase).set(key("Ctrl+1"));
+    gold.binding_mut(QuickAction::Increase).set(pad);
+    gold.step_amount = parse_step("250");
+    assert_eq!(gold.increase_binding.label(), "Ctrl+1 · View + D-pad Up");
+    let up = &gold.increase_binding;
+    assert!(up.is(key("Ctrl+1")) && up.is(pad) && !up.is(key("1")));
+
+    let temp = tempfile::tempdir().unwrap();
+    let open = || QuickList::open_in(Some(temp.path().into()), "Engine", "/games/a");
+    let mut list = open().0;
+    // An address keeps them although it is only good for one session.
+    let mut address = QuickEntry::new(LockKey::Unity("match".into(), "12f4 Int".into()));
+    address.label = "HP".into();
+    address.lock_binding = gold.lock_binding.clone();
+    address.step_amount = parse_step("0.5");
+    list.entries = vec![gold.clone(), address.clone()];
+    list.save().unwrap();
+    address.unbind();
+    assert!(!address.lock_binding.is_empty() && address.step_amount.is_some());
+    let entries = vec![gold, address];
+    assert_eq!(open().0.entries, entries);
+    let file = list.path.unwrap();
+    let saved = fs::read_to_string(&file).unwrap();
+    for name in [
+        "lock_binding",
+        "increase_binding",
+        "decrease_binding",
+        "step_amount",
+    ] {
+        // The empty one is left out.
+        assert_eq!(saved.contains(name), name != "decrease_binding", "{name}");
+    }
+
+    let engine = EngineKind::RpgMaker(Engine::MZ);
+    let shared = export_list(engine, "My Game", &entries).unwrap();
+    assert_eq!(parse_list(engine, &shared).unwrap(), entries);
+    // A key of a newer version costs neither the entry nor its other shortcuts.
+    for (old, new) in [("Ctrl+1", "Hyper+1"), ("250", "-250"), ("250", "\"x\"")] {
+        let read = parse_list(engine, &shared.replace(old, new)).unwrap();
+        assert_eq!((read.len(), &read[1]), (2, &entries[1]));
+        assert_eq!(read[0].lock_binding, entries[0].lock_binding);
+        let kept = read[0].step_amount.is_some();
+        assert_eq!(kept, old == "Ctrl+1");
+        assert_eq!(read[0].increase_binding.is_empty(), kept);
+        fs::write(&file, saved.replace(old, new)).unwrap();
+        assert_eq!(open().0.entries[0].step_amount.is_some(), kept);
+    }
 }
