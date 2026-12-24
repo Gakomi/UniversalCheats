@@ -208,8 +208,8 @@ Select the game root or `Project/Binaries/Win64/Project-Win64-Shipping.exe`. Sel
 
 - **Speed & TimeScale** controls `WorldSettings.TimeDilation`. Advanced one-time edits support 0.05× to 10×.
 - **Globals** lists the game instance, game mode, game state, player state, player controller, controlled pawn and the game's own subsystems, then the managers and components these objects refer to. It is read again every few seconds and after a level change. **Object & Property Inspector** scans all player controllers, player states and pawns. Enter a short class name and choose **Find class** to add another class. Network and input settings that every actor has are left out. Scans are limited to 128 objects and 4,096 values.
-- **Lists, maps and structs:** Integer, float and boolean values can be edited and locked, also inside arrays, maps and structs. Names show the place, such as `CurrencyArray[0].Amount` or `CurrencyMap["Gold"]`. In these two tabs, the first 256 entries of an array and 1,024 of a map are read, up to 4,096 entries per object. A lock on an array entry stays at its position, even if the game sorts the array. If the entry disappears, the lock waits. Lists and structs that belong to the engine itself are skipped.
-- **Search by Value** goes through every object and through long arrays and maps completely. See below.
+- **Lists, maps, sets and structs:** Integer, float and boolean values can be edited and locked, also inside arrays, maps, sets and structs. Names show the place, such as `CurrencyArray[0].Amount`, `CurrencyMap["Gold"]` or `UnlockedItems{2}`. In these two tabs, the first 256 entries of an array and 1,024 of a map or set are read, up to 4,096 entries per object. A lock on an array entry stays at its position, even if the game sorts the array. If the entry disappears, the lock waits. Lists and structs that belong to the engine itself are skipped.
+- **Search by Value** goes through every object of the game and reads long arrays, maps and sets completely. See below.
 - **☆** pins a property to the [★ Quick tab](#-quick-tab). Disconnecting leaves property edits in place; games may save those changes.
 
 ### Two ways to search an Unreal game
@@ -218,19 +218,21 @@ Choose the **Mode** next to **First Scan**:
 
 | | **Unreal Properties (Named)** | **Process RAM (Deep Scan)** |
 | --- | --- | --- |
-| Searches | All objects of the game: actors, components, subsystems, open menus, HUD and shop widgets, save games and the game's own plain objects, with their arrays, maps and nested structs | The whole writable memory of the game |
+| Searches | All objects of the game: actors, components, subsystems, open menus, HUD and shop widgets, save games, data assets and the game's own plain objects, with their arrays, maps, sets and nested structs | The whole writable memory of the game |
 | Finds | Values that the game has registered with Unreal | Also money or items in private C++ data |
 | Results | Names, such as `BP_Shop_C.Prices[3].Gold` | Addresses without a name |
 | After a restart | Pinned values and locks return by themselves | Scan again, then choose **Bind…** |
 | Needs | The bridge (UE4SS) | A game started with **Launch & Connect** or `--wrap`. Works even if the bridge does not connect |
 
-- A property scan runs over many frames. It usually takes a few seconds, during which the game runs less smoothly. It keeps up to 200,000 matches and shows the first 2,000.
+- A property scan starts with the player's objects and what they refer to, then goes through all others. The game stands still for a moment at the start, about half a second with 290,000 objects, and then runs less smoothly. Most scans take a few seconds, but a large open-world game with big data tables took about 40. It keeps up to 200,000 matches and shows the first 2,000.
+- If a property scan finds nothing, the game has probably not registered the value with Unreal. No property scan can reach it then. Process RAM can, but its address changes with every start and sometimes while you play.
 - Process RAM works like the [Generic / Memory Trainer](#generic--memory-trainer-desktop) and starts with the type **All (i32 + i64 + f32 + f64)**. Prefer an exact number: **Unknown Initial Value** can record 1 GB at most, which large games exceed. Then choose a single type such as **i32**.
 - Both searches keep their own results, and you can switch between them at any time. Locks of both stay active.
 - A wrong address can crash the game, so narrow the results down to a few before you edit.
 - Some games store values encrypted or on a server. Neither search can find those.
+- A number you find can be a copy made for the screen. If it goes back after you spend some, or the game refuses a purchase it should allow, the real amount is elsewhere and editing the copy has no effect.
 
-The temporary mod is `Mods/UniversalCheatsUEBridge/`. A temporary UE4SS is installed without its bundled mods, with its console, hot reload and unneeded hooks off. It has been tested with two Unreal Engine 5 games under Proton: one with 5.8, up to its opening screens, and one with 5.6, in its main level without graphics. Other games may differ.
+The temporary mod is `Mods/UniversalCheatsUEBridge/`. A temporary UE4SS is installed without its bundled mods, with its console, hot reload and unneeded hooks off. It has been tested with three Unreal Engine 5 games under Proton: one with 5.8, up to its opening screens, one with 5.6, in its main level without graphics, and one with 5.3, in its open world. Other games may differ.
 
 ## Unity (desktop)
 
@@ -345,7 +347,7 @@ To pin a value without searching for it, use **Add**:
 | RPG Maker | Variable, switch or item ID, such as `42`, or choose Gold |
 | Ren'Py | Variable name, such as `money` |
 | Unity | `Class.field` or `Object/Class.field`, such as `PlayerStats.hp` or `Player/PlayerStats.hp`, or a PlayerPrefs key |
-| Unreal | `Class.Property`, such as `BP_Hero_C.Health`, `BP_Game_C.Items[0].Count` or `BP_Game_C.Currency["Gold"]` |
+| Unreal | `Class.Property`, such as `BP_Hero_C.Health`, `BP_Game_C.Items[0].Count`, `BP_Game_C.Currency["Gold"]` or `BP_Game_C.Unlocked{2}` |
 | Godot | `Node.variable`, such as `Global.gold` or `Player.stats["vit"]` |
 | Generic / Memory Trainer and WOLF RPG Editor | A name and a type. Choose **Bind…** beside a search result to connect it. For Process RAM in Unreal games, pin a result with **☆** instead |
 

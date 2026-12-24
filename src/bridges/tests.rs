@@ -424,7 +424,7 @@ fn unreal_mock(
 fn unreal_mock_containers() {
     use crate::state::UnityState;
     use std::time::{Duration, Instant};
-    const PATHS: [&str; 8] = [
+    const PATHS: [&str; 9] = [
         "DsGameInstance.CurrencyArray[1].Amount",
         "DsGameInstance.CurrencyMap[\"Karma\"]",
         "DsGameInstance.Stock[7].Amount",
@@ -433,15 +433,18 @@ fn unreal_mock_containers() {
         "DsGameInstance.Wallet.Inner.Karma",
         "DsWalletManager.Karma",
         "DsKarmaSubsystem.Karma",
+        "DsGameInstance.Unlocked{1}",
     ];
     // Too far down for the lists of the tabs, which show a part of the game.
-    const FAR: [&str; 6] = [
+    const FAR: [&str; 8] = [
         "DsGameInstance.Slots[256]",
         "DsGameInstance.Huge[199998]",
         "DsGameInstance.Shops[1500].Prices[77]",
         "DsGameInstance.Rates[\"Rate2500\"]",
         "DsGameInstance.Outer.A.B.C.Karma",
         "DsHud.Shown",
+        "DsOffers.Price",
+        "DsNextOffers.Price",
     ];
     let _lock = PORT_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
@@ -556,7 +559,7 @@ fn unreal_mock_containers() {
     wait("edits", &|d| paths(d, "match", "721") == expected);
     session.value_scan("increased", "").unwrap();
     wait("a filter", &|d| {
-        !d.searching && d.matches == 8 && d.rows[0].previous.as_deref() == Some("721")
+        !d.searching && d.matches == PATHS.len() && d.rows[0].previous.as_deref() == Some("721")
     });
     session.value_scan("clear", "").unwrap();
     send("view", "none", "", "");
@@ -1136,6 +1139,8 @@ fn real_game_smoke() {
     let game = detect(&exe).unwrap();
     let files = |root: &std::path::Path| {
         let mut list: Vec<_> = walkdir(root);
+        // Where an Unreal game keeps its own settings, logs and saves.
+        list.retain(|p| !p.iter().any(|part| part == "Saved"));
         list.sort();
         list
     };
@@ -1161,6 +1166,18 @@ fn real_game_smoke() {
     };
     let send = |action: &str, id: &str, kind: &str, value: &str| {
         session.send(unity_edit(action, id, kind, value)).unwrap()
+    };
+    // Unreal has its own command for a search.
+    let search = |action: &str, kind: &str, value: &str| {
+        if game.engine != crate::detector::EngineKind::Unreal {
+            return send(action, "", kind, value);
+        }
+        let mode = match (action, value) {
+            ("find", "") => "unknown",
+            ("find", _) => "exact_value",
+            _ => kind,
+        };
+        session.value_scan(mode, value).unwrap()
     };
     let show = |data: &crate::state::UnityState| {
         eprintln!(
@@ -1191,11 +1208,11 @@ fn real_game_smoke() {
     }
     send("view", "match", "", "");
     let begin = Instant::now();
-    send("find", "", "", "100");
+    search("find", "", "100");
     wait("scan finished", 120, &|d| !d.searching && d.matches > 0);
     eprintln!("the scan took {:.1} s", begin.elapsed().as_secs_f32());
     show(&state.lock().unwrap().unity);
-    send("filter", "", "exact", "100");
+    search("filter", "exact", "100");
     std::thread::sleep(Duration::from_secs(3));
     wait("filter finished", 60, &|d| !d.searching && d.matches > 0);
     let row = state.lock().unwrap().unity.rows[0].clone();
@@ -1212,17 +1229,17 @@ fn real_game_smoke() {
             .any(|r| r.group == "path" && r.name == row.name)
     });
     send("untrack", &path, "", "");
-    send("find", "", "", "");
+    search("find", "", "");
     std::thread::sleep(Duration::from_secs(1));
     wait("unknown scan", 180, &|d| !d.searching && d.matches > 0);
     show(&state.lock().unwrap().unity);
     for kind in ["unchanged", "changed"] {
-        send("filter", "", kind, "");
+        search("filter", kind, "");
         std::thread::sleep(Duration::from_secs(1));
         wait(kind, 180, &|d| !d.searching);
         show(&state.lock().unwrap().unity);
     }
-    send("find", "", "", "100");
+    search("find", "", "100");
     std::thread::sleep(Duration::from_secs(1));
     wait("last scan", 120, &|d| {
         !d.searching && d.rows.iter().any(|r| r.group == "match" && r.id == row.id)

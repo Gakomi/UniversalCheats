@@ -1,7 +1,8 @@
 -- UE4SS stand-ins; run the installed mod with stock Lua and its file mailbox.
 -- They copy its traps: reading behind the end of a list makes the list longer,
--- ForEach breaks if its callback returns false, and numbers which are too large
--- are cut off without an error.
+-- ForEach breaks if its callback returns false, ForEachUObject cannot be stopped
+-- and also has the templates of all classes, GetPropertyValue is only right for
+-- objects, and numbers which are too large are cut off without an error.
 local function name(s)
     return {type=function() return "FName" end, ToString=function() return s end}
 end
@@ -34,14 +35,17 @@ local function class(label, super, fields, module)
     return self
 end
 
-local all = {}
-local function object(type, label, values)
+local all, sweeps = {}, 0
+local function object(type, label, values, flags)
     addresses = addresses + 1
     local address = addresses
     values.IsValid, values.GetClass = yes, function() return type end
     values.GetAddress = function() return address end
     values.GetFullName = function() return label end
     values.GetFName = function() return name(label) end
+    values.HasAnyFlags = function(_, wanted) return (flags or 0) & wanted ~= 0 end
+    values.GetPropertyValue = function(self, key) return self[key] end
+    values.SetPropertyValue = function(self, key, new) self[key] = new end
     all[#all+1] = values
     return values
 end
@@ -49,6 +53,7 @@ end
 -- A struct value. It answers for its type as well.
 local function value(struct, fields)
     fields.type = function() return "UScriptStruct" end
+    fields.GetPropertyValue = function() return {} end
     return setmetatable(fields, {__index=struct})
 end
 
@@ -93,15 +98,34 @@ local function map(entries, enum)
             if stop then break end
         end
     end
+    local places = {}
+    local function plain(key) return type(key) == "table" and key.ToString() or key end
+    for _, entry in ipairs(entries) do places[plain(entry[1])] = entry end
     function self:Find(key)
-        for _, entry in ipairs(entries) do
-            local same = type(key) == "table" and key.ToString() == entry[1].ToString()
-            if same or entry[1] == key then return param(entry, 2) end
-        end
-        error("Map key not found.")
+        return param(places[plain(key)] or error("Map key not found."), 2)
     end
-    function self:drop() table.remove(entries) end
+    function self:drop() places[plain(table.remove(entries)[1])] = nil end
     return setmetatable(self, {__len=function() return #entries end})
+end
+
+-- A set finds an entry by its value, so changing one in place breaks it.
+local function setOf(...)
+    local items, self = {...}, {}
+    local function find(item)
+        for i, other in pairs(items) do if other == item then return i end end
+    end
+    function self:ForEach(visit)
+        for i = 1, #items do
+            if visit({get=function() return items[i] end, set=function() error("broken set") end}) then break end
+        end
+    end
+    function self:Contains(item) return find(item) ~= nil end
+    function self:Remove(item) self.free = find(item); items[self.free] = false end
+    function self:Add(item)
+        if not find(item) then items[self.free or #items+1] = item end
+        self.free = nil
+    end
+    return setmetatable(self, {__len=function() return #items end})
 end
 
 local base = class("Object", nil, nil, "CoreUObject")
@@ -111,7 +135,7 @@ local Pawn, Subsystem = engine("Pawn", Actor), engine("Subsystem")
 local WorldSettings = engine("WorldSettings", Actor)
 local world = object(WorldSettings, "WorldSettings", {TimeDilation=1})
 
-local classes, held, finish = {}, nil, function() end
+local held, finish = nil, function() end
 if arg[3] == "containers" then
     local Amount = class("CurrencyInfo", class("CurrencyBase", nil, {{"Amount", "IntProperty"}}), {{"Id", "IntProperty"}})
     local Deep = class("Deep", nil, {{"Karma_5_0123456789ABCDEF0123456789ABCDEF", "IntProperty"}})
@@ -126,9 +150,10 @@ if arg[3] == "containers" then
         {"CurrencyArray", "ArrayProperty", Amount}, {"Slots", "ArrayProperty", "IntProperty"},
         {"CurrencyMap", "MapProperty"}, {"Stock", "MapProperty"}, {"ByType", "MapProperty"},
         {"Texts", "MapProperty"}, {"Names", "MapProperty"}, {"Wallet", "StructProperty", Wallet},
-        {"Manager", "ObjectProperty"},
+        {"Manager", "ObjectProperty"}, {"Unlocked", "SetProperty"}, {"Offers", "ObjectProperty"},
         -- Only a search reads as much as this.
         {"Huge", "ArrayProperty", "IntProperty"}, {"Shops", "ArrayProperty", Shop}, {"Rates", "MapProperty"},
+        {"Strings", "MapProperty"},
         {"Outer", "StructProperty", class("Outer", nil, {{"A", "StructProperty", class("A", nil,
             {{"B", "StructProperty", class("B", nil, {{"C", "StructProperty", Deep}})}})}})},
     })
@@ -142,6 +167,15 @@ if arg[3] == "containers" then
     for i = 1, 100 do full[i], same[i] = 5, i == 78 and 720 or 5 end
     for i = 1, 2000 do shops[i] = value(Shop, {Prices=listOf(i == 1501 and same or full)}) end
     for i = 1, 3000 do rates[i] = {name("Rate" .. i), i == 2500 and 720 or 5} end
+    -- A table of texts, as games load them. Nothing in it can match.
+    local strings, Line = {}, class("Line", nil, {{"Text", "StrProperty"}})
+    for i = 1, 40000 do strings[i] = {i, value(Line, {})} end
+    -- Only references lead to an asset before the end of a search, also in a circle.
+    local Offers = class("DsOffers", engine("DataAsset"), {{"Price", "IntProperty"}, {"Next", "ObjectProperty"}})
+    local offers = object(Offers, "DsOffers_1", {Price=720})
+    offers.Next = object(class("DsNextOffers", Offers), "DsNextOffers_1", {Price=720, Next=offers})
+    object(Offers, "Default__DsOffers", {Price=720}, 0x10)
+    object(Offers, "DsOffers_Template", {Price=720}, 0x20)
     local deepest = {["Karma_5_0123456789ABCDEF0123456789ABCDEF"]=720}
     local instance = object(Instance, "DsGameInstance_1", {
         CurrencyArray=list(amount(1, 5), amount(2, 720)), Slots=list(table.unpack(many)),
@@ -151,6 +185,7 @@ if arg[3] == "containers" then
         Texts=map{{text, 720.0}}, Names=map{{1, name("not a number")}},
         Wallet=value(Wallet, {Inner=deep, History=list()}), Manager=manager,
         Huge=listOf(huge), Shops=listOf(shops), Rates=map(rates), Outer={A={B={C=deepest}}},
+        Unlocked=setOf(5, 720, 9), Offers=offers, Strings=map(strings),
     })
     object(class("DsHud", engine("UserWidget"), {{"Shown", "IntProperty"}}), "DsHud_1", {Shown=720})
     local Shared = engine("GameInstanceSubsystem", Subsystem)
@@ -159,7 +194,6 @@ if arg[3] == "containers" then
     local Texture = engine("Texture")
     object(class("DsTexture", Texture, {{"Karma", "IntProperty"}}), "DsTexture_1", {Karma=720})
     object(engine("EngineSubsystem", Shared, {{"Values", "ArrayProperty", "IntProperty"}}), "EngineSubsystem_1", {Values=list(720)})
-    classes = {base, GameInstance, Texture, Manager, Instance, class("DsTexture", Texture), class("DsOldManager", Manager)}
 
     -- A large level. Its scan has to be quick.
     local fields, values = {}, {}
@@ -178,6 +212,11 @@ if arg[3] == "containers" then
             param:set(change(param:get()))
         end
         manager.Karma, karma.Karma = change(manager.Karma), change(karma.Karma)
+        local unlocked = {}
+        instance.Unlocked:ForEach(function(item) unlocked[#unlocked+1] = item:get() end)
+        assert(#unlocked == 3 and unlocked[1] == 5 and unlocked[3] == 9, "a set changed")
+        instance.Unlocked:Remove(unlocked[2])
+        instance.Unlocked:Add(change(unlocked[2]))
     end
     local passes = 0
     held = function()
@@ -199,6 +238,7 @@ if arg[3] == "containers" then
         assert(not grown, "a list became longer")
         assert(#instance.CurrencyArray == 1 and #instance.CurrencyMap == 1)
         assert(passes == 8, "locks did not hold")
+        assert(sweeps > 0, "not every object was searched")
     end
 else
     local instance = object(class("MockInstance", GameInstance, {{"金", "IntProperty"}}), "GameInstance", {["金"]=3})
@@ -225,7 +265,10 @@ function FindAllOf(label)
     return result[1] and result
 end
 function FindFirstOf(label) return (FindAllOf(label) or {})[1] end
-function FindObjects(_, label) assert(label == "Class"); return classes end
+function ForEachUObject(visit)
+    sweeps = sweeps + 1
+    for i, obj in ipairs(all) do visit(obj, 0, i - 1) end
+end
 
 local loops = {}
 function LoopInGameThreadWithDelay(delay, f) loops[#loops+1] = {delay=delay, run=f}; return #loops end

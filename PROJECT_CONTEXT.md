@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.2
+# UniversalCheats · v0.4.3
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -185,8 +185,8 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   reset on disconnect (conditional for advanced edits). Property edits can persist in saves.
 - Property classes are compared by name because `PropertyTypes` lacks
   `DoubleProperty`, the type of every UE5 Blueprint float.
-- `layoutOf` lists what to read of a class once: values, and boxes (lists and
-  maps). `walk` visits all values of an object with it. A match becomes a slot
+- `layoutOf` lists what to read of a class once: values, and boxes (lists,
+  maps and sets). `walk` visits all values of an object with it. A match becomes a slot
   with a node, the chain of steps from the object to the value. Pointers into
   lists and maps are never kept between frames; `fetch` follows the chain
   again every time.
@@ -196,19 +196,40 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   crash on large arrays. Lua cannot see the types of a map, so whole numbers
   are written as `Long` and taken back if they were cut off. Reading an enum
   key lists all names of the enum in a global `Enum_<Map>_Key`.
-- `FindAllOf` includes subclasses but not classes. `FindObjects(0, "Class",
-  ...)` lists those. Search uses it to find the game's own plain objects.
-  `ENGINE` and `FAMILIES` name the modules of the engine and its plugins, whose
-  lists, maps and structs are skipped. `CONTENT` names types and assets.
+- `GetPropertyValue` and `SetPropertyValue` are for objects only: on a struct,
+  UE4SS 4.0 returns a `TrivialObject` instead of the value. Structs are indexed.
+- A `TMap:ForEach` always starts at the first entry. Going on with a table of
+  36,000 entries that way skipped so many of them that a frame was over after one
+  more, and the scan never ended. `keysOf` collects the keys of a large map once
+  (84 ms for that one) and reads the entries with `Find`, 3 µs each.
+- The entries of a `TSet` are found by their value. `write` removes the old value
+  and adds the new one, which takes the same place, so `Name{2}` stays valid.
+- `ForEachUObject` cannot be stopped in UE4SS 4.0, whatever the callback returns,
+  and it includes templates (`HasAnyFlags(0x30)`). It takes 2 µs per object, so
+  the callback only collects them (0.5 s for 289,000) and later frames sort them
+  by `rankOf`. Lua's garbage collector is off meanwhile, as the objects of the
+  previous scan made that frame three times as long. Without templates it finds
+  the same objects as `FindAllOf`.
+- `ENGINE` and `FAMILIES` name the modules of the engine and its plugins, whose
+  lists, maps and structs are skipped, and whose plain objects are not searched.
+  `CONTENT` names types and assets.
+- **DragonSword Awakening** (5.3.2), checked in a copy: the currencies are in
+  `DsClientLocalPlayer` +0xAC0, a `TMap` by item type of `TMap`s by item ID of
+  shared `FDItemInfo` (amount at +0x10). None of it is registered with Unreal
+  (`DClientInventoryController` has 0 properties), so Lua cannot see it. It is
+  also only a copy for the screen: the game's internal server checks its own
+  amount, refuses what that does not cover, and replaces the copy after a purchase.
 - Search by Value sends `{"cmd":"value_scan","mode":…,"value":…}` with the modes
   `exact_value`, `unknown`, `exact`, `increased`, `decreased`, `changed`,
   `unchanged` and `clear` (`Session::value_scan`). It does not share the limits
-  of the snapshot (128 objects, 4,096 values): it visits every object that is
-  no asset, players and `UserWidget` first, and goes on with a long list or map
-  in a later frame. It records up to 200,000 matches and sends 2,000 of them.
+  of the snapshot (128 objects, 4,096 values): it starts with `globals()` and
+  follows references of the game's classes for three steps, then visits every
+  other object once (`seen`), those of `LATE` last. It goes on with a long list
+  or map in a later frame. It records up to 200,000 matches and sends 2,000 of them.
 - A scan works 16 ms in every frame through a second loop until it is done.
   On a level with 773 actors and 3,237 components it took 0.6 s instead of
-  7.8 s, when it had 4 ms every 40 ms.
+  7.8 s, when it had 4 ms every 40 ms. In the open world of DragonSword, with
+  289,000 objects and 170,000 table entries, it takes about 40 s.
 - **Process RAM** (`src/ui/ram.rs`): `bridges::process_memory` opens a second
   `Session` with a second `SharedState` on the memory of the game, using the
   engine of the generic mode with `Role::Beside`. It waits for the process,

@@ -51,18 +51,21 @@ local RANGES = {
     Short={-32768, 32767}, SByte={-128, 127}, UInt={0, 4294967295},
     UShort={0, 65535}, Byte={0, 255},
 }
--- Classes searched by value. Plain objects of the game's own classes, such as
--- managers, are added to them by `ownClass`.
+-- Classes searched by value, in the order of their results. The game's own plain
+-- objects, such as managers, come after them and those of LATE at the end.
 local SEARCHED = {"GameInstance", "Subsystem", "UserWidget", "AttributeSet", "SaveGame",
-    "Actor", "ActorComponent"}
--- Of all actors, these come first in the results.
-local PLAYERS = {"PlayerState", "PlayerController", "GameStateBase", "Pawn"}
+    "PlayerState", "PlayerController", "GameStateBase", "Pawn", "Actor", "ActorComponent"}
+local LATE = {"DataAsset", "Widget", "AnimInstance"}
+local TEMPLATE = 0x30 -- RF_ClassDefaultObject and RF_ArchetypeObject
+-- References are followed this far from the objects of the player.
+local STEPS = 3
 -- The lists of the tabs stop at MAX_ROWS. A search looks at everything, records
 -- up to MAX_FOUND matches and sends the first SHOWN.
 local MAX_OBJECTS, MAX_ROWS, MAX_FOUND, SHOWN = 128, 4096, 200000, 2000
 -- Structs are opened this many levels deep. The tabs leave out the last two and
 -- read this much of one list, one map and all lists and maps of an object.
 local DEPTH, LIST, MAP, ROOM = 5, 256, 1024, 4096
+local LARGE = 256 -- Maps with more entries are read by key in a search
 local BUDGET = 0.016 -- Seconds of search work per frame
 local GONE = "This entry no longer exists. Scan again."
 
@@ -75,9 +78,8 @@ end
 -- Types, assets and other content. They hold no progress, only slow a scan down.
 local CONTENT = set[[
     Field Package Texture MaterialInterface MaterialExpression MaterialFunctionInterface SoundBase
-    SoundNode StreamableRenderAsset StaticMesh SkeletalMesh SkinnedAsset AnimationAsset AnimInstance
-    AnimNotify AnimNotifyState Widget WidgetTree DataAsset DataTable CurveBase World Level BTNode
-    BlueprintFunctionLibrary]]
+    SoundNode StreamableRenderAsset StaticMesh SkeletalMesh SkinnedAsset AnimationAsset AnimNotify
+    AnimNotifyState WidgetTree DataTable CurveBase World Level BTNode BlueprintFunctionLibrary]]
 -- Modules of the engine and its plugins, as name or start of a name. Only
 -- their plain numbers are read, not their lists, maps and structs.
 local ENGINE = set[[
@@ -168,9 +170,9 @@ local function addStruct(list, struct, from, left)
                 if of == "StructProperty" and left > 0 then item.fields = structOf(inner:GetStruct(), left - 1) end
                 if item.element or item.fields and #item.fields > 0 then list[#list+1] = item end
             end)
-        elseif type == "MapProperty" then
-            -- UE4SS does not tell the types of a map. Its values do.
-            item.box = "map"
+        elseif type == "MapProperty" or type == "SetProperty" then
+            -- UE4SS does not tell the types of a map or set. Its values do.
+            item.box = type == "MapProperty" and "map" or "set"
             list[#list+1] = item
         elseif type == "ObjectProperty" and list.links then
             list.links[#list.links+1] = key
@@ -205,6 +207,7 @@ local function layoutOf(class)
         class = class:GetSuperStruct()
     end
     for name in pairs(layout.bases) do layout.content = layout.content or CONTENT[name] end
+    for _, name in ipairs(LATE) do layout.content = layout.content or layout.bases[name] end
     return layout
 end
 
@@ -241,8 +244,10 @@ local function nodeOf(item, up)
     return item and childOf(node, item) or node
 end
 
--- How a map key is shown, and the key itself if `Find` takes it.
-local function labelOf(key, box)
+-- How a map key is shown, and the key itself if `Find` takes it. The entries of
+-- a set are numbered, as they have no other name.
+local function labelOf(key, box, at)
+    if box.box == "set" then return "{" .. at - 1 .. "}" end
     local enum = "Enum_" .. box.key .. "_Key"
     _G[enum] = nil
     local raw = key:get()
@@ -266,7 +271,9 @@ local function labelOf(key, box)
     what = raw:type()
     if what == "FName" then return '["' .. raw:ToString() .. '"]', raw end
     local text
-    if what == "FString" then text = raw:ToString()
+    if what == "FString" then
+        text = raw:ToString()
+        return '["' .. text .. '"]', text
     elseif what == "UScriptStruct" then text = raw.TagName:ToString() -- Gameplay tags
     else text = raw:GetFName():ToString() end
     return '["' .. text .. '"]'
@@ -279,8 +286,15 @@ local limits = {room=0, lowest=0}
 local started = 0 -- When the work of this frame began
 local function late() return os.clock() - started > BUDGET end
 
--- Up to `limit` entries of a map, and the number of the next one if there is one.
--- The callback of `ForEach` must return true or nothing: UE4SS breaks on false.
+-- Whether a map or set can hold numbers, and if they are inside structs.
+local function holds(value, box)
+    local what = type(value)
+    local struct = what ~= "number" and what ~= "boolean"
+    return not struct or box.left >= 0 and value:type() == "UScriptStruct", struct
+end
+
+-- Up to `limit` entries of a map or set, and the number of the next one if there is
+-- one. The callback of `ForEach` must return true or nothing: UE4SS breaks on false.
 local function entriesOf(map, box, first, limit)
     local list, at, more = {}, 0, nil
     if limit < 1 or #map == 0 then return list end
@@ -288,11 +302,10 @@ local function entriesOf(map, box, first, limit)
         at = at + 1
         if at < first then return end
         if #list >= limit then more = at; return true end
-        value = value:get()
-        local what = type(value)
-        local struct = what ~= "number" and what ~= "boolean"
-        if struct and (box.left < 0 or value:type() ~= "UScriptStruct") then return true end
-        local known, label, raw = pcall(labelOf, key, box)
+        value = (value or key):get()
+        local useful, struct = holds(value, box)
+        if not useful then return true end
+        local known, label, raw = pcall(labelOf, key, box, at)
         if not known then return true end
         list[#list+1] = {label=label, raw=raw, value=value, struct=struct, at=at}
         -- Every read of an enum lists all its names again.
@@ -301,11 +314,35 @@ local function entriesOf(map, box, first, limit)
     return list, more
 end
 
+-- All keys of a map, if they are plain numbers or text. `ForEach` always starts at
+-- the first entry, so going on with a large map that way takes ever longer.
+local function keysOf(map, box)
+    local keys = {}
+    map:ForEach(function(key, value)
+        if not keys[1] then
+            if not holds(value:get(), box) then return true end
+            -- Every read of an enum lists all its names again.
+            if not pcall(labelOf, key, box) or box.names then keys = nil; return true end
+        end
+        local raw = key:get()
+        if type(raw) ~= "number" then
+            local what = type(raw) ~= "boolean" and raw:type()
+            raw = what == "FString" and raw:ToString() or what == "FName" and raw or nil
+        end
+        if raw == nil then keys = nil; return true end
+        keys[#keys+1] = raw
+    end)
+    return keys
+end
+
 local function kindOf(value)
     return type(value) == "boolean" and "Bool" or math.type(value) == "integer" and "Long" or "Double"
 end
 
 local function get(from, key) return from[key] end
+-- Only for objects: a property can have the name of a UE4SS function. For structs
+-- UE4SS answers with something else.
+local function property(obj, key) return obj:GetPropertyValue(key) end
 
 local function inside(base, from)
     if not from then return base end
@@ -316,6 +353,35 @@ end
 local walk
 local function walkBox(box, item, visit, up, first)
     local here, defer = {item=item, up=up}, limits.defer
+    local fields
+    local function open(value, struct, label, raw)
+        here.key, here.raw, here.kind = label, raw, nil
+        if struct then
+            -- All entries have the same type.
+            fields = fields or structOf(value, item.left)
+            walk(value, fields, visit, here)
+        else
+            here.kind = kindOf(value)
+            visit(here.kind, value, nil, here)
+        end
+        return struct and #fields == 0
+    end
+    local keys = type(first) == "table" and first
+        or not first and defer and item.box == "map" and #box > LARGE and keysOf(box, item)
+    if keys then
+        for i = keys.at or 1, #keys do
+            if i > (keys.at or 1) and i % 8 == 0 and late() then keys.at = i; return defer(item, up, keys) end
+            local raw = keys[i]
+            local known, value = pcall(function() return box:Find(raw):get() end)
+            if known then
+                local text = type(raw) == "number" and tostring(raw)
+                    or '"' .. (type(raw) == "string" and raw or raw:ToString()) .. '"'
+                local _, struct = holds(value, item)
+                if open(value, struct, "[" .. text .. "]", raw) then return end
+            end
+        end
+        return
+    end
     first = first or 1
     if item.box == "list" then
         for i = first, defer and #box or math.min(#box, LIST, limits.room) do
@@ -331,27 +397,22 @@ local function walkBox(box, item, visit, up, first)
     for i, entry in ipairs(entries) do
         if defer and i > 1 and late() then return defer(item, up, entry.at) end
         limits.room = limits.room - 1
-        here.key, here.raw = entry.label, entry.raw
-        if entry.struct then
-            here.kind = nil
-            walk(entry.value, structOf(entry.value, item.left), visit, here)
-        else
-            here.kind = kindOf(entry.value)
-            visit(here.kind, entry.value, nil, here)
-        end
+        if open(entry.value, entry.struct, entry.label, entry.raw) then return end
     end
     if more and defer then defer(item, up, more) end
 end
 
 function walk(base, list, visit, up)
     local from, ok, holder = nil, true, base
+    local take = up and get or property
     for _, item in ipairs(list) do
         if item.from ~= from then
             from = item.from
             ok, holder = pcall(inside, base, from)
+            take = (from or up) and get or property
         end
         if ok and item.left >= limits.lowest then
-            local known, value = pcall(get, holder, item.key)
+            local known, value = pcall(take, holder, item.key)
             if not known then value = nil end
             if item.kind and value ~= nil then visit(item.kind, value, item, up)
             elseif value and limits.room > 0 then pcall(walkBox, value, item, visit, up) end
@@ -365,12 +426,13 @@ local memo
 
 local function entryOf(map, node)
     if node.raw ~= nil then return map:Find(node.raw) end
-    local known, found = memo and memo[map], nil
+    local known, at = memo and memo[map], 0
     if not known then
         known = {}
         map:ForEach(function(key, value)
-            local label = labelOf(key, node.from)
-            known[label] = value
+            at = at + 1
+            local label = labelOf(key, node.from, at)
+            known[label] = value or key
             if not memo and label == node.label then return true end
         end)
         if memo then
@@ -394,7 +456,7 @@ local function fetch(obj, node)
     elseif node.label then
         value = entryOf(base, node):get()
     else
-        value = base[node.key]
+        value = (node.from and get or property)(base, node.key)
     end
     if memo and not node.kind then
         memo[obj] = known or {}
@@ -423,14 +485,26 @@ local function write(slot, value)
     elseif node.label then
         local entry = entryOf(base, node)
         local last = entry:get()
-        entry:set(value)
+        local store = function(number) entry:set(number) end
+        if node.from.box == "set" then
+            if last == value then return end
+            assert(not base:Contains(value), "The set already holds this value")
+            -- A set finds its entries by their value. The new one takes the free place.
+            store = function(number)
+                base:Remove(entryOf(base, node):get())
+                base:Add(number)
+            end
+        end
+        store(value)
         -- The size of its type is unknown, but shows when the number is cut off.
-        if math.type(last) == "integer" and entry:get() ~= value then
-            entry:set(last)
+        if math.type(last) == "integer" and read(slot) ~= value then
+            store(last)
             error("Number out of range")
         end
-    else
+    elseif node.from then
         base[node.key] = value
+    else
+        base:SetPropertyValue(node.key, value)
     end
 end
 
@@ -536,7 +610,7 @@ local function globals()
         for i = first, last do
             for _, link in ipairs(layoutOf(list[i]:GetClass()).links) do
                 pcall(function()
-                    local obj = list[i][link]
+                    local obj = property(list[i], link)
                     if not valid(obj) then return end
                     local layout = layoutOf(obj:GetClass())
                     if layout.own and not layout.content and not layout.bases.Actor then add(obj) end
@@ -606,26 +680,31 @@ local function goal(mode, text)
     end
 end
 
--- The name of a class the game made for plain objects. Subclasses of such a
--- class are found with it.
-local function ownClass(class)
-    if fromEngine(class:GetFullName()) then return end
-    local base = class:GetSuperStruct()
-    while valid(base) do
-        local name = base:GetFName():ToString()
-        if CONTENT[name] or not fromEngine(base:GetFullName()) then return end
-        for _, searched in ipairs(SEARCHED) do
-            if name == searched then return end
-        end
-        base = base:GetSuperStruct()
+-- Where the results of a class belong, or false if it holds no progress: types,
+-- assets and everything else that is part of the engine.
+local function rankOf(class)
+    local bases, own, content = {}, not fromEngine(class:GetFullName()), nil
+    while valid(class) do
+        local name = class:GetFName():ToString()
+        bases[name], content = true, content or CONTENT[name]
+        class = class:GetSuperStruct()
     end
-    return class:GetFName():ToString()
+    for rank, name in ipairs(SEARCHED) do
+        if bases[name] then return rank end
+    end
+    if not own or content then return false end
+    for _, name in ipairs(LATE) do
+        if bases[name] then return #SEARCHED + 2 end
+    end
+    return #SEARCHED + 1
 end
 
--- A job has a queue of batches: calls visit(item) for all their items.
+-- A job has a queue of batches: calls visit(item) for all their items. A batch can
+-- add items to the ones after it.
 local function search(text)
     local any = text == ""
-    local hit, queue, kept, names = goal(any and "any" or "exact", text), {}, {}, {}
+    local hit, queue, kept = goal(any and "any" or "exact", text), {}, {}
+    local seen, ranks = {}, {}
     local function later(items, visit) queue[#queue+1] = {items=items, visit=visit} end
     -- Right after the current batch, so that the results stay in order.
     local function soon(resume) table.insert(queue, job.batch + 1, {items={resume}, visit=resume}) end
@@ -633,31 +712,56 @@ local function search(text)
         -- Positions and timers of the engine change all the time.
         return #kept < MAX_FOUND and not (any and engine) and hit(kind, number)
     end
+    local function wanted(obj)
+        if not valid(obj) then return end
+        local class = obj:GetClass()
+        local address = class:GetAddress()
+        if ranks[address] == nil then ranks[address] = rankOf(class) end
+        return ranks[address] and not obj:HasAnyFlags(TEMPLATE) and ranks[address]
+    end
+    -- True for an object which was not read before.
     local function inspect(obj)
-        if #kept < MAX_FOUND and valid(obj) then slotsOf(obj, "match", keep, kept, soon) end
+        if #kept >= MAX_FOUND or not valid(obj) then return end
+        local address = obj:GetAddress()
+        if seen[address] then return end
+        seen[address] = true
+        pcall(slotsOf, obj, "match", keep, kept, soon)
+        return true
     end
-    local function objectsOf(name)
-        local rest = {}
-        later(FindAllOf(name) or {}, name ~= "Actor" and inspect or function(obj)
-            if not valid(obj) then return end
-            local bases = layoutOf(obj:GetClass()).bases
-            for _, player in ipairs(PLAYERS) do
-                if bases[player] then return inspect(obj) end
-            end
-            rest[#rest+1] = obj
-        end)
-        later(rest, inspect)
-    end
-    later(SEARCHED, objectsOf)
-    later({"Class"}, function(type)
-        later(FindObjects(0, type, nil, 0, 0, false) or {}, function(class)
-            local name = ownClass(class)
-            if name and not names[name] then
-                names[name] = true
-                later({name}, objectsOf)
+
+    -- The state of the player comes first: these objects and what they refer to.
+    local near = {globals()}
+    for step = 1, STEPS + 1 do
+        near[step+1] = {}
+        later(near[step], function(obj)
+            if not inspect(obj) or step > STEPS then return end
+            for _, link in ipairs(layoutOf(obj:GetClass()).links) do
+                pcall(function()
+                    local other = property(obj, link)
+                    if wanted(other) then table.insert(near[step+1], other) end
+                end)
             end
         end)
+    end
+
+    -- Then everything else. UE4SS neither stops nor resumes this loop, so it only
+    -- collects the objects and the frames after it do the work.
+    local all, ranked = {}, {}
+    later({true}, function()
+        -- Cleaning up after the last search must not make this frame even longer.
+        collectgarbage("stop")
+        local done = pcall(ForEachUObject, function(obj) all[#all+1] = obj end)
+        collectgarbage("restart")
+        if not done then message = "Not every object could be searched. Scan again." end
     end)
+    later(all, function(obj)
+        local rank = wanted(obj)
+        if rank then table.insert(ranked[rank], obj) end
+    end)
+    for rank = 1, #SEARCHED + 2 do
+        ranked[rank] = {}
+        later(ranked[rank], inspect)
+    end
     found, job = {}, {queue=queue, batch=1, at=0, kept=kept, any=any}
 end
 
@@ -788,7 +892,7 @@ local function seek(base, list, name, up)
         local own = item.name:lower()
         if item.kind then
             if own == name then return nodeOf(item, up) end
-        elseif name:sub(1, #own + 1) == own .. "[" then
+        elseif name:sub(1, #own + 1) == own .. (item.box == "set" and "{" or "[") then
             local tail, here = name:sub(#own + 1), {item=item, up=up}
             local box = inside(base, item.from)[item.key]
             local value, fields, rest
