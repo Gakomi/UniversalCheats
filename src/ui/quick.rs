@@ -310,7 +310,9 @@ impl Editor {
             }
         };
         step(ui, "−", "One less", &draft, -1);
-        let width = if number { 96. } else { 160. };
+        // In a window above a game, the buttons after it need the rest.
+        let (width, rest) = if number { (96., 134.) } else { (160., 96.) };
+        let width = (ui.available_size_before_wrap().x - rest).clamp(40., width);
         let mut field = widgets::field(&mut draft).desired_width(width);
         if matches!(now, Edit::Store { .. }) {
             // The most the Ren'Py bridge accepts.

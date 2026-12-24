@@ -1,4 +1,6 @@
 //! The trainer's window: header, home screen and the tabs of each engine.
+#[cfg(target_os = "android")]
+use crate::android_native::bubble;
 use crate::{
     bridges::{self, Edit, Health, Session},
     config::{RecentGames, SharedSettings},
@@ -110,6 +112,12 @@ pub struct Trainer {
     native: native::Native,
     #[cfg(target_os = "android")]
     windows_tab: bool,
+    /// The height of the keyboard, while the page is drawn above a game.
+    #[cfg(target_os = "android")]
+    panel: Option<i32>,
+    /// Go to the game once the bubble is allowed.
+    #[cfg(target_os = "android")]
+    minimizing: bool,
     #[cfg(not(target_os = "android"))]
     steam: Vec<crate::steam::App>,
     #[cfg(not(target_os = "android"))]
@@ -154,9 +162,6 @@ impl Trainer {
         #[cfg(not(target_os = "android"))] wrapped: Option<Vec<std::ffi::OsString>>,
     ) -> Self {
         let state = SharedState::default();
-        #[cfg(target_os = "android")]
-        let settings = SharedSettings::default();
-        #[cfg(not(target_os = "android"))]
         let settings = SharedSettings::new(crate::config::AppSettings::load().into());
         #[cfg(not(target_os = "android"))]
         let start_hidden = wrapped.is_some();
@@ -184,6 +189,10 @@ impl Trainer {
             native: Default::default(),
             #[cfg(target_os = "android")]
             windows_tab: false,
+            #[cfg(target_os = "android")]
+            panel: None,
+            #[cfg(target_os = "android")]
+            minimizing: false,
             #[cfg(not(target_os = "android"))]
             steam: Vec::new(),
             #[cfg(not(target_os = "android"))]
@@ -380,6 +389,36 @@ impl eframe::App for Trainer {
     }
 }
 
+#[cfg(target_os = "android")]
+impl Trainer {
+    /// Draws the page in the window above a game.
+    pub fn render_panel(&mut self, ctx: &egui::Context, keyboard: i32) {
+        self.panel = Some(keyboard);
+        self.render(ctx);
+        self.panel = None;
+    }
+
+    /// The Activity is gone, and the process ends next.
+    pub fn close(&mut self) {
+        self.disconnect();
+        // Saves the values that are pinned.
+        self.quick = Default::default();
+        self.recent.save();
+    }
+
+    /// What the bubble shows: 0 for no bubble, 1 for a game that is starting
+    /// or paused, 2 if values arrive.
+    pub fn bubble(&self) -> i32 {
+        let wanted = self.options.settings.lock().unwrap().bubble;
+        match &self.session {
+            Some(session) if wanted && !session.finished() => {
+                1 + i32::from(session.health().0 == Health::Live)
+            }
+            _ => 0,
+        }
+    }
+}
+
 impl Trainer {
     #[cfg(not(target_os = "android"))]
     fn handle_speed_toggle(&mut self) {
@@ -448,7 +487,18 @@ impl Trainer {
                 }
             }
             #[cfg(target_os = "android")]
-            widgets::switch(ui, &mut self.show_settings, "Settings");
+            {
+                let title = if self.panel.is_some() {
+                    "Minimize to Bubble"
+                } else {
+                    "Bubble"
+                };
+                if self.session.is_some() && ui.button(title).clicked() {
+                    bubble::enable(&self.options.settings, true);
+                    self.minimizing = true;
+                }
+                widgets::switch(ui, &mut self.show_settings, "Settings");
+            }
             ui.checkbox(&mut self.translator.enabled, "Translate to English")
                 .on_hover_text("100% offline built-in RPG glossary + local MarianMT (downloads ja/zh/ko model once on first use).");
             #[cfg(not(target_os = "android"))]
@@ -494,10 +544,61 @@ impl Trainer {
         }
     }
 
+    /// Everything above the page that scrolls.
+    fn top(&mut self, ui: &mut Ui, panel: bool) {
+        if !panel {
+            self.updater
+                .banner(ui, self.session.is_none() && self.ready());
+        }
+        // Half a phone screen, with the game in the other half.
+        #[cfg(target_os = "android")]
+        let split = panel || self.session.is_some() && crate::android_ui::split(ui.ctx());
+        #[cfg(not(target_os = "android"))]
+        let split = false;
+        if !split {
+            let text = RichText::new(WARNING).size(12.5).strong();
+            widgets::notice(
+                ui,
+                theme::ROSE,
+                text.color(Color32::from_rgb(255, 214, 220)),
+            );
+        }
+        self.header(ui, split);
+        if self.show_settings {
+            widgets::card(ui, self.compact, |ui| {
+                #[cfg(target_os = "android")]
+                bubble::settings_ui(ui, &self.options.settings);
+                self.updater.settings(ui);
+                #[cfg(not(target_os = "android"))]
+                ui.add_enabled_ui(!self.updater.installing, |ui| self.installer.settings(ui));
+                #[cfg(not(target_os = "android"))]
+                self.overlay.settings_ui(ui);
+            });
+        }
+        let live = self.session.as_ref().is_some_and(Session::live);
+        self.translator.update(live.then_some(&self.state));
+        if self.translator.enabled && !self.translator.status.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.small(&self.translator.status);
+                if let Some(progress) = self.translator.progress {
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_width(180.)
+                            .show_percentage(),
+                    );
+                }
+            });
+        }
+    }
+
     fn render(&mut self, ctx: &egui::Context) {
         // Use physical width so changing the zoom cannot flip the breakpoint.
         let pixels = ctx.screen_rect().width() * ctx.pixels_per_point();
-        let compact = pixels < 1400.;
+        #[cfg(target_os = "android")]
+        let panel = self.panel.is_some();
+        #[cfg(not(target_os = "android"))]
+        let panel = false;
+        let compact = pixels < 1400. || panel;
         #[cfg(not(target_os = "android"))]
         if self.compact != compact && *crate::GAMESCOPE {
             // Readable on a 7 inch screen, and larger targets for the trackpad.
@@ -547,8 +648,15 @@ impl Trainer {
         }
         self.recent.save_when_due(ctx);
         #[cfg(target_os = "android")]
-        if self.mobile.collapsed(ctx, self.session.as_ref()) {
+        if self.mobile.collapsed(ctx, self.session.as_ref(), panel) {
             return;
+        }
+        #[cfg(target_os = "android")]
+        if self.minimizing && bubble::ready(ctx, &self.options.settings) {
+            self.minimizing = false;
+            if self.session.is_some() && self.options.settings.lock().unwrap().bubble {
+                crate::android_ui::dispatch("minimize", "", "");
+            }
         }
         #[cfg(not(target_os = "android"))]
         self.overlay.update(
@@ -569,91 +677,56 @@ impl Trainer {
         } else {
             theme::SPACE
         };
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::central_panel(&ctx.style())
-                    .fill(frame_fill)
-                    .inner_margin(if self.compact { 8 } else { 20 }),
-            )
-            .show(ctx, |ui| {
-                if !above_game {
-                    theme::nebula(ui);
+        let mut frame = egui::Frame::central_panel(&ctx.style())
+            .fill(frame_fill)
+            .inner_margin(if self.compact { 8 } else { 20 });
+        if panel {
+            // The rest of the window stays transparent.
+            frame = frame
+                .corner_radius(theme::RADIUS + 8)
+                .stroke(egui::Stroke::new(1_f32, theme::BORDER));
+        }
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            if !above_game && !panel {
+                theme::nebula(ui);
+            }
+            if self.compact {
+                let spacing = ui.spacing_mut();
+                spacing.item_spacing = egui::vec2(6., 4.);
+                spacing.button_padding = egui::vec2(8., 5.);
+                spacing.interact_size.y = 30.;
+                spacing.slider_width = 86.;
+            } else {
+                let spacing = ui.spacing_mut();
+                spacing.item_spacing = egui::vec2(8., 7.);
+                spacing.button_padding = egui::vec2(10., 5.);
+                spacing.interact_size.y = 28.;
+            }
+            #[cfg(not(target_os = "android"))]
+            self.installer.modal(ctx);
+            #[cfg(target_os = "android")]
+            if !panel {
+                // Insets can arrive after NativeActivity startup and change on rotation.
+                let (last, height) = &mut self.status_bar;
+                if last.elapsed() >= std::time::Duration::from_millis(500) {
+                    *height = crate::android_ui::dispatch("statusBarHeight", "", "");
+                    *last = std::time::Instant::now();
                 }
-                if self.compact {
-                    let spacing = ui.spacing_mut();
-                    spacing.item_spacing = egui::vec2(6., 4.);
-                    spacing.button_padding = egui::vec2(8., 5.);
-                    spacing.interact_size.y = 30.;
-                    spacing.slider_width = 86.;
-                } else {
-                    let spacing = ui.spacing_mut();
-                    spacing.item_spacing = egui::vec2(8., 7.);
-                    spacing.button_padding = egui::vec2(10., 5.);
-                    spacing.interact_size.y = 28.;
-                }
-                #[cfg(not(target_os = "android"))]
-                self.installer.modal(ctx);
-                #[cfg(target_os = "android")]
-                {
-                    // Insets can arrive after NativeActivity startup and change on rotation.
-                    let (last, height) = &mut self.status_bar;
-                    if last.elapsed() >= std::time::Duration::from_millis(500) {
-                        *height = crate::android_ui::dispatch("statusBarHeight", "", "");
-                        *last = std::time::Instant::now();
-                    }
-                    ui.add_space((*height as f32 / ctx.pixels_per_point()).max(36.0));
-                }
-                self.updater
-                    .banner(ui, self.session.is_none() && self.ready());
-                // Half a phone screen, with the game in the other half.
-                #[cfg(target_os = "android")]
-                let split = self.session.is_some() && crate::android_ui::split(ctx);
-                #[cfg(not(target_os = "android"))]
-                let split = false;
-                if !split {
-                    let text = RichText::new(WARNING).size(12.5).strong();
-                    widgets::notice(
-                        ui,
-                        theme::ROSE,
-                        text.color(Color32::from_rgb(255, 214, 220)),
-                    );
-                }
-                self.header(ui, split);
-                if self.show_settings {
-                    widgets::card(ui, self.compact, |ui| {
-                        self.updater.settings(ui);
-                        #[cfg(not(target_os = "android"))]
-                        ui.add_enabled_ui(!self.updater.installing, |ui| {
-                            self.installer.settings(ui)
-                        });
-                        #[cfg(not(target_os = "android"))]
-                        self.overlay.settings_ui(ui);
-                    });
-                }
-                let live = self.session.as_ref().is_some_and(Session::live);
-                self.translator.update(live.then_some(&self.state));
-                if self.translator.enabled && !self.translator.status.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.small(&self.translator.status);
-                        if let Some(progress) = self.translator.progress {
-                            ui.add(
-                                egui::ProgressBar::new(progress)
-                                    .desired_width(180.)
-                                    .show_percentage(),
-                            );
-                        }
-                    });
-                }
-                egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        widgets::card(ui, self.compact, |ui| self.game_panel(ui));
-                        self.editor(ui);
-                    });
-            });
+                ui.add_space((*height as f32 / ctx.pixels_per_point()).max(36.0));
+            }
+            // egui counts widgets to recognize them. Rows that come and go up here
+            // must not take the focus from a text field further down.
+            ui.scope(|ui| self.top(ui, panel));
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    widgets::card(ui, self.compact, |ui| self.game_panel(ui));
+                    self.editor(ui);
+                });
+        });
         #[cfg(target_os = "android")]
-        crate::android_ui::above_keyboard(ctx);
+        crate::android_ui::above_keyboard(ctx, self.panel);
         #[cfg(not(target_os = "android"))]
         if *crate::GAMESCOPE
             && let Some(pos) = ctx.pointer_hover_pos()

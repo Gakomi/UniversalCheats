@@ -10,6 +10,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
     <queries>
         <package android:name="app.gamenative"/>
         <package android:name="com.winlator"/>
@@ -36,6 +37,7 @@
             </intent-filter>
         </activity>
         <receiver android:name=".NativeApps$Receiver" android:exported="false"/>
+        <service android:name=".OverlayBubbleService" android:exported="false" android:stopWithTask="true"/>
         <service android:name=".BridgeService" android:exported="false"
             android:stopWithTask="true" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"

@@ -37,6 +37,7 @@ public final class BridgeService extends Service {
     @Override public void onDestroy() {
         if (lock != null && lock.isHeld()) lock.release();
         stopForeground(STOP_FOREGROUND_REMOVE);
+        OverlayBubbleService.stop(this);
         super.onDestroy();
     }
 }

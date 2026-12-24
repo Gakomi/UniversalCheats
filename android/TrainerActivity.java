@@ -16,6 +16,8 @@ public final class TrainerActivity extends NativeActivity {
     private static final String WIN = "com.winlator";
     private volatile int topInset;
     private Uri runner;
+    /** The running Android game, to go back to. Null for games in a runtime. */
+    private String game;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -26,6 +28,35 @@ public final class TrainerActivity extends NativeActivity {
             return view.onApplyWindowInsets(insets);
         });
         decor.requestApplyInsets();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        OverlayBubbleService.trainerVisible(true);
+    }
+
+    @Override protected void onPause() {
+        super.onPause();
+        // In split screen the trainer stays visible beside the game.
+        if (!isInMultiWindowMode()) leave();
+    }
+
+    @Override protected void onStop() {
+        super.onStop();
+        leave();
+    }
+
+    private void leave() {
+        OverlayBubbleService.trainerVisible(false);
+        OverlayBubbleService.start(this);
+    }
+
+    /** Leaves the trainer for the game. */
+    private void minimize() {
+        if (OverlayBubbleService.collapse()) return;
+        Intent open = game == null ? null : getPackageManager().getLaunchIntentForPackage(game);
+        if (open == null) moveTaskToBack(true);
+        else startActivity(open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
 
     private boolean runtimeSigner(String pkg, byte[] certificate) {
@@ -49,8 +80,6 @@ public final class TrainerActivity extends NativeActivity {
     public String nativeApps(String action, String argument) {
         return NativeApps.call(this, action, argument);
     }
-
-    public String updateCache() { return getCacheDir().getAbsolutePath(); }
 
     private int installPackage(String pkg) {
         boolean update = getPackageName().equals(pkg);
@@ -94,7 +123,7 @@ public final class TrainerActivity extends NativeActivity {
                     request == 43 ? GN : request == 44 ? CMOD : WIN, "");
     }
 
-    // Called from android_main, on the native rendering thread.
+    // Called from the native threads that draw the trainer.
     public int dispatch(String action, String pkg, String target) {
         Intent service = new Intent(this, BridgeService.class);
         try {
@@ -142,6 +171,27 @@ public final class TrainerActivity extends NativeActivity {
                     return 1;
                 case "stop":
                     stopService(service);
+                    OverlayBubbleService.stop(this);
+                    return 1;
+                case "overlayAllowed":
+                    return OverlayBubbleService.allowed(this) ? 1 : 0;
+                case "overlaySettings":
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:" + getPackageName())));
+                    } catch (android.content.ActivityNotFoundException e) {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION));
+                    }
+                    return 1;
+                case "appSettings":
+                    startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:" + getPackageName())));
+                    return 1;
+                case "minimize":
+                    runOnUiThread(this::minimize);
+                    return 1;
+                case "typing":
+                    OverlayBubbleService.typing(!target.isEmpty());
                     return 1;
             }
             Intent intent = getPackageManager().getLaunchIntentForPackage(pkg);
@@ -188,6 +238,7 @@ public final class TrainerActivity extends NativeActivity {
             }
             if (startForegroundService(service) == null) return -1;
             startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            game = GN.equals(pkg) || CMOD.equals(pkg) || WIN.equals(pkg) ? null : pkg;
             return direct ? 1 : 0;
         } catch (RuntimeException error) {
             android.util.Log.e("UniversalCheats", action, error);
@@ -197,7 +248,12 @@ public final class TrainerActivity extends NativeActivity {
     }
 
     @Override protected void onDestroy() {
+        // winit does not end its thread, and NativeActivity would wait for it
+        // forever. The services and the bubble would then stay as well.
+        OverlayBubbleService.finish();
         stopService(new Intent(this, BridgeService.class));
+        OverlayBubbleService.stop(this);
+        android.os.Process.killProcess(android.os.Process.myPid());
         super.onDestroy();
     }
 }

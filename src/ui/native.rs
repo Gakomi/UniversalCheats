@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     android_native::{
-        axml,
+        axml, bubble,
         inspector::{self, Kind},
         jobs::{App, Folders, Job},
         patch::Signer,
@@ -771,8 +771,10 @@ impl Native {
         self.launch &= app.mine;
         if app.mine {
             let mut action = None;
-            let launch = ui.add(primary("Launch & Connect")).clicked();
-            if launch || std::mem::take(&mut self.launch) {
+            // Waits for the answer if the bubble is not allowed yet.
+            self.launch |= ui.add(primary("Launch & Connect")).clicked();
+            if self.launch && bubble::ready(ui.ctx(), settings) {
+                self.launch = false;
                 self.status.clear();
                 match self.connect(&app, engine, state, settings) {
                     Ok(connect) => action = Some(connect),

@@ -441,6 +441,8 @@ fn demo(engine: EngineKind, title: &str, scripts: Scripts) -> Trainer {
     trainer
 }
 
+type Textures = std::collections::HashMap<egui::TextureId, egui::ColorImage>;
+
 /// Clicks a text and draws the result, `size` in points.
 fn shot(
     ctx: &egui::Context,
@@ -449,7 +451,19 @@ fn shot(
     scale: f32,
     clicks: &[&str],
 ) -> egui::ColorImage {
-    let mut textures = std::collections::HashMap::new();
+    let (shapes, textures) = shapes(ctx, trainer, size, scale, clicks);
+    let pixels = [(size.x * scale) as usize, (size.y * scale) as usize];
+    paint(&ctx.tessellate(shapes, scale), &textures, pixels, scale)
+}
+
+fn shapes(
+    ctx: &egui::Context,
+    trainer: &mut Trainer,
+    size: egui::Vec2,
+    scale: f32,
+    clicks: &[&str],
+) -> (Vec<egui::epaint::ClippedShape>, Textures) {
+    let mut textures = Textures::new();
     let mut events = Vec::new();
     let mut clicks = clicks.iter();
     ctx.set_pixels_per_point(scale);
@@ -468,7 +482,10 @@ fn shot(
                 textures.insert(id, (*part).clone());
                 continue;
             };
-            let whole: &mut egui::ColorImage = textures.get_mut(&id).unwrap();
+            // Sent to an earlier call.
+            let Some(whole) = textures.get_mut(&id) else {
+                continue;
+            };
             for (y, row) in part.pixels.chunks(part.size[0]).enumerate() {
                 let start = (top + y) * whole.size[0] + left;
                 whole.pixels[start..start + row.len()].copy_from_slice(row);
@@ -484,13 +501,7 @@ fn shot(
             continue;
         }
         let Some(title) = next else {
-            let pixels = [(size.x * scale) as usize, (size.y * scale) as usize];
-            return paint(
-                &ctx.tessellate(output.shapes, scale),
-                &textures,
-                pixels,
-                scale,
-            );
+            return (output.shapes, textures);
         };
         let place = output.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(text)
@@ -515,22 +526,19 @@ fn shot(
     unreachable!()
 }
 
-#[test]
-#[ignore = "draws the screens into the folder UNIVERSALCHEATS_SHOTS, to look at them"]
-fn draw_screens() {
-    use eframe::icon_data::IconDataExt;
-    let folder = PathBuf::from(std::env::var_os("UNIVERSALCHEATS_SHOTS").unwrap());
-    let desktop = (egui::vec2(1280., 860.), 1.25, "desktop");
-    let deck = (egui::vec2(1280., 800.) / DECK_ZOOM, DECK_ZOOM, "deck");
-    let phone = (egui::vec2(411., 860.), 2., "phone");
+const GODOT: EngineKind = EngineKind::Godot {
+    major: 4,
+    csharp: false,
+};
+
+/// A name, the game, and what to click to get there.
+type Screen = (&'static str, EngineKind, Scripts, &'static [&'static str]);
+
+fn screens() -> Vec<Screen> {
     let mv = EngineKind::RpgMaker(Engine::MV);
     let unity = EngineKind::Unity(UnityBackend::Mono);
-    let godot = EngineKind::Godot {
-        major: 4,
-        csharp: false,
-    };
-    type Screen<'a> = (&'a str, EngineKind, Scripts, &'a [&'a str]);
-    let screens: &[Screen] = &[
+    let godot = GODOT;
+    vec![
         ("party", mv, Scripts::Unavailable, &["Party & Gold", "🔒"]),
         (
             "variables",
@@ -582,18 +590,61 @@ fn draw_screens() {
         ),
         ("home", mv, Scripts::Unavailable, &[]),
         ("settings", mv, Scripts::Unavailable, &["Settings"]),
-    ];
+    ]
+}
+
+/// The window above a game on a small and a usual phone, held either way.
+#[test]
+fn everything_fits_above_a_game() {
+    let mut wide = Vec::new();
+    for (name, engine, scripts, clicks) in screens() {
+        // Android has other settings.
+        if name == "settings" {
+            continue;
+        }
+        for size in [[340., 480.], [370., 685.], [480., 324.], [685., 370.]] {
+            let ctx = egui::Context::default();
+            let mut trainer = demo(engine, "Star Voyage", scripts.clone());
+            trainer.install_style(&ctx);
+            shapes(&ctx, &mut trainer, egui::vec2(411., 860.), 2., clicks);
+            let (shapes, _) = shapes(&ctx, &mut trainer, size.into(), 2., &[]);
+            for shape in shapes {
+                let egui::Shape::Rect(rect) = shape.shape else {
+                    continue;
+                };
+                let right = shape.clip_rect.right().min(size[0]);
+                let place = rect.rect;
+                if place.intersects(shape.clip_rect) && place.right() > right + 1. {
+                    wide.push(format!("{name} at {size:?}: {place:?} past {right}"));
+                }
+            }
+        }
+    }
+    assert!(wide.is_empty(), "{}", wide.join("\n"));
+}
+
+#[test]
+#[ignore = "draws the screens into the folder UNIVERSALCHEATS_SHOTS, to look at them"]
+fn draw_screens() {
+    use eframe::icon_data::IconDataExt;
+    let folder = PathBuf::from(std::env::var_os("UNIVERSALCHEATS_SHOTS").unwrap());
+    let desktop = (egui::vec2(1280., 860.), 1.25, "desktop");
+    let deck = (egui::vec2(1280., 800.) / DECK_ZOOM, DECK_ZOOM, "deck");
+    let phone = (egui::vec2(411., 860.), 2., "phone");
+    let mv = EngineKind::RpgMaker(Engine::MV);
+    let unity = EngineKind::Unity(UnityBackend::Mono);
+    let godot = GODOT;
     let only = std::env::var("UNIVERSALCHEATS_SHOT").unwrap_or_default();
     for (size, scale, device) in [desktop, deck, phone] {
-        for (name, engine, scripts, clicks) in screens {
+        for (name, engine, scripts, clicks) in screens() {
             let name = format!("{device}-{name}");
             if !name.contains(&only) {
                 continue;
             }
             let ctx = egui::Context::default();
-            let mut trainer = demo(*engine, "Star Voyage", scripts.clone());
+            let mut trainer = demo(engine, "Star Voyage", scripts);
             trainer.install_style(&ctx);
-            if matches!(*clicks, [] | ["Settings"]) {
+            if matches!(clicks, [] | ["Settings"]) {
                 trainer.session = None;
                 trainer.recent.games = [
                     (mv, "Star Voyage", 2.),
@@ -685,4 +736,24 @@ fn low_screens_scroll_to_the_values_and_back() {
         back.iter().any(|(text, _)| text == "Disconnect"),
         "{back:?}"
     );
+}
+
+/// Android tells more about the connection while a game pauses, and it does so
+/// as soon as the keyboard opens.
+#[test]
+fn new_rows_above_the_page_leave_the_text_field_alone() {
+    let ctx = egui::Context::default();
+    let unity = EngineKind::Unity(UnityBackend::Mono);
+    let mut trainer = demo(unity, "Star Voyage", Scripts::Unity);
+    trainer.install_style(&ctx);
+    let size = egui::vec2(370., 685.);
+    let clicks = ["Search by Value", "100, 500 or 25.5"];
+    shot(&ctx, &mut trainer, size, 1., &clicks);
+    let field = ctx.memory(|m| m.focused());
+    assert!(field.is_some());
+    trainer.show_settings = true;
+    for _ in 0..3 {
+        let _ = ctx.run(Default::default(), |ctx| trainer.render(ctx));
+    }
+    assert_eq!(ctx.memory(|m| m.focused()), field);
 }

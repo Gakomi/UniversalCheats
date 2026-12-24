@@ -1,9 +1,15 @@
-use crate::{android_proton as proton, bridges::Session};
+use crate::{
+    android_native::bubble, android_proton as proton, bridges::Session, config::SharedSettings,
+};
 use eframe::egui::{self, Ui};
+use jni::{
+    JavaVM, jni_sig, jni_str,
+    objects::{JObject, JString, JValue},
+};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU8, Ordering},
         mpsc,
     },
@@ -17,67 +23,33 @@ const RUNTIMES: [(&str, &str); 3] = [
     ("Winlator Cmod", "com.winlator.cmod"),
 ];
 
-thread_local! {
-    pub static ACTIVITY: std::cell::RefCell<Option<android_activity::AndroidApp>> = const { std::cell::RefCell::new(None) };
-}
+static ACTIVITY: Mutex<Option<Host>> = Mutex::new(None);
 
-pub fn cache_dir() -> Option<PathBuf> {
-    use jni::{
-        JavaVM, jni_sig, jni_str,
-        objects::{JObject, JString},
-    };
-    ACTIVITY.with_borrow(|app| {
-        let app = app.as_ref()?;
-        JavaVM::singleton()
-            .and_then(|vm| {
-                vm.with_local_frame(8, |env| {
-                    // AndroidApp owns the Activity reference throughout this JNI frame.
-                    let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr().cast()) };
-                    let result = env
-                        .call_method(
-                            &activity,
-                            jni_str!("updateCache"),
-                            jni_sig!("()Ljava/lang/String;"),
-                            &[],
-                        )?
-                        .l()?;
-                    Ok(PathBuf::from(
-                        JString::cast_local(env, result)?.try_to_string(env)?,
-                    ))
-                })
-            })
-            .ok()
-    })
-}
-
-/// The Activity's installed-app functions, also usable from worker threads.
+/// The Activity's functions, usable from every thread.
 #[derive(Clone)]
 pub struct Host(Arc<jni::objects::Global<jni::objects::JObject<'static>>>);
 
 impl Host {
+    pub fn set(app: &android_activity::AndroidApp) -> jni::errors::Result<()> {
+        let activity = JavaVM::singleton()?.attach_current_thread(|env| {
+            // AndroidApp owns this reference for as long as android_main runs.
+            let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr().cast()) };
+            env.new_global_ref(activity)
+        })?;
+        *ACTIVITY.lock().unwrap() = Some(Self(Arc::new(activity)));
+        Ok(())
+    }
+
+    pub fn clear() {
+        *ACTIVITY.lock().unwrap() = None;
+    }
+
     pub fn current() -> Result<Self, String> {
-        use jni::{JavaVM, objects::JObject};
-        ACTIVITY.with_borrow(|app| {
-            let app = app.as_ref().ok_or("Android activity unavailable.")?;
-            JavaVM::singleton()
-                .and_then(|vm| {
-                    vm.with_local_frame(8, |env| {
-                        // AndroidApp owns the Activity reference throughout this JNI frame.
-                        let activity =
-                            unsafe { JObject::from_raw(env, app.activity_as_ptr().cast()) };
-                        env.new_global_ref(activity)
-                    })
-                })
-                .map(|activity| Self(Arc::new(activity)))
-                .map_err(|e| e.to_string())
-        })
+        let host = ACTIVITY.lock().unwrap().clone();
+        host.ok_or("Android activity unavailable.".into())
     }
 
     pub fn call(&self, action: &str, argument: &str) -> Result<String, String> {
-        use jni::{
-            JavaVM, jni_sig, jni_str,
-            objects::{JString, JValue},
-        };
         let answer = JavaVM::singleton()
             .and_then(|vm| {
                 vm.attach_current_thread(|env| {
@@ -148,13 +120,15 @@ pub fn entries(ui: &mut Ui, id: &str, paths: &[PathBuf], height: f32) -> Option<
 }
 
 /// Moves the page up while the keyboard would cover the field that is edited.
-pub fn above_keyboard(ctx: &egui::Context) {
+/// `panel` is what the keyboard covers of a window above a game.
+pub fn above_keyboard(ctx: &egui::Context, panel: Option<i32>) {
     let page = egui::LayerId::background();
     let mut lift = 0.;
     if ctx.output(|o| o.ime.is_some()) {
         let field = ctx.memory(|m| m.focused());
         let field = field.and_then(|id| ctx.read_response(id));
-        let keyboard = dispatch("keyboardHeight", "", "").max(0) as f32 / ctx.pixels_per_point();
+        let keyboard = panel.unwrap_or_else(|| dispatch("keyboardHeight", "", ""));
+        let keyboard = keyboard.max(0) as f32 / ctx.pixels_per_point();
         if keyboard > 0.
             && let Some(field) = field.filter(|f| f.layer_id == page)
         {
@@ -173,35 +147,32 @@ pub fn above_keyboard(ctx: &egui::Context) {
 }
 
 pub fn dispatch(action: &str, pkg: &str, target: &str) -> i32 {
-    use jni::{
-        JavaVM, jni_sig, jni_str,
-        objects::{JObject, JValue},
-    };
+    let Ok(host) = Host::current() else { return -1 };
     let result = JavaVM::singleton().and_then(|vm| {
-        vm.with_local_frame(8, |env| {
-            ACTIVITY.with_borrow(|app| {
-                let Some(app) = app else { return Ok(-1) };
-                // AndroidApp owns the Activity reference throughout this JNI frame.
-                let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr().cast()) };
-                let args = [
-                    env.new_string(action)?,
-                    env.new_string(pkg)?,
-                    env.new_string(target)?,
-                ];
-                env.call_method(
-                    &activity,
-                    jni_str!("dispatch"),
-                    jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"),
-                    &args.each_ref().map(|s| JValue::Object(s)),
-                )?
-                .i()
-            })
+        vm.attach_current_thread(|env| {
+            let args = [
+                env.new_string(action)?,
+                env.new_string(pkg)?,
+                env.new_string(target)?,
+            ];
+            env.call_method(
+                &*host.0,
+                jni_str!("dispatch"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"),
+                &args.each_ref().map(|s| JValue::Object(s)),
+            )?
+            .i()
         })
     });
     result.unwrap_or_else(|e| {
         eprintln!("Android {action}: {e}");
         -1
     })
+}
+
+pub fn cache_dir() -> Option<PathBuf> {
+    let host = Host::current().ok()?;
+    host.call("cache", "").ok().map(PathBuf::from)
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -451,7 +422,12 @@ impl Mobile {
         })
     }
 
-    pub fn flow(&mut self, ctx: &egui::Context, handoff: &mut String) -> bool {
+    pub fn flow(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &SharedSettings,
+        handoff: &mut String,
+    ) -> bool {
         let (label, pkg) = RUNTIMES[self.mapping.runtime];
         if self.step == Step::Install && dispatch("installed", pkg, "") == 1 {
             self.step = Step::Idle;
@@ -462,6 +438,9 @@ impl Mobile {
         }
         if self.step == Step::Ready {
             if dispatch("installed", pkg, "") == 1 {
+                if !bubble::ready(ctx, settings) {
+                    return false;
+                }
                 self.step = Step::Idle;
                 self.resume_launch = false;
                 if !self.files() {
@@ -816,7 +795,12 @@ impl Mobile {
         (clear, game)
     }
 
-    pub fn collapsed(&mut self, ctx: &egui::Context, session: Option<&Session>) -> bool {
+    pub fn collapsed(
+        &mut self,
+        ctx: &egui::Context,
+        session: Option<&Session>,
+        panel: bool,
+    ) -> bool {
         if self.worker.is_some() || session.is_some() {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
@@ -830,7 +814,7 @@ impl Mobile {
             self.hidden = !self.hidden;
         }
         // The game is visible anyway.
-        if split(ctx) {
+        if panel || split(ctx) {
             self.hidden = false;
             return false;
         }

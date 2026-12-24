@@ -269,6 +269,7 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
 - **Toggleable overlay & controller support:**
   - Automatically hides the trainer window when the game connects so the game keeps fullscreen focus.
   - Toggle the overlay with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers. These are defaults; see [Custom overlay shortcuts](#custom-overlay-shortcuts).
+  - On Android, a draggable bubble opens the trainer above the running game. See [Floating Overlay Bubble](#floating-overlay-bubble).
   - Navigate the UI with a controller (D-pad Up/Down to cycle controls, Left/Right to adjust values, A/Start to activate, B to cancel, Y for backspace, X for the built-in on-screen keyboard, triggers for Arrow Up/Down, bumpers to scroll).
 - **★ Quick tab:** Pin, name and lock favorite values in all seven modes. The list is saved for each game and can be exported and imported. See [★ Quick tab](#-quick-tab).
 - **Recent Games:** Relaunch one of your last 8 games with one click, at its preferred speed. See [Recent Games](#recent-games).
@@ -328,6 +329,27 @@ Install `universal_cheats-android-arm64.apk`. The app has two separate tabs:
 | **Native Android Apps** | Games already installed on the phone, or an `.apk` file | RPG Maker MV/MZ, Ren'Py, Unity, Godot 3/4 |
 | **Windows Games (Wine / Proton)** | Unpacked Windows games run by GameNative or Winlator | RPG Maker MV/MZ, XP/VX/VX Ace, Ren'Py, Godot 3/4 |
 
+### Floating Overlay Bubble
+
+While a game is connected, a small round bubble with the UniversalCheats icon stays on top of it. You can change values without leaving the game.
+
+- **Tap** the bubble to open the trainer in a window above the running game. Tap it again, or tap **Minimize to Bubble** at the top of the window, to go back to the game.
+- **Drag** it anywhere. When you let go, it moves to the nearest left or right edge.
+- The **dot** is green while the game answers and amber while the trainer waits for it.
+- In the trainer itself, tap **Bubble** at the top to return to the game.
+- The bubble disappears when you **Disconnect** or swipe UniversalCheats away in the recent apps. If only the game closes, it stays with an amber dot and connects again when you start the game.
+
+Android asks you to allow **Display over other apps** once, before the first game starts:
+
+1. Tap **Enable Floating Bubble**. If Android shows a list of apps, choose UniversalCheats.
+2. Turn on **Allow display over other apps** and go back. The game then starts by itself.
+
+**Is the switch gray?** Android 15 and later block it for apps that do not come from a store. Tap the gray switch once and close the message. Then open the **App info** of UniversalCheats, tap **⋮** at the top and choose **Allow restricted settings**. Now the switch works.
+
+**Not now** starts the game without the bubble. You can turn **Floating Bubble** on or off later in **Settings**.
+
+The game keeps the focus while the window is open, so most games keep running. While you type into a field, the keyboard needs the focus. Some games pause until you close the keyboard.
+
 ### Native Android Apps
 
 > [!WARNING]
@@ -335,7 +357,7 @@ Install `universal_cheats-android-arm64.apk`. The app has two separate tabs:
 
 1. Choose a game under **Installed Games / Apps**. The list shows the name, package, version and detected engine of the apps you installed. Search by name or package. Turn off **Show only supported game engines** to see all of them. For a game that is not installed, use **Select .apk File…** (needs **All files access**; single APKs only, no `.xapk` or `.apks` bundles).
 2. Confirm that you backed up your saves and tap **Patch & Install**. UniversalCheats adds its bridge to a copy of the game, signs it with a key that stays on your device and checks it. Then confirm Android's uninstall and install dialogs. Allow **Install unknown apps** if asked. You need free storage of about twice the game's size plus 200 MB.
-3. Tap **Launch & Connect**. Most games pause in the background and apply changes when you return to them. **Open beside the trainer (split screen)** keeps both visible. Many Unity games also pause there until you tap them, and the status shows **Game paused**.
+3. Tap **Launch & Connect**. Change values above the game with the [Floating Overlay Bubble](#floating-overlay-bubble). Without it, most games pause while you are in the trainer and apply changes when you return to them. **Open beside the trainer (split screen)** keeps both visible. Many Unity games also pause there until you tap them, and the status shows **Game paused**.
 
 If you cancel or the phone restarts between uninstalling and installing, the game is offered again above the list with **Install** and **Restore Original**.
 
@@ -375,7 +397,7 @@ Godot loads `universal_cheats_bridge.gd` through a temporary `override.cfg` entr
 - **Winlator Cmod**: with `Download` mapped to `D:`, enter the numeric container ID. UniversalCheats creates a temporary `.desktop` shortcut to the selected `.exe` and sends it to Cmod's exported display activity. For other mappings use `ID:/absolute/path/to/game.desktop` with a shortcut readable by Cmod.
 - **Stock Winlator 11.3** exposes only its launcher. It opens automatically; select the game there. Leaving a target blank also opens the selected runtime. Direct launch depends on runtime version and a valid target; Android cannot confirm that the external game booted. The trainer saves the target per executable after sending the intent.
 
-The reversible bridge listens on `127.0.0.1:18492`. Allow loopback in the container. In both tabs, a foreground service holds a partial wake lock during the session. Tap **Open Cheats Overlay** in its notification to return to the trainer, or use Android split screen. **Hide / Show** works inside the trainer window. Android can still stop the process.
+The reversible bridge listens on `127.0.0.1:18492`. Allow loopback in the container. In both tabs, a foreground service holds a partial wake lock during the session. Tap the [bubble](#floating-overlay-bubble) or **Open Cheats Overlay** in the notification to return to the trainer, or use Android split screen. **Hide / Show** works inside the trainer window. Android can still stop the process.
 
 For Windows games, close the game and tap **Disconnect** to restore files and release the wake lock. Android cannot monitor the external process. After a forced stop, close the container and follow the Ren'Py recovery steps above or use **Restore Clean Backup** for RPG Maker.
 

@@ -514,7 +514,11 @@ impl Trainer {
             self.started(title.unwrap_or_default());
         }
         #[cfg(target_os = "android")]
-        if self.session.is_none() && self.mobile.flow(ui.ctx(), &mut self.options.handoff) {
+        if self.session.is_none()
+            && self
+                .mobile
+                .flow(ui.ctx(), &self.options.settings, &mut self.options.handoff)
+        {
             if ready && self.ready() {
                 self.launch();
             } else {

@@ -1,6 +1,6 @@
 [package]
 name = "universal_cheats"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 
 [lib]
@@ -61,6 +61,9 @@ windows-sys = { version = "0.61", features = [
 eframe = { version = "0.32", default-features = false, features = ["android-native-activity"] }
 android-activity = { version = "0.6", features = ["native-activity"] }
 jni = "0.22"
+# The same versions as eframe, to draw the panel above a game.
+glutin = { version = "0.32", default-features = false, features = ["egl"] }
+raw-window-handle = "0.6"
 tar = "0.4.46"
 ruzstd = "0.8"
 lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "xz"] }

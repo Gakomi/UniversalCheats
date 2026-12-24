@@ -22,6 +22,9 @@ pub struct AppSettings {
     pub speed_key: Option<ToggleKey>,
     pub speed_pad: PadCombo,
     pub fast_percent: u16,
+    /// Show the bubble above a running game, if Android allows it.
+    #[cfg(target_os = "android")]
+    pub bubble: bool,
 }
 
 impl Default for AppSettings {
@@ -32,6 +35,8 @@ impl Default for AppSettings {
             speed_key: None,
             speed_pad: PadCombo::Disabled,
             fast_percent: 300,
+            #[cfg(target_os = "android")]
+            bubble: true,
         }
     }
 }
@@ -206,7 +211,9 @@ impl AppSettings {
             pad => format!("{} · {}", self.toggle_key.label(), pad.label()),
         }
     }
+}
 
+impl AppSettings {
     fn path() -> Option<PathBuf> {
         Some(folder()?.join("settings.json"))
     }

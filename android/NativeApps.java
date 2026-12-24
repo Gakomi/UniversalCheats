@@ -41,6 +41,7 @@ final class NativeApps {
         PackageManager pm = activity.getPackageManager();
         switch (action) {
             case "apps": return apps(activity).toString();
+            case "cache": return activity.getCacheDir().getAbsolutePath();
             case "certificate": return encode(certificate().getEncoded());
             case "publicKey": return encode(certificate().getPublicKey().getEncoded());
             case "sign":

@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.0
+# UniversalCheats · v0.4.1
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -30,7 +30,8 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - Take every color from `theme.rs` and every shared control from `widgets.rs`.
   `theme::engine` gives each engine its own color. `text_stays_readable` checks
   the contrast of all of them. `theme::row` draws stripes, hover and lock tint.
-- `src/ui/tests.rs` lays out every page at Deck size (`deck_*`). `draw_screens`
+- `src/ui/tests.rs` lays out every page at Deck size (`deck_*`) and at the size
+  of the Android panel (`everything_fits_above_a_game`). `draw_screens`
   renders them to PNG for a look at desktop, Deck and phone sizes.
 - `Held` in `state.rs` is everything to send to a game again: locks, followed
   paths, speed and an `outbox` of edits. The session drains it, not the UI,
@@ -456,6 +457,25 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `il2cpp_runtime_invoke` if no frame arrives there (Unity 7 beta). It speaks
   the protocol of the C# plugin with the same row IDs and paths. Keep both in
   step. `speed_available` is false if the game was built without `timeScale`.
+- Floating Overlay Bubble ("Display over other apps", `SYSTEM_ALERT_WINDOW`):
+  `OverlayBubbleService.java` owns two `TYPE_APPLICATION_OVERLAY` windows, the
+  56dp bubble and the panel. `src/android/bubble.rs` draws the panel on its own
+  thread with its own `egui::Context` and EGL surface, because winit draws
+  nothing while the Activity is paused. Both share one `Trainer` in a mutex.
+  - The panel stays `FLAG_NOT_FOCUSABLE` and takes the focus only while a text
+    field is edited. Many games pause without the focus.
+  - It covers 90% x 75% of the screen, or 75% x 90% sideways, at least 340dp wide.
+  - The Activity starts the service in `onPause` and hides the bubble in
+    `onResume`. The service asks `status()` every second and stops itself
+    without a session, permission or `AppSettings.bubble`.
+  - `bubble::ready` asks for the permission before a launch. Android 15+ blocks
+    it for sideloaded apps until "Allow restricted settings" is chosen, which
+    appears only after the gray switch was tapped once.
+  - Rows above the scrolling page belong into `Trainer::top`. Otherwise they
+    change the IDs below and text fields lose the focus.
+  - `TrainerActivity.onDestroy` ends the process after `finish()` has saved and
+    disconnected. winit never ends its thread, and `NativeActivity` would wait
+    for it forever.
 - Windows games on Android:
   `android_proton.rs` and `android_ui.rs` verify, unpack and stage pinned WCPs.
   `android_runtime.rs` discovers official APKs and verifies GitHub digests.

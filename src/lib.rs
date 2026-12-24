@@ -92,8 +92,12 @@ fn android_main(app: android_activity::AndroidApp) {
         return;
     };
     let _ = APP_DATA.set(dir);
-    android_ui::ACTIVITY.with_borrow_mut(|a| *a = Some(app.clone()));
+    if let Err(e) = android_ui::Host::set(&app) {
+        eprintln!("Android activity unavailable: {e}");
+        return;
+    }
     let _ = run(app);
+    android_ui::Host::clear();
 }
 
 pub fn run(
@@ -142,6 +146,8 @@ pub fn run(
         options,
         Box::new(move |cc| {
             trainer.install_style(&cc.egui_ctx);
+            #[cfg(target_os = "android")]
+            let trainer = android_native::bubble::App::new(trainer);
             Ok(Box::new(trainer))
         }),
     )
