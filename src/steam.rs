@@ -1,4 +1,7 @@
-use crate::detector;
+use crate::{
+    detector,
+    launchers::{App, Source},
+};
 use keyvalues_parser::{Obj, Value};
 use std::{
     collections::BTreeSet,
@@ -9,15 +12,6 @@ use std::{
 };
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tokio::sync::oneshot;
-
-#[derive(Debug)]
-pub struct App {
-    pub engine: detector::EngineKind,
-    pub has_anticheat: bool,
-    pub id: u32,
-    pub title: String,
-    pub root: PathBuf,
-}
 
 fn field<'a>(obj: &'a Obj<'_>, name: &str) -> Option<&'a str> {
     obj.iter()
@@ -57,9 +51,10 @@ fn manifest(path: &Path) -> Option<App> {
     Some(App {
         engine: game.engine,
         has_anticheat: game.has_anticheat,
-        id,
         title: field(obj, "name")?.to_owned(),
+        path: root.clone(),
         root,
+        source: Source::Steam(id),
     })
 }
 
@@ -155,7 +150,6 @@ fn scan_roots(roots: Vec<PathBuf>) -> Vec<App> {
             }
         }
     }
-    games.sort_by_cached_key(|a| a.title.to_lowercase());
     games
 }
 
@@ -293,14 +287,21 @@ pub(crate) fn running(sys: &mut System, exe: &Path) -> bool {
 
 /// Process IDs of the game.
 pub(crate) fn processes(sys: &mut System, exe: &Path) -> Vec<u32> {
+    // Wine becomes the game: the process keeps its ID, but gets another program
+    // and command line shortly after it has started.
+    let update = if cfg!(target_os = "linux") {
+        UpdateKind::Always
+    } else {
+        UpdateKind::OnlyIfNotSet
+    };
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing()
             .without_tasks()
-            .with_exe(UpdateKind::OnlyIfNotSet)
-            .with_cwd(UpdateKind::OnlyIfNotSet)
-            .with_cmd(UpdateKind::OnlyIfNotSet),
+            .with_exe(update)
+            .with_cwd(update)
+            .with_cmd(update),
     );
     let Some(name) = exe.file_name() else {
         return Vec::new();
@@ -443,7 +444,8 @@ mod tests {
         let games = scan_roots(vec![dir.path().to_owned(), extra]);
         assert_eq!(games.len(), 1);
         assert_eq!(games[0].root, root.canonicalize().unwrap());
-        assert_eq!(games[0].title, "Summer");
+        assert_eq!(games[0].label(), "Summer  ·  42");
+        let id = games[0].steam_id().unwrap();
         let found = Some((42, lib.canonicalize().unwrap()));
         assert_eq!(installed(&games[0].root), found);
         assert_eq!(installed(&games[0].root.join("www")), found);
@@ -461,16 +463,13 @@ mod tests {
         assert_eq!(refreshed[0].engine, detector::EngineKind::RenPy);
         assert!(refreshed[0].has_anticheat);
         assert_eq!(
-            command_with_steam(games[0].id, Some(PathBuf::from("/usr/bin/steam")))
+            command_with_steam(id, Some(PathBuf::from("/usr/bin/steam")))
                 .get_args()
                 .collect::<Vec<_>>(),
             vec!["-applaunch", "42"]
         );
         assert_eq!(
-            command_with_steam(games[0].id, None)
-                .get_args()
-                .last()
-                .unwrap(),
+            command_with_steam(id, None).get_args().last().unwrap(),
             "steam://rungameid/42"
         );
     }

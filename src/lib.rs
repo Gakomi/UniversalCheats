@@ -18,6 +18,8 @@ mod gamescope;
 #[cfg(not(target_os = "android"))]
 pub mod installer;
 #[cfg(not(target_os = "android"))]
+mod launchers;
+#[cfg(not(target_os = "android"))]
 mod overlay;
 mod state;
 #[cfg(not(target_os = "android"))]

@@ -5,7 +5,92 @@
 
 <img src="assets/logo.png" alt="UniversalCheats" height="96">
 
-Live trainer and overlay for offline games on Linux, Steam Deck and Windows. Experimental Android support covers installed RPG Maker MV/MZ, Ren'Py, Unity and Godot 3/4 apps, and Windows games through GameNative or Winlator. Includes live search, a saved list of favorite values per game, CJK fonts and optional English translation.
+Live trainer and overlay for offline games on Linux, Steam Deck and Windows, with experimental Android support. Works with RPG Maker, Ren'Py, Unity, Unreal, Godot and WOLF RPG Editor, and searches the memory of other games on desktop. Includes live search, value locks, a saved list of favorite values per game, CJK fonts and optional English translation.
+
+**Contents:** [Quick Start](#quick-start) · [Opening the overlay](#opening-the-overlay) · [Install and update](#install-and-update) · [Engine support](#engine-support) · [Steam, Epic Games and Heroic](#steam-epic-games-and-heroic) · [Search by Value](#search-by-value) · [★ Quick tab](#-quick-tab) · [Speed Hack](#speed-hack) · [Android](#android-arm64-android-11)
+
+## Quick Start
+
+### Step 1: Install
+
+Download the file for your platform from [GitHub Releases](https://github.com/Gakomi/UniversalCheats/releases/latest).
+
+| Platform | File | First start |
+| --- | --- | --- |
+| Linux / Steam Deck | `universal_cheats-linux-x86_64` | In Desktop Mode, make it executable (`chmod +x universal_cheats-linux-x86_64`), open it and choose **Install UniversalCheats to System** |
+| Windows | `universal_cheats-windows-x86_64.exe` | Open it and choose **Install UniversalCheats to System**, or **Keep portable** |
+| Android (ARM64, 11+) | `universal_cheats-android-arm64.apk` | Open it and allow **Install unknown apps** if asked |
+
+**Updates:** UniversalCheats looks for a new version at every start. Choose **Update Now** in the banner. It downloads the file, checks it and restarts. Android shows its own install dialog. More in [Install and update](#install-and-update).
+
+### Step 2: Select a game
+
+Back up your saves first. Then use one of these:
+
+- **Installed Games:** Games from **Steam**, **Epic Games** (Windows) and **Heroic** (Linux and Steam Deck) appear by themselves. A badge shows the launcher, and each entry shows the engine. Click one to select it.
+- **Recent Games:** Click a card to launch one of your last 8 games again, with the same settings.
+- **Select Game** or **Select Folder:** For any other game, choose its program (`.exe` or Linux executable) or its folder.
+- **Android:** Choose an installed app, or **Select .apk File…**. Windows games for GameNative or Winlator have their own tab.
+
+Choose **Launch & Connect**. If the game needs a mod loader (Unity and Unreal), it is installed for this session and removed afterwards. The trainer hides once the game has connected.
+
+**Starting the game from its launcher instead.** Some games need this, for example for their store login:
+
+| Launcher | What to do |
+| --- | --- |
+| Steam | Choose **Copy Steam launch option** and paste it into the game's **Properties → Launch Options**. It reads `"/path/to/universal_cheats" --wrap %command%` |
+| Heroic | Choose **Copy Heroic wrapper**. In Heroic, open the game's **Settings → Advanced → Wrapper command**. Paste the path into **Wrapper**, and enter `--wrap` under **Arguments**. Heroic adds the game's command itself, so `%command%` is not needed. `--wrap %command%` works too |
+| Epic Games (Windows) | Turn on **Launch via Epic Games** and choose **Launch & Connect** |
+
+### Step 3: Find, edit and lock a value
+
+**Look at the engine's own tabs first.** They list values with their names:
+
+| Engine | Tabs |
+| --- | --- |
+| RPG Maker | Party & Gold, Items, Switches, Variables |
+| Ren'Py | Store Variables, Flags |
+| Unity | PlayerPrefs, Class & Object Inspector |
+| Unreal | Globals, Object & Property Inspector |
+| Godot | Autoloads & Globals, Node & Property Inspector |
+
+**If it is not there, open Search by Value.** This example looks for your gold:
+
+1. The game shows 720 gold. Enter `720` and choose **First Scan**. If the game shows no number, as with a health bar, choose **Unknown Initial Value** instead.
+2. Return to the game and spend or earn some gold.
+3. Choose a **Next Scan**: **Exact Value** with the new number, or **↑ Increased** or **↓ Decreased** if you only know the direction.
+4. Repeat steps 2 and 3 until few results are left.
+5. Type a new number beside the result and press Enter or **Set**.
+
+In **Unreal** games, choose what to search next to **First Scan**. Start with **Unreal Properties (Named)**. If your value is not found there, use **Process RAM (Deep Scan)**. See [Two ways to search an Unreal game](#two-ways-to-search-an-unreal-game).
+
+**Keep the value:**
+
+- **🔒** holds it, so the game cannot change it. **🔓 Unlock All** in the top bar releases every lock.
+- **☆** pins it to the **★ Quick** tab, where you can give it a name. The tab is saved for each game.
+
+**Speed Hack:** Use the slider in the engine's first tab for `0.25×` to `10×`. **1×** is the normal speed. For WOLF and generic games it needs a [special Proton build](#speed-hack).
+
+## Opening the overlay
+
+### Linux and Windows
+
+- Press **`PageUp`** to show or hide the overlay. To use **`Home`** or another key, open **Settings → Keyboard toggle**.
+- The **Opacity** slider in the top bar lets you see the game behind the overlay.
+- **Overlay Mode** keeps the window above the game.
+
+### Steam Deck (Gaming Mode)
+
+- Hold **`View (Select) + A`**, or **`L1 + R1 + View`**.
+- To use other buttons, such as `L4 + R4`, open **Settings → Press Controller Button(s) to Bind…**, let go of all buttons, then hold the new ones for 2.5 seconds. The rear buttons L4, L5, R4 and R5 only work if your Steam Input layout gives them a function.
+- **Tip:** In the controller settings of UniversalCheats, choose the layout **Gamepad with Mouse Trackpad**. The right trackpad then moves the pointer, while the buttons keep working.
+
+To add UniversalCheats to Gaming Mode, see [Adding UniversalCheats as a Non-Steam Game](#adding-universalcheats-as-a-non-steam-game).
+
+### Android
+
+- Tap the **floating bubble** above the game. It needs the permission **Display over other apps**, which the trainer asks for once.
+- Without the bubble, pull down the notifications and tap **Open Cheats Overlay**. That notification stays there while a game is connected.
 
 ## Install and update
 
@@ -32,9 +117,27 @@ Desktop updates replace the running copy in its current directory and relaunch i
 | WOLF RPG Editor | Value search, edit and lock in the running game on desktop, packed or unpacked; no files are added |
 | Generic / Memory Trainer | Unknown or custom offline Windows games and native Linux ELF games on desktop |
 
-Select the game folder or executable, or choose a detected Steam game. Back up your game and saves first. After an interrupted RPG Maker session, close the game before using **Restore Clean Backup**.
+Select the game folder or executable, or choose a game under **Installed Games**. Back up your game and saves first. After an interrupted RPG Maker session, close the game before using **Restore Clean Backup**.
 
 UniversalCheats checks the game directory for anti-cheat markers including EasyAntiCheat, BattlEye, ACE and Vanguard. A match or unreadable directory blocks bridge installation. The scan cannot certify offline play or detect every protection system. It skips linked subdirectories and cannot see system-wide services. If unsure, do not launch.
+
+## Steam, Epic Games and Heroic
+
+**Installed Games** on the home screen lists what these launchers have installed. UniversalCheats only reads their files. Every game gets the same engine detection and anti-cheat check as one you select yourself; games with a known anti-cheat are marked and cannot be launched.
+
+| Badge | Found on | Read from |
+| --- | --- | --- |
+| **Steam** | Linux, Windows | `libraryfolders.vdf` and `appmanifest_*.acf` |
+| **Epic Games** | Windows | The launcher's manifests in `%PROGRAMDATA%\Epic\EpicGamesLauncher\Data\Manifests`, its installation list and its library folder |
+| **Heroic** | Linux, Steam Deck | `~/.config/heroic`, or `~/.var/app/com.heroicgameslauncher.hgl/config/heroic` for the Flatpak: games from Epic, GOG and Amazon, and games you added |
+
+If several launchers know the same folder, the game is listed once.
+
+**Epic Games on Windows:** **Launch & Connect** starts the game's program directly. Many games start this way, but one that needs its Epic login may close at once or open the launcher. Then turn on **Launch via Epic Games**, which starts it through the Epic Games Launcher.
+
+**Heroic:** **Launch & Connect** uses the Wine or Proton version, the prefix (`WINEPREFIX`), the environment variables and the game arguments that you set in Heroic for that game, so your saves are the same. You can change the runner and launch options before you launch. If the game needs its store login, start it from Heroic with the wrapper from [Step 2](#step-2-select-a-game).
+
+The Flatpak version of Heroic cannot see UniversalCheats by itself. Choose **Copy Flatpak permission** below the wrapper, run the command in a terminal once and restart Heroic. This has not been tested with the Flatpak yet.
 
 ## Recent Games
 
@@ -89,7 +192,7 @@ Unity and Unreal games need a mod loader: BepInEx or UE4SS. If the game already 
 
 If the trainer or computer stops first, close the game and launch it again, or choose **Restore Clean Backup**. Both use the manifest to clean up.
 
-To start the game from its own Steam entry, choose **Copy Steam launch option** and paste it into the game's **Properties → Launch Options**. It reads `"/absolute/path/to/universal_cheats" --wrap %command%`. The loader and DLL override are then set up as above. **Launch via Steam for Achievements** is not available for Unity and Unreal because the Steam client cannot pass on the private session token.
+To start the game from its own Steam entry, choose **Copy Steam launch option** and paste it into the game's **Properties → Launch Options**. It reads `"/absolute/path/to/universal_cheats" --wrap %command%`. The loader and DLL override are then set up as above. For Heroic, use its [wrapper](#step-2-select-a-game). **Launch via Steam for Achievements** is not available for Unity and Unreal because the Steam client cannot pass on the private session token.
 
 The first IL2CPP launch can take several minutes and needs internet access while BepInEx generates its wrappers. They are kept in `~/.config/UniversalCheats/runtimes/interop-cache/` (often over 100 MB per game) and reused until the game is updated. You can delete that folder at any time. UE4SS needs the Microsoft Visual C++ runtime, which most Unreal games already install.
 
@@ -105,10 +208,27 @@ Select the game root or `Project/Binaries/Win64/Project-Win64-Shipping.exe`. Sel
 
 - **Speed & TimeScale** controls `WorldSettings.TimeDilation`. Advanced one-time edits support 0.05× to 10×.
 - **Globals** lists the game instance, game mode, game state, player state, player controller, controlled pawn and the game's own subsystems, then the managers and components these objects refer to. It is read again every few seconds and after a level change. **Object & Property Inspector** scans all player controllers, player states and pawns. Enter a short class name and choose **Find class** to add another class. Network and input settings that every actor has are left out. Scans are limited to 128 objects and 4,096 values.
-- **Lists, maps and structs:** Integer, float and boolean values can be edited and locked, also inside arrays, maps and structs, up to three structs deep. Names show the place, such as `CurrencyArray[0].Amount` or `CurrencyMap["Gold"]`. The first 256 entries of an array and 1,024 of a map are read, up to 4,096 entries per object. A lock on an array entry stays at its position, even if the game sorts the array. If the entry disappears, the lock waits. Lists and structs that belong to the engine itself are skipped.
-- **Search by Value** finds a number in actors, components, subsystems, widgets, save games and the game's own plain objects, including their lists, maps and structs. A scan usually takes one to three seconds, during which the game runs less smoothly. See [Search by Value](#search-by-value).
-- Only values the game has registered with Unreal are visible. Some games keep money or items in private C++ data or a database, where this mode cannot find them.
+- **Lists, maps and structs:** Integer, float and boolean values can be edited and locked, also inside arrays, maps and structs. Names show the place, such as `CurrencyArray[0].Amount` or `CurrencyMap["Gold"]`. In these two tabs, the first 256 entries of an array and 1,024 of a map are read, up to 4,096 entries per object. A lock on an array entry stays at its position, even if the game sorts the array. If the entry disappears, the lock waits. Lists and structs that belong to the engine itself are skipped.
+- **Search by Value** goes through every object and through long arrays and maps completely. See below.
 - **☆** pins a property to the [★ Quick tab](#-quick-tab). Disconnecting leaves property edits in place; games may save those changes.
+
+### Two ways to search an Unreal game
+
+Choose the **Mode** next to **First Scan**:
+
+| | **Unreal Properties (Named)** | **Process RAM (Deep Scan)** |
+| --- | --- | --- |
+| Searches | All objects of the game: actors, components, subsystems, open menus, HUD and shop widgets, save games and the game's own plain objects, with their arrays, maps and nested structs | The whole writable memory of the game |
+| Finds | Values that the game has registered with Unreal | Also money or items in private C++ data |
+| Results | Names, such as `BP_Shop_C.Prices[3].Gold` | Addresses without a name |
+| After a restart | Pinned values and locks return by themselves | Scan again, then choose **Bind…** |
+| Needs | The bridge (UE4SS) | A game started with **Launch & Connect** or `--wrap`. Works even if the bridge does not connect |
+
+- A property scan runs over many frames. It usually takes a few seconds, during which the game runs less smoothly. It keeps up to 200,000 matches and shows the first 2,000.
+- Process RAM works like the [Generic / Memory Trainer](#generic--memory-trainer-desktop) and starts with the type **All (i32 + i64 + f32 + f64)**. Prefer an exact number: **Unknown Initial Value** can record 1 GB at most, which large games exceed. Then choose a single type such as **i32**.
+- Both searches keep their own results, and you can switch between them at any time. Locks of both stay active.
+- A wrong address can crash the game, so narrow the results down to a few before you edit.
+- Some games store values encrypted or on a server. Neither search can find those.
 
 The temporary mod is `Mods/UniversalCheatsUEBridge/`. A temporary UE4SS is installed without its bundled mods, with its console, hot reload and unneeded hooks off. It has been tested with two Unreal Engine 5 games under Proton: one with 5.8, up to its opening screens, and one with 5.6, in its main level without graphics. Other games may differ.
 
@@ -148,7 +268,7 @@ If the trainer stays at **Waiting for game**, the game may have turned off `over
 
 The seventh mode is a fallback for **offline single-player games** with no recognized engine. Select a Windows `.exe`, an executable Linux ELF file, or its folder. If several programs are present, choose the actual game binary. Known engines keep their own compatibility checks. Android cannot scan another app's memory.
 
-1. Use **Launch & Connect**, or set the Steam launch option to `"/path/to/universal_cheats" --wrap %command%`. On Linux and Steam Deck this lets the trainer follow the game through Wine or Proton under normal process permissions. For a running game, select its executable and choose **Attach to Running Process**. Linux may deny unrelated processes under `kernel.yama.ptrace_scope`; close the game and use direct launch or the wrapper. Keep system protections enabled. The trainer checks for anti-cheat again before launch or attach.
+1. Use **Launch & Connect**, or set the Steam launch option to `"/path/to/universal_cheats" --wrap %command%` (for Heroic, its [wrapper](#step-2-select-a-game)). On Linux and Steam Deck this lets the trainer follow the game through Wine or Proton under normal process permissions. For a running game, select its executable and choose **Attach to Running Process**. Linux may deny unrelated processes under `kernel.yama.ptrace_scope`; close the game and use direct launch or the wrapper. Keep system protections enabled. The trainer checks for anti-cheat again before launch or attach.
 2. In **Search by Value**, enter a number and press **First Scan**, or choose **Unknown Initial Value**. Start with **i32** or try **All (i32 + i64 + f32 + f64)**. You can also select **i16** or **u8 / byte**. Change the value in the game and use **Next Scan** to keep exact, increased, decreased, changed or unchanged values.
 3. Narrow the results before editing. Type a replacement and press Enter or **Set**, use **🔒** to hold it, or **☆** to pin it to **★ Quick**. Turning off **Live refresh** pauses periodic updates while locks keep running. Label pins and use **Bind…** after scanning again in a later session. Disconnect leaves the game running.
 
@@ -212,7 +332,7 @@ Each result shows its current value and its **Previous** value, the one at the l
 
 To change many results together, use the [bulk actions](#bulk-actions-and-quick-amounts) above the list.
 
-Generic searches match the exact bytes for each selected type. Other modes match displayed precision: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Unreal, Godot, WOLF RPG and generic games the first 500 results are shown. Unity, Unreal and Godot keep up to 50,000 exact matches. An unknown search records up to 500,000 values in Unity and 200,000 in Unreal and Godot. In Unity, values inside lists, or in objects that are not active components, are not found. Unknown searches in Unreal skip properties of the engine itself. Some games show a copy of the real value, so an edit may have no effect.
+Generic searches match the exact bytes for each selected type. Other modes match displayed precision: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Godot, WOLF RPG and generic games the first 500 results are shown, in Unreal the first 2,000 properties. Unity and Godot keep up to 50,000 exact matches, Unreal 200,000. An unknown search records up to 500,000 values in Unity and 200,000 in Unreal and Godot. In Unity, values inside lists, or in objects that are not active components, are not found. Unknown searches in Unreal skip properties of the engine itself. Some games show a copy of the real value, so an edit may have no effect.
 
 ## ★ Quick tab
 
@@ -227,13 +347,13 @@ To pin a value without searching for it, use **Add**:
 | Unity | `Class.field` or `Object/Class.field`, such as `PlayerStats.hp` or `Player/PlayerStats.hp`, or a PlayerPrefs key |
 | Unreal | `Class.Property`, such as `BP_Hero_C.Health`, `BP_Game_C.Items[0].Count` or `BP_Game_C.Currency["Gold"]` |
 | Godot | `Node.variable`, such as `Global.gold` or `Player.stats["vit"]` |
-| Generic / Memory Trainer and WOLF RPG Editor | A name and a type. Choose **Bind…** beside a search result to connect it |
+| Generic / Memory Trainer and WOLF RPG Editor | A name and a type. Choose **Bind…** beside a search result to connect it. For Process RAM in Unreal games, pin a result with **☆** instead |
 
 The list is saved for each game with names and locks in `~/.config/UniversalCheats/quick_lists/` (`%APPDATA%\UniversalCheats\quick_lists\` on Windows). At the next launch the tab opens by itself, and **locked values are held again as soon as they exist in the game**. This also applies to a new game, so remove locks you no longer want.
 
 - Unity, Unreal and Godot values are found again by their path, also after a scene change. Values whose object does not exist yet show **Not in the game right now**. If several objects have the same path, add ` [2]` for the second one, and so on. Their order can differ between sessions.
 - After a game update, a renamed value is no longer found. Remove it and pin the new one.
-- For Generic / Memory Trainer and WOLF RPG Editor, only names and types are saved, never addresses or locks.
+- For Generic / Memory Trainer, WOLF RPG Editor and Process RAM in Unreal games, only names and types are saved, never addresses or locks.
 - A Steam game is recognized by its AppID, any other game by its folder. Moving such a folder starts a new list.
 
 ### Export and import a list
@@ -263,7 +383,8 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
 
 ## Features
 
-- **Steam AppID launcher:** Reads `libraryfolders.vdf` and `appmanifest_*.acf` to list detected games under **Detected Steam Games**. For eligible offline RPG Maker, Ren'Py and Godot games, **Launch via Steam for Achievements** uses the Steam client or a `steam://rungameid/<appid>` URL. Keep Steam in offline mode during play.
+- **Game library:** Lists installed games from Steam, Epic Games and Heroic with their engine. See [Steam, Epic Games and Heroic](#steam-epic-games-and-heroic).
+- **Launch via Steam for Achievements:** For eligible offline RPG Maker, Ren'Py and Godot games, uses the Steam client or a `steam://rungameid/<appid>` URL. Keep Steam in offline mode during play.
 - **Direct Wine/Proton & native launch:** Standalone / non-Steam games (or Steam games with the checkbox unchecked) can be launched directly with runner selection and custom launch options (including `SPEEDHACK_SPEED=...` presets on SpeedHack-enabled Proton builds).
 - **Reversible temporary bridges:** Script-based modes restore original game files when the game exits or you disconnect. Generic and WOLF memory searches add no game files.
 - **Toggleable overlay & controller support:**
@@ -307,17 +428,17 @@ Choose **🔒** beside a value to hold it at its current amount, or at the amoun
 | RPG Maker | Gold, actor level/HP/MP/EXP and stats, items, switches, and number, text or true/false variables |
 | Ren'Py | Store variables and flags |
 | Unity | Time scale, PlayerPrefs, inspected fields, search results and pinned values |
-| Unreal | Time dilation, globals, inspected properties, search results and pinned values |
+| Unreal | Time dilation, globals, inspected properties, results of both searches and pinned values |
 | Godot | Time scale, autoload values, node properties, values inside them, search results and pinned values |
 | Generic / Memory Trainer and WOLF RPG Editor | Search results and pinned values |
 
-The bridge restores locked values inside the game's own loop. For generic and WOLF games the trainer checks four times per second and writes only if a value has changed. The game can still use a different value briefly between checks.
+The bridge restores locked values inside the game's own loop. For generic and WOLF games and for Process RAM the trainer checks four times per second and writes only if a value has changed. The game can still use a different value briefly between checks.
 
-- Locks clear when you disconnect, the game exits or you select another game. The last value stays in the game and may be saved. Locks of values in the [★ Quick tab](#-quick-tab) return at the next launch, except in generic and WOLF games.
+- Locks clear when you disconnect, the game exits or you select another game. The last value stays in the game and may be saved. Locks of values in the [★ Quick tab](#-quick-tab) return at the next launch, except those of memory addresses.
 - An actor's level and EXP depend on each other, so locking one releases the other.
 - The game's own limits still apply. HP locked above the maximum stays at the maximum.
 - Unity, Unreal and Godot locks are found again by their path after a scene change, a few seconds after the new scene has loaded. If you lock more than 64 values at once, those locks only hold until their objects are destroyed.
-- Generic and WOLF locks belong to a memory address. Remove them before loading a save or returning to the title screen, because the game may then use that memory for something else.
+- Generic, WOLF and Process RAM locks belong to a memory address. Remove them before loading a save or returning to the title screen, because the game may then use that memory for something else.
 - Locking story flags or switches can block progress. Unlock them if an event stops advancing.
 
 ## Android (ARM64, Android 11+)
@@ -434,7 +555,7 @@ cargo build --release --locked
 2. Click **Browse…** and select the `universal_cheats` (Linux) or `universal_cheats.exe` (Windows) binary.
 3. Click **Add Selected Programs**.
 4. Launch **UniversalCheats** from your Steam Library.
-5. Pick a game from **Detected Steam Games** or use **Select Game** / **Select Folder**.
+5. Pick a game from **Installed Games** or use **Select Game** / **Select Folder**.
 6. Click **Launch & Connect**. RPG Maker and Ren'Py can use **Launch via Steam for Achievements**. Use direct launch or the Steam wrapper for Unity and Unreal, and for generic and WOLF games on Linux.
 7. Once the game connects, the trainer hides automatically. Press **`PageUp`** (or **`View/Select + A`**), or the shortcut chosen in **Settings**, to toggle the overlay on top of the game.
 
@@ -445,7 +566,7 @@ cargo build --release --locked
 3. Open Steam in Desktop Mode, click **Games → Add a Non-Steam Game to My Library…**, select **UniversalCheats** or browse to `~/.local/bin/universal_cheats`, and add it.
 4. Do **not** force a Proton compatibility tool on `UniversalCheats` itself—it is a native Linux binary.
 5. Return to **Gaming Mode**, find **UniversalCheats** in your Library under **Non-Steam**, and launch it.
-6. Use the D-pad and **A** to select your game from **Detected Steam Games** and click **Launch & Connect**.
+6. Use the D-pad and **A** to select your game from **Installed Games** and click **Launch & Connect**.
    - To use the game's Steam compatibility settings with Unity or Unreal, set the game's launch options to `"/home/deck/.local/bin/universal_cheats" --wrap %command%` and launch the game from its own Steam entry.
 7. Toggle the overlay anytime with **`View + A`** or **`L1 + R1 + View`**, or the combination chosen in **Settings**.
 8. Use **Resume Game / Hide Overlay** (or press the combo again) to return cleanly to the game.

@@ -12,7 +12,7 @@ impl Client {
         let exe = std::env::current_exe().unwrap();
         let process = Process::open(std::process::id(), &exe).unwrap();
         let (client, side) = tokio::io::duplex(1024 * 1024);
-        tokio::spawn(run(process, side, "", false));
+        tokio::spawn(run(process, side, "", Role::Generic));
         Self {
             lines: Framed::new(client, LinesCodec::new()),
             state: Value::Null,
@@ -532,4 +532,159 @@ fn a_game_without_its_window_is_over() {
     assert!(!closing.hung(Some(false), at(122)) && !closing.hung(Some(true), at(124)));
     assert!(!closing.hung(Some(false), at(130)) && !closing.hung(Some(false), at(134)));
     assert!(closing.hung(Some(false), at(135)));
+}
+
+/// Beside the bridge of an Unreal game, the memory opens and closes with the
+/// process. Nothing that belongs to one process is kept for the next.
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_beside_a_bridge_follows_the_process() {
+    use crate::bridges::{Edit, process_memory};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Engine/Binaries")).unwrap();
+    let exe = root.join("Mock-Win64-Shipping.exe");
+    std::fs::copy("/bin/sleep", &exe).unwrap();
+    let game = crate::detector::detect(&root).unwrap();
+    assert_eq!(game.engine, crate::detector::EngineKind::Unreal);
+    let state = SharedState::default();
+    let session = process_memory(&game, state.clone()).unwrap();
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            let late = start.elapsed() > Duration::from_secs(10);
+            assert!(!late, "{what}: {}", session.status());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!session.live() && !session.finished());
+    let send = |action: &str, id: &str, kind: &str, value: &str| {
+        let (action, id) = (action.into(), id.into());
+        let (kind, value) = (kind.into(), value.into());
+        let edit = Edit::Unity {
+            action,
+            id,
+            kind,
+            value,
+        };
+        session.send(edit).unwrap();
+    };
+    for _ in 0..2 {
+        let mut child = std::process::Command::new(&exe).arg("30").spawn().unwrap();
+        wait("the process", &|| session.live());
+        assert!(state.lock().unwrap().held.locks.is_empty());
+        send("find", "", "Int", "0");
+        wait("a scan", &|| {
+            let data = &state.lock().unwrap().unity;
+            !data.searching && data.matches > 0 && !data.rows.is_empty()
+        });
+        let row = state.lock().unwrap().unity.rows[0].clone();
+        // The user interface tells addresses from properties by this.
+        assert!(row.class_name.is_empty() && row.group == "match");
+        let lock = Edit::Unity {
+            action: row.group,
+            id: row.id,
+            kind: row.kind,
+            value: "0".into(),
+        };
+        crate::state::toggle_lock(&mut state.lock().unwrap().held.locks, lock);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        wait("the end", &|| !session.live());
+    }
+    std::fs::write(root.join("EasyAntiCheat.exe"), "").unwrap();
+    assert!(process_memory(&game, state).is_err());
+}
+
+/// An Unreal game that is started with the runner and prefix of Heroic, and
+/// whose bridge never connects. Its memory can be searched and locked anyway.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Wine and x86_64-w64-mingw32-gcc"]
+fn wine_memory_beside_a_bridge() {
+    use crate::bridges::{Edit, Runner, launch_and_connect, process_memory};
+    let _guard = crate::bridges::tests::PORT_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("Epic 夏");
+    let bin = root.join("Mock/Binaries/Win64");
+    std::fs::create_dir_all(root.join("Engine/Binaries")).unwrap();
+    std::fs::create_dir_all(bin.join("ue4ss/Mods")).unwrap();
+    std::fs::write(bin.join("ue4ss/UE4SS.dll"), "").unwrap();
+    let source = temp.path().join("game.c");
+    // The game fights the lock and ends well once it has lost three times.
+    std::fs::write(
+        &source,
+        r#"
+        #include <windows.h>
+        volatile int karma = 135792468;
+        int main(void) {
+            int lost = 0;
+            for (int i = 0; i < 900; i++) {
+                if (karma == 864297531) {
+                    if (++lost == 3) { CloseHandle(CreateFileA("lost", GENERIC_WRITE, 0, 0, CREATE_NEW, 0, 0)); return 0; }
+                    karma = 5;
+                }
+                Sleep(100);
+            }
+            return 1;
+        }
+    "#,
+    )
+    .unwrap();
+    let built = std::process::Command::new("x86_64-w64-mingw32-gcc")
+        .arg(&source)
+        .arg("-o")
+        .arg(bin.join("Mock-Win64-Shipping.exe"))
+        .status();
+    assert!(built.unwrap().success());
+    let game = crate::detector::detect(&root).unwrap();
+    let prefix = temp.path().join("My Prefix");
+    let options = LaunchOptions {
+        runner: Runner::Custom("/usr/bin/wine".into()),
+        text: format!("WINEPREFIX='{}' WINEDEBUG=-all %command%", prefix.display()),
+        ..Default::default()
+    };
+    let mut session = launch_and_connect(&game, SharedState::default(), &options).unwrap();
+    let state = SharedState::default();
+    let mut memory = process_memory(&game, state.clone()).unwrap();
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            let late = start.elapsed() > Duration::from_secs(60);
+            assert!(!late, "{what}: {}, {}", session.status(), memory.status());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait("the game", &|| memory.live());
+    assert!(!session.live());
+    memory
+        .send(Edit::Unity {
+            action: "find".into(),
+            id: String::new(),
+            kind: "All".into(),
+            value: "135792468".into(),
+        })
+        .unwrap();
+    let int = || {
+        let state = state.lock().unwrap();
+        let mut rows = state.unity.rows.iter();
+        rows.find(|r| r.kind == "Int" && !state.unity.searching)
+            .cloned()
+    };
+    wait("a scan", &|| int().is_some());
+    let row = int().unwrap();
+    let lock = Edit::Unity {
+        action: row.group,
+        id: row.id,
+        kind: row.kind,
+        value: "864297531".into(),
+    };
+    crate::state::toggle_lock(&mut state.lock().unwrap().held.locks, lock);
+    wait("the lock", &|| root.join("lost").exists());
+    wait("the end", &|| session.finished() && !memory.live());
+    assert!(prefix.join("drive_c").is_dir());
+    assert_eq!(session.disconnect().unwrap(), "Game exited.");
+    memory.disconnect().unwrap();
+    assert!(!bin.join("ue4ss/Mods/UniversalCheatsUEBridge").exists());
 }

@@ -16,6 +16,8 @@ fn main() -> eframe::Result {
     }
     // Only wrapper launches bypass the shared UI's startup update check.
     if first.is_some_and(|arg| arg == "--wrap") {
+        // Heroic's wrapper field has no placeholder and passes this text on.
+        let args = args.filter(|arg| arg != "%command%");
         return universal_cheats::run(Some(args.collect()));
     }
     universal_cheats::run(None)

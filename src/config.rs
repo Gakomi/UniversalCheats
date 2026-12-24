@@ -299,6 +299,9 @@ pub struct Recent {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steam_id: Option<u32>,
+    /// The address for the Epic Games Launcher, if it starts the game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epic: Option<String>,
     /// Set again when the game connects.
     #[serde(default = "normal")]
     pub speed: f32,
@@ -648,6 +651,7 @@ fn recent_games_keep_their_choices() {
         engine: EngineKind::RpgMaker(Engine::MZ),
         title: format!("Game {n}"),
         steam_id: (n == 1).then_some(480),
+        epic: (n == 2).then(|| "com.epicgames.launcher://apps/x".into()),
         speed: 1.,
         #[cfg(target_os = "linux")]
         runner: Default::default(),

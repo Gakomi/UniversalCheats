@@ -18,6 +18,9 @@ pub struct LaunchOptions {
     pub wrapped: Vec<std::ffi::OsString>,
     #[cfg(not(target_os = "android"))]
     pub steam_id: Option<u32>,
+    /// The address that starts the game through the Epic Games Launcher.
+    #[cfg(not(target_os = "android"))]
+    pub epic: Option<String>,
     #[cfg(target_os = "android")]
     pub handoff: String,
     #[cfg(target_os = "linux")]
@@ -41,6 +44,7 @@ pub(super) fn details(cmd: &Command) -> String {
     for (key, value) in cmd.get_envs() {
         if (key == "STEAM_COMPAT_CLIENT_INSTALL_PATH"
             || key == "STEAM_COMPAT_DATA_PATH"
+            || key == "WINEPREFIX"
             || key == "SteamAppId"
             || key == "WINEDLLOVERRIDES")
             && let Some(value) = value
@@ -64,6 +68,9 @@ pub(super) fn command(game: &Game, _options: &LaunchOptions) -> io::Result<Comma
     }
     if let Some(id) = _options.steam_id {
         return Ok(crate::steam::command(id));
+    }
+    if let Some(url) = &_options.epic {
+        return crate::launchers::open_epic(url);
     }
     let exe = game
         .executable

@@ -2,7 +2,7 @@ use super::{
     bulk::{Action, Bulk},
     lock_button,
     quick::{self, Quick, command, valid},
-    scan, submit, theme, widgets,
+    ram, scan, submit, theme, widgets,
 };
 use crate::{
     bridges::Session,
@@ -44,6 +44,10 @@ impl Inspector {
         }
     }
 
+    pub(super) fn searching(&self) -> bool {
+        self.tab == SEARCH
+    }
+
     /// Asks the game to send only the rows of the open tab. Pinned and locked
     /// values always come.
     pub(super) fn request(&mut self, session: Option<&Session>, engine: EngineKind, quick: bool) {
@@ -79,6 +83,8 @@ impl Inspector {
         state: &SharedState,
         translator: &Translator,
         message: &mut String,
+        // The choice of Process RAM, if this game has it.
+        mut ram: Option<&mut bool>,
     ) {
         let unreal = engine == EngineKind::Unreal;
         let godot = matches!(engine, EngineKind::Godot { .. });
@@ -91,6 +97,9 @@ impl Inspector {
             } else {
                 "Connect to a supported Unity game to inspect live values."
             });
+            if let Some(ram) = ram.filter(|_| self.tab == SEARCH) {
+                ram::offer(ui, ram);
+            }
             return;
         };
         let mut state = state.lock().unwrap();
@@ -107,6 +116,7 @@ impl Inspector {
             unity: data, held, ..
         } = &mut *state;
         let mut send = |held: &mut Held, edit| *message = submit(session, &mut held.locks, edit);
+        let mut scanned = None;
         if !data.message.is_empty() {
             widgets::banner(ui, &data.message);
         }
@@ -180,12 +190,25 @@ impl Inspector {
             let rows = data.rows.iter().filter(|row| row.group == MATCH).count();
             let progress = scan::Progress {
                 results: data.matches,
-                shown: scan::shown(data.matches, rows),
+                shown: if unreal {
+                    scan::shown_of(scan::SHOWN_UNREAL, data.matches, rows)
+                } else {
+                    scan::shown(data.matches, rows)
+                },
                 searching: data.searching,
             };
             let valid = |text: &str| Target::parse(text).is_some();
-            if let Some(command) = bar.show(ui, &progress, valid, |_| ()) {
-                send(held, command.edit(""));
+            let mode = |ui: &mut Ui| {
+                if let Some(ram) = ram.as_deref_mut() {
+                    ram::mode(ui, ram);
+                }
+            };
+            match bar.show(ui, &progress, valid, mode) {
+                Some(command) if unreal => {
+                    scanned = Some(command.value_scan(session).err().unwrap_or_default());
+                }
+                Some(command) => send(held, command.edit("")),
+                None => (),
             }
         } else if self.tab == 1 {
             ui.weak("PlayerPrefs edits are saved to disk. Back up your game preferences first.");
@@ -295,5 +318,8 @@ impl Inspector {
                 });
             }
         });
+        if let Some(problem) = scanned {
+            *message = problem;
+        }
     }
 }

@@ -128,9 +128,32 @@ impl Bulk {
 
     /// Applies the action to the current values in `rows`.
     pub(super) fn apply(&mut self, action: &Action, rows: Vec<Edit>, held: &mut Held) {
-        let total = rows.len();
-        let mut done = 0;
+        self.apply_to(action, [(rows, held)]);
+    }
+
+    /// The same for values of several sessions.
+    pub(super) fn apply_to<'a>(
+        &mut self,
+        action: &Action,
+        lists: impl IntoIterator<Item = (Vec<Edit>, &'a mut Held)>,
+    ) {
+        let (mut done, mut total) = (0, 0);
+        for (rows, held) in lists {
+            total += rows.len();
+            done += Self::change(action, rows, held);
+        }
         let verb = match action {
+            Action::Lock => "Locked",
+            Action::Unlock => "Unlocked",
+            Action::Set(_) | Action::Multiply(_) => "Changed",
+        };
+        self.note = format!("{verb} {done} of {total}.");
+    }
+
+    /// Returns how many values took it.
+    fn change(action: &Action, rows: Vec<Edit>, held: &mut Held) -> usize {
+        let mut done = 0;
+        match action {
             Action::Lock => {
                 let before = held.locks.len();
                 for now in rows {
@@ -139,13 +162,11 @@ impl Bulk {
                     }
                 }
                 done = held.locks.len() - before;
-                "Locked"
             }
             Action::Unlock => {
                 for now in rows {
                     done += usize::from(held.locks.remove(&now.key()).is_some());
                 }
-                "Unlocked"
             }
             Action::Set(_) | Action::Multiply(_) => {
                 for now in rows {
@@ -171,10 +192,9 @@ impl Bulk {
                     held.outbox.push_back(edit);
                     done += 1;
                 }
-                "Changed"
             }
-        };
-        self.note = format!("{verb} {done} of {total}.");
+        }
+        done
     }
 }
 

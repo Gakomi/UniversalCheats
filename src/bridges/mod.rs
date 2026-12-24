@@ -125,5 +125,22 @@ pub fn attach(game: &Game, state: SharedState) -> io::Result<Session> {
     session::attach(process, exe, state)
 }
 
+/// Searches the memory of a game started with `launch_and_connect`, beside its
+/// bridge and with a state of its own.
+#[cfg(not(target_os = "android"))]
+pub fn process_memory(game: &Game, state: SharedState) -> io::Result<Session> {
+    check_game(game)?;
+    let exe = game
+        .executable
+        .clone()
+        .ok_or_else(|| io::Error::other("Choose the game executable."))?;
+    session::beside(exe, state)
+}
+
+#[cfg(target_os = "android")]
+pub fn process_memory(_: &Game, _: SharedState) -> io::Result<Session> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(test)]
 mod tests;

@@ -12,6 +12,8 @@ pub enum Runner {
     Auto,
     Wine,
     Proton(PathBuf),
+    /// Another Wine, such as one that Heroic has downloaded.
+    Custom(PathBuf),
 }
 
 impl Runner {
@@ -25,6 +27,21 @@ impl Runner {
                 .unwrap_or(p.as_os_str())
                 .to_string_lossy()
                 .into_owned(),
+            // The usual place is <name>/bin/wine.
+            Self::Custom(p) => p
+                .ancestors()
+                .nth(2)
+                .and_then(Path::file_name)
+                .filter(|_| !p.starts_with("/usr"))
+                .map_or("Wine".into(), |name| name.to_string_lossy().into_owned()),
+        }
+    }
+
+    /// Whether its program is still there.
+    pub fn exists(&self) -> bool {
+        match self {
+            Self::Auto | Self::Wine => true,
+            Self::Proton(p) | Self::Custom(p) => executable(p),
         }
     }
 }
@@ -284,6 +301,16 @@ pub(super) fn windows_command(
         .is_some_and(|version| prefer_wayland(version, &options.text, |key| env::var(key).ok()));
     if let Runner::Proton(script) = &options.runner {
         return proton(script, wayland);
+    }
+    if let Runner::Custom(wine) = &options.runner {
+        return if executable(wine) {
+            Ok(Command::new(wine))
+        } else {
+            Err(io::Error::other(format!(
+                "Missing Wine: {}",
+                wine.display()
+            )))
+        };
     }
     let wine = env::var_os("PATH").and_then(|path| {
         env::split_paths(&path)

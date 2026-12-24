@@ -1,3 +1,5 @@
+#[cfg(not(target_os = "android"))]
+use super::generic_memory::{Role, Scope};
 use super::{godot, injector, launcher, mailbox, mv_mz, provision, renpy, rgss, unity, unreal};
 use crate::{
     config::SharedSettings,
@@ -275,6 +277,13 @@ impl Session {
             worker: Some(worker),
         }
     }
+    /// The same before the game has connected.
+    #[cfg(all(test, not(target_os = "android")))]
+    pub fn waiting() -> Self {
+        let mut session = Self::test();
+        session.status = watch::channel(Status::new("Waiting for game…")).1;
+        session
+    }
     pub fn connected(&self) -> bool {
         self.status.borrow().connected
     }
@@ -327,6 +336,14 @@ impl Session {
             return Err("Speed must be between 0.25× and 10×.".into());
         }
         self.enqueue(speed_command(speed))
+    }
+    /// Searches inside an Unreal game. `mode` is `exact_value` or `unknown` for a
+    /// first scan, the name of a `Compare` for the next one, or `clear`.
+    pub fn value_scan(&self, mode: &str, value: &str) -> Result<(), String> {
+        let value = serde_json::Value::from(value);
+        self.enqueue(format!(
+            r#"{{"cmd":"value_scan","mode":"{mode}","value":{value}}}"#
+        ))
     }
     fn enqueue(&self, edit: String) -> Result<(), String> {
         self.status
@@ -424,15 +441,25 @@ pub(super) fn launch_and_connect(
         "/{}",
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     );
+    // The Epic Games Launcher would take our arguments for a part of the address.
+    // It also stays open and would give this session to games started later, so
+    // the bridges find it in their file instead.
+    #[cfg(not(target_os = "android"))]
+    let direct = options.epic.is_none();
     let mut installation = match mode {
         Mode::Unreal => {
+            // For the search in process memory beside the bridge.
+            #[cfg(target_os = "linux")]
+            super::generic_memory::adopt_descendants()?;
             #[cfg(not(target_os = "android"))]
-            command.env("UNIVERSALCHEATS_SESSION", &path);
+            if direct {
+                command.env("UNIVERSALCHEATS_SESSION", &path);
+            }
             Installation::Unreal(unreal::install(game, &path)?)
         }
         Mode::Unity => {
             #[cfg(not(target_os = "android"))]
-            {
+            if direct {
                 command.env("UNIVERSALCHEATS_SESSION", &path);
                 unity::borderless(game, &mut command);
             }
@@ -496,6 +523,7 @@ pub(super) fn launch_and_connect(
         // Follow the game's own processes, not the launcher we started: Steam
         // games may restart themselves and leave the first process behind.
         let relaunches = options.steam_id.is_some()
+            || options.epic.is_some()
             || matches!(
                 mode,
                 Mode::Unity | Mode::Unreal | Mode::Godot | Mode::Memory
@@ -527,7 +555,11 @@ pub(super) fn launch_and_connect(
         .then(|| game.executable.clone())
         .flatten();
     #[cfg(not(target_os = "android"))]
-    let generic = game.engine == crate::detector::EngineKind::GenericMemory;
+    let role = if game.engine == crate::detector::EngineKind::GenericMemory {
+        Role::Generic
+    } else {
+        Role::Wolf
+    };
     #[cfg(not(target_os = "android"))]
     let connection = status.clone();
     let worker = thread::Builder::new()
@@ -574,7 +606,7 @@ pub(super) fn launch_and_connect(
                     result = async {
                         #[cfg(not(target_os = "android"))]
                         if let Some(exe) = memory {
-                            return serve_memory(&exe, &state, &tx, &speed_token, generic.then_some(path.as_str())).await;
+                            return serve_memory(&exe, &state, &tx, &speed_token, role, &path).await;
                         }
                         match files {
                             // The bound port still keeps other sessions out.
@@ -617,12 +649,41 @@ pub(super) fn attach(
             runtime.block_on(async {
                 tokio::select! {
                     _ = stopped => Ok("Disconnected. The game can keep running.".into()),
-                    _ = memory_exchange(process, &state, &tx, "", false) => Ok("Game exited.".into()),
+                    _ = memory_exchange(process, &state, &tx, "", Role::Generic) => Ok("Game exited.".into()),
                 }
             })
         })?;
     Ok(Session {
         launch_details: format!("Attached to {}", exe.display()),
+        status,
+        stop: Some(stop),
+        worker: Some(worker),
+    })
+}
+
+/// Opens the memory of a game which another session started. It waits for the
+/// game, also after a restart, until it is disconnected.
+#[cfg(not(target_os = "android"))]
+pub(super) fn beside(exe: std::path::PathBuf, state: SharedState) -> io::Result<Session> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (stop, stopped) = oneshot::channel();
+    let (tx, status) = watch::channel(Status::new("Waiting for the game's process…"));
+    *state.lock().unwrap() = GameState::default();
+    let launch_details = format!("Memory of {}", exe.display());
+    let worker = thread::Builder::new()
+        .name("game-memory".into())
+        .spawn(move || {
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = stopped => Ok("Disconnected.".into()),
+                    result = serve_memory(&exe, &state, &tx, "", Role::Beside, "") => result,
+                }
+            })
+        })?;
+    Ok(Session {
+        launch_details,
         status,
         stop: Some(stop),
         worker: Some(worker),
@@ -672,12 +733,12 @@ async fn memory_exchange(
     state: &SharedState,
     status: &watch::Sender<Status>,
     token: &str,
-    wolf: bool,
+    role: Role,
 ) {
     use tokio_util::codec::{Framed, LinesCodec};
     let (session, side) = tokio::io::duplex(1024 * 1024);
     tokio::join!(
-        super::generic_memory::run(process, side, token, wolf),
+        super::generic_memory::run(process, side, token, role),
         exchange(Framed::new(session, LinesCodec::new()), state, status, None),
     );
 }
@@ -688,22 +749,23 @@ async fn serve_memory(
     state: &SharedState,
     status: &watch::Sender<Status>,
     token: &str,
-    launch: Option<&str>,
+    role: Role,
+    launch: &str,
 ) -> io::Result<String> {
     let mut processes = sysinfo::System::new();
     let mut ended: Option<Instant> = None;
+    let scope = if role == Role::Generic {
+        Scope::Launch(launch)
+    } else {
+        Scope::Game
+    };
     loop {
-        use super::generic_memory::Scope;
-        match super::generic_memory::find(
-            &mut processes,
-            exe,
-            launch.map_or(Scope::Wolf, Scope::Launch),
-        ) {
+        match super::generic_memory::find(&mut processes, exe, scope) {
             Ok(Some(process)) => {
                 let start = Instant::now();
-                memory_exchange(process, state, status, token, launch.is_none()).await;
+                memory_exchange(process, state, status, token, role).await;
                 // Addresses, pins and locks must never migrate to a successor.
-                if launch.is_some() {
+                if role != Role::Wolf {
                     let mut state = state.lock().unwrap();
                     let speed = state.held.speed;
                     *state = GameState::default();
@@ -711,8 +773,12 @@ async fn serve_memory(
                 }
                 // One that ends right away was a launcher or is starting again.
                 // Then the monitor decides, which waits longer.
-                ended = (launch.is_some() || start.elapsed() >= Duration::from_secs(5))
-                    .then(Instant::now);
+                let over = match role {
+                    Role::Wolf => start.elapsed() >= Duration::from_secs(5),
+                    Role::Generic => true,
+                    Role::Beside => false,
+                };
+                ended = over.then(Instant::now);
             }
             // Only the game counts. Wine's own programs may stay a while.
             Ok(None) if ended.is_some_and(|at| at.elapsed() >= Duration::from_secs(1)) => {

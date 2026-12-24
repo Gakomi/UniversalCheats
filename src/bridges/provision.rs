@@ -364,7 +364,12 @@ pub(super) fn owns(game: &Game, relative: &str) -> bool {
     fs::read(manifest_path(game))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok())
-        .is_some_and(|m| m.files.iter().any(|f| f.path == relative))
+        .is_some_and(|m| {
+            m.files.iter().any(|f| {
+                // The same file on Windows, however it is spelled.
+                f.path == relative || cfg!(windows) && f.path.eq_ignore_ascii_case(relative)
+            })
+        })
 }
 
 /// Join a manifest path, refusing anything that could leave the game folder.

@@ -97,6 +97,20 @@ fn search_and_pin(
     let send = |action: &str, id: &str, kind: &str, value: &str| {
         session.send(unity_edit(action, id, kind, value)).unwrap()
     };
+    // Unreal has a command of its own for this.
+    let unreal = path.starts_with("Mock");
+    let find = |value: &str| match (unreal, value) {
+        (true, "") => session.value_scan("unknown", "").unwrap(),
+        (true, _) => session.value_scan("exact_value", value).unwrap(),
+        _ => send("find", "", "", value),
+    };
+    let filter = |mode: &str, value: &str| {
+        if unreal {
+            session.value_scan(mode, value).unwrap();
+        } else {
+            send("filter", "", mode, value);
+        }
+    };
     let wait = |what: &str, done: &dyn Fn(&UnityState) -> bool| {
         let start = Instant::now();
         while !done(&state.lock().unwrap().unity) {
@@ -125,34 +139,34 @@ fn search_and_pin(
     };
     let nothing = |data: &UnityState| !data.searching && data.matches == 0;
     send("view", "match", "", "");
-    send("find", "", "", value);
+    find(value);
     wait("first scan", &|d| hits(d, value, value));
-    send("filter", "", "exact", "41");
+    filter("exact", "41");
     wait("filter without a match", &nothing);
-    send("find", "", "", value);
+    find(value);
     wait("second scan", &|d| hits(d, value, value));
     let row = state.lock().unwrap().unity.rows[0].clone();
     let edit = |new: &str| send("match", &row.id, &row.kind, new);
     edit("50");
     wait("edited match", &|d| hits(d, "50", value));
     // Every scan moves the baseline to the current value.
-    send("filter", "", "exact", "50");
+    filter("exact", "50");
     wait("exact filter", &|d| hits(d, "50", "50"));
     edit("60");
     wait("a higher value", &|d| hits(d, "60", "50"));
-    send("filter", "", "increased", "");
+    filter("increased", "");
     wait("increased", &|d| hits(d, "60", "60"));
     edit("55");
     wait("a lower value", &|d| hits(d, "55", "60"));
-    send("filter", "", "decreased", "");
+    filter("decreased", "");
     wait("decreased", &|d| hits(d, "55", "55"));
-    send("filter", "", "unchanged", "");
+    filter("unchanged", "");
     std::thread::sleep(Duration::from_millis(700));
     wait("unchanged", &|d| hits(d, "55", "55"));
-    send("filter", "", "increased", "");
+    filter("increased", "");
     wait("the wrong direction", &nothing);
     // Without a number, the change alone identifies the value.
-    send("find", "", "", "");
+    find("");
     wait("unknown value", &|d| !d.searching && d.matches > 1);
     send("track", path, "match", &row.id);
     send("path", path, &row.kind, "65");
@@ -160,9 +174,13 @@ fn search_and_pin(
         let mut rows = d.rows.iter().filter(|r| r.group == "path");
         rows.any(|r| r.id == path && r.value == "65")
     });
-    send("filter", "", "changed", "");
+    filter("changed", "");
     wait("changed", &|d| hits(d, "65", "65"));
-    send("clear", "", "", "");
+    if unreal {
+        filter("clear", "");
+    } else {
+        send("clear", "", "", "");
+    }
     send("view", "none", "", "");
     let pinned = |d: &UnityState, value: &str| {
         d.matches == 0
@@ -399,7 +417,7 @@ fn unreal_mock(
     (game, options, dir, restored)
 }
 
-/// Values in lists, maps, nested structs, subsystems and plain objects.
+/// Values in lists, maps, nested structs, widgets, subsystems and plain objects.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires lua5.4"]
@@ -415,6 +433,15 @@ fn unreal_mock_containers() {
         "DsGameInstance.Wallet.Inner.Karma",
         "DsWalletManager.Karma",
         "DsKarmaSubsystem.Karma",
+    ];
+    // Too far down for the lists of the tabs, which show a part of the game.
+    const FAR: [&str; 6] = [
+        "DsGameInstance.Slots[256]",
+        "DsGameInstance.Huge[199998]",
+        "DsGameInstance.Shops[1500].Prices[77]",
+        "DsGameInstance.Rates[\"Rate2500\"]",
+        "DsGameInstance.Outer.A.B.C.Karma",
+        "DsHud.Shown",
     ];
     let _lock = PORT_LOCK.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
@@ -462,15 +489,57 @@ fn unreal_mock_containers() {
         assert!(data.rows.iter().all(|r| r.class_name != "EngineSubsystem"));
     }
     send("view", "match", "", "");
-    send("find", "", "", "720");
+    session.value_scan("exact_value", "720").unwrap();
     let took = wait("a scan", &|d| !d.searching && d.matches > 0);
+    let mut everything = [&PATHS[..], &FAR].concat();
+    everything.sort();
     assert_eq!(
         paths(&state.lock().unwrap().unity, "match", "720"),
-        expected
+        everything
     );
-    // 20,000 objects with 240,000 values.
-    assert!(took < Duration::from_secs(3), "slow scan: {took:?}");
+    // 20,000 objects with 240,000 values, and lists with 400,000.
+    assert!(took < Duration::from_secs(5), "slow scan: {took:?}");
+    let rows = state.lock().unwrap().unity.rows.clone();
+    let far =
+        |row: &crate::state::UnityRow| FAR.contains(&&*format!("{}.{}", row.class_name, row.name));
+    for row in rows.iter().filter(|row| far(row)) {
+        send("match", &row.id, &row.kind, "33");
+    }
+    wait("edits far down", &|d| paths(d, "match", "720") == expected);
+    session.value_scan("exact", "33").unwrap();
+    wait("a filter by number", &|d| {
+        !d.searching && d.matches == FAR.len() && paths(d, "match", "33").len() == FAR.len()
+    });
+    for path in FAR {
+        send("track", path, "", "");
+    }
+    wait("pins far down", &|d| {
+        paths(d, "path", "33").len() == FAR.len()
+    });
+    for path in FAR {
+        send("untrack", path, "", "");
+    }
 
+    // Far more matches than a list can hold.
+    session.value_scan("exact_value", "1.5").unwrap();
+    let rows = |d: &UnityState| d.rows.iter().filter(|r| r.group == "match").count();
+    let many = |d: &UnityState| !d.searching && d.matches == 200_000 && rows(d) == 2_000;
+    wait("a common number", &|d| {
+        many(d) && d.message.starts_with("Stopped after 200000")
+    });
+    session.value_scan("unchanged", "").unwrap();
+    wait("many unchanged values", &|d| {
+        many(d) && d.message.is_empty()
+    });
+    session.value_scan("sideways", "").unwrap();
+    wait("an unknown mode", &|d| {
+        d.message == "Invalid command" && many(d)
+    });
+
+    session.value_scan("exact_value", "720").unwrap();
+    wait("a new scan", &|d| {
+        !d.searching && paths(d, "match", "720") == expected
+    });
     let rows = state.lock().unwrap().unity.rows.clone();
     let map = rows
         .iter()
@@ -485,11 +554,11 @@ fn unreal_mock_containers() {
         send("match", &row.id, &row.kind, "721");
     }
     wait("edits", &|d| paths(d, "match", "721") == expected);
-    send("filter", "", "increased", "");
+    session.value_scan("increased", "").unwrap();
     wait("a filter", &|d| {
         !d.searching && d.matches == 8 && d.rows[0].previous.as_deref() == Some("721")
     });
-    send("clear", "", "", "");
+    session.value_scan("clear", "").unwrap();
     send("view", "none", "", "");
     wait("no rows", &|d| d.rows.is_empty());
 

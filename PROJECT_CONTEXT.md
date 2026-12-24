@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.1
+# UniversalCheats · v0.4.2
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -26,7 +26,8 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `src/ui/` has one module per page or task: `launcher.rs` (home screen, recent
   games), `quick.rs`, `scan.rs`, `rpgmaker.rs`, `renpy.rs`, `unity.rs` (also
   Unreal and Godot), `wolfrpg.rs` (also generic), `native.rs` (Android apps),
-  `bulk.rs` (whole lists) and `share.rs` (list files).
+  `bulk.rs` (whole lists), `ram.rs` (Process RAM for Unreal) and `share.rs`
+  (list files).
 - Take every color from `theme.rs` and every shared control from `widgets.rs`.
   `theme::engine` gives each engine its own color. `text_stays_readable` checks
   the contrast of all of them. `theme::row` draws stripes, hover and lock tint.
@@ -83,9 +84,24 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 
 ## Detection and editing
 
-- `src/steam.rs` reads library folders and app manifests on desktop. It keeps
-  the engine and safety flag for each list entry. Selecting a game reruns
-  the same detector used by the file and folder pickers.
+- `src/launchers.rs` lists the games of all launchers as `App` with a `Source`.
+  Each entry keeps its engine and safety flag. Selecting a game reruns the
+  same detector used by the file and folder pickers. `src/steam.rs` reads
+  library folders and app manifests, and finds the processes of a game. On
+  Linux it reads their command lines again every time, as Wine changes its own.
+- Epic Games (Windows): `.item` manifests, then `LauncherInstalled.dat`, then
+  the `.egstore` folders in the default library. `LaunchOptions::epic` holds
+  the address for **Launch via Epic Games**. The launcher is started with it
+  and nothing else: no arguments and no session token, which it would pass on
+  to other games. The bridges read the token from their file. Direct launches
+  lack the login ticket (`-AUTH_PASSWORD`).
+- Heroic (Linux): one folder of its own and one for the Flatpak. Titles and
+  places are in different files. `heroic::Entry::launch` turns
+  `GamesConfig/<app>.json`, over `defaultSettings` in `config.json`, into a
+  `Runner::Custom` and a launch option text, so the user sees and can change
+  them. Its wrapper setting has two fields and no placeholder; `main.rs` drops
+  a `%command%` after `--wrap`. Checked against the files of Heroic 2.22.4
+  with an Epic game. GOG, Amazon and the Flatpak are only covered by fixtures.
 - `EngineKind::RpgMaker` carries XP, VX, VX Ace, MV or MZ. `bridges/rpgm.rs`
   selects the RGSS or JavaScript protocol. Packed RGSS archives require
   an unpacked project. The editor supports party, gold, items, switches
@@ -184,9 +200,22 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   ...)` lists those. Search uses it to find the game's own plain objects.
   `ENGINE` and `FAMILIES` name the modules of the engine and its plugins, whose
   lists, maps and structs are skipped. `CONTENT` names types and assets.
+- Search by Value sends `{"cmd":"value_scan","mode":…,"value":…}` with the modes
+  `exact_value`, `unknown`, `exact`, `increased`, `decreased`, `changed`,
+  `unchanged` and `clear` (`Session::value_scan`). It does not share the limits
+  of the snapshot (128 objects, 4,096 values): it visits every object that is
+  no asset, players and `UserWidget` first, and goes on with a long list or map
+  in a later frame. It records up to 200,000 matches and sends 2,000 of them.
 - A scan works 16 ms in every frame through a second loop until it is done.
   On a level with 773 actors and 3,237 components it took 0.6 s instead of
   7.8 s, when it had 4 ms every 40 ms.
+- **Process RAM** (`src/ui/ram.rs`): `bridges::process_memory` opens a second
+  `Session` with a second `SharedState` on the memory of the game, using the
+  engine of the generic mode with `Role::Beside`. It waits for the process,
+  forgets addresses, pins and locks when the process ends, and never ends the
+  game itself. Linux needs `adopt_descendants` before the launch for it. The
+  page is the one of the generic mode. In the Quick tab, entries with
+  `is_address()` belong to this state and all others to the bridge.
 - `SETTINGS` in `unreal.rs` rewrites a temporary `UE4SS-settings.ini`. Only
   the engine tick and load map hooks stay on.
 - The mailbox round trip uses stock Lua with mock UE4SS objects. A Wine test
@@ -341,6 +370,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - All others search inside the game, as millions of candidates do not fit in a
   snapshot. They keep the previous values too and send them as `previous` with
   the first 500 results (group `match`), next to `matches` and `searching`.
+  Unreal uses `value_scan` and 2,000 results instead of what follows.
   `find` with an empty value starts without a number; `filter` carries the kind
   of comparison in `kind` and a number in `value`; `clear` drops the results.
   Work is sliced to 3 to 4 ms per step.
@@ -536,8 +566,11 @@ cargo test --locked unity_mock_round_trip -- --ignored
 UNIVERSALCHEATS_GODOT=/path/to/Test.x86_64 cargo test --locked godot_round_trip -- --ignored
 # Optional WOLF RPG Editor game (Linux display, Wine or Proton; use a copy):
 UNIVERSALCHEATS_WOLF=/path/to/Game.exe cargo test --locked real_wolf_game -- --ignored
-# Synthetic Windows game with an editable score (Linux, Wine and MinGW):
-cargo test --locked wine_memory_game -- --ignored
+# Synthetic Windows games: one with an editable score, one Unreal game with a
+# Heroic runner and prefix, searched beside its bridge (Linux, Wine and MinGW):
+cargo test --locked wine_memory -- --ignored --test-threads=1
+# Lists the installed games of Heroic, without changing or starting anything:
+cargo test --locked real_library -- --ignored --nocapture
 # Optional real Unity or Unreal game (use a copy; it is closed by force):
 UNIVERSALCHEATS_GAME=/path/to/game.exe cargo test --locked real_game_smoke -- --ignored --nocapture
 # Optional RGSS bridge test (any Ruby from 1.8, once per version 1, 2 and 3):

@@ -98,13 +98,23 @@ const MAX_MATCHES: usize = 5_000_000;
 /// Largest copy of a game's memory made to search for an unknown value.
 const MAX_COPY: u64 = 1024 * 1024 * 1024;
 
-/// WOLF keeps its existing discovery rules. A generic attach requires the
-/// exact image; a new Linux launch can also hand off to a tagged game child.
+/// Which processes count as the game. A generic attach requires the exact
+/// image; a new Linux launch can also hand off to a tagged game child.
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {
-    Wolf,
+    /// As found by its executable, also in Wine.
+    Game,
     Attach,
     Launch(&'a str),
+}
+
+/// What the memory belongs to.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Role {
+    Wolf,
+    Generic,
+    /// A game that has a bridge as well, which decides when the session ends.
+    Beside,
 }
 
 #[cfg(target_os = "linux")]
@@ -162,7 +172,7 @@ pub(super) fn find(sys: &mut System, exe: &Path, scope: Scope<'_>) -> io::Result
             continue;
         }
         let image = match scope {
-            Scope::Wolf => exe.to_owned(),
+            Scope::Game => exe.to_owned(),
             Scope::Attach | Scope::Launch(_) => {
                 #[cfg(target_os = "linux")]
                 {
@@ -914,10 +924,10 @@ impl Closing {
 }
 
 /// Serves one game process until it ends or the trainer disconnects.
-pub(super) async fn run(process: Process, stream: DuplexStream, _token: &str, wolf: bool) {
+pub(super) async fn run(process: Process, stream: DuplexStream, _token: &str, role: Role) {
     let mut lines = Framed::new(stream, LinesCodec::new());
-    // WOLF preserves display-precision matching. Generic scans use exact bytes.
-    let mut engine = Engine::new(process, wolf);
+    // Generic scans use exact bytes. The others match what a game displays.
+    let mut engine = Engine::new(process, role != Role::Generic);
     #[cfg(target_os = "linux")]
     let mut runner: Option<memory::SpeedRunner> = None;
     let mut closing = Closing::default();
@@ -961,7 +971,7 @@ pub(super) async fn run(process: Process, stream: DuplexStream, _token: &str, wo
                     runner = memory::SpeedRunner::find(_token);
                     engine.speed_available = runner.is_some();
                 }
-                if wolf && ticks.is_multiple_of(LOOK)
+                if role == Role::Wolf && ticks.is_multiple_of(LOOK)
                     && closing.hung(engine.process.has_window(), Instant::now())
                 {
                     eprintln!("The game closed its window but did not exit. Ending its process.");

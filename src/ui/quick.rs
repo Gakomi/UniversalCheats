@@ -3,6 +3,7 @@
 use super::{
     bulk::Bulk,
     lock_button,
+    ram::Ram,
     rpgmaker::{lockable_variable, stat_labels},
     share::Share,
     submit, theme,
@@ -583,9 +584,14 @@ impl Quick {
         }
     }
 
+    /// Forgets the addresses of a process that has ended.
+    pub(super) fn unbind(&mut self) {
+        self.list.entries.iter_mut().for_each(QuickEntry::unbind);
+    }
+
     /// Forgets everything that belongs to the running game.
     pub(super) fn end_session(&mut self) {
-        self.list.entries.iter_mut().for_each(QuickEntry::unbind);
+        self.unbind();
         self.connected = false;
         self.editor.clear();
         self.save();
@@ -670,11 +676,14 @@ impl Quick {
         }
     }
 
-    /// Follows a row by its path from now on. Memory addresses have none.
+    /// Follows a row by its path from now on. Memory addresses have none, and
+    /// their rows no class.
     fn follow(&self, data: &UnityState, held: &mut Held, row: &UnityRow) -> Option<String> {
-        let engine = self
-            .engine
-            .filter(|e| !matches!(e, EngineKind::WolfRpg | EngineKind::GenericMemory))?;
+        let engine = self.engine.filter(|e| match e {
+            EngineKind::WolfRpg | EngineKind::GenericMemory => false,
+            EngineKind::Unreal => !row.class_name.is_empty(),
+            _ => true,
+        })?;
         if let Some(path) = self.path(data, &held.followed, row) {
             return Some(path.clone());
         }
@@ -836,6 +845,7 @@ impl Quick {
         ui: &mut Ui,
         session: Option<&Session>,
         state: &SharedState,
+        ram: &Ram,
         translator: &Translator,
         message: &mut String,
     ) {
@@ -843,6 +853,9 @@ impl Quick {
         let mut state = state.lock().unwrap();
         let state: &mut GameState = &mut state;
         let live = session.filter(|s| s.live());
+        // Addresses of an Unreal game belong to a session of their own.
+        let mut memory = ram.state.lock().unwrap();
+        let apart = |entry: &QuickEntry| engine == EngineKind::Unreal && entry.is_address();
         self.form(ui, engine, &mut state.held, session.is_some());
         if !self.note.is_empty() {
             widgets::banner(ui, &self.note);
@@ -855,29 +868,39 @@ impl Quick {
         ui.weak(match (engine, live) {
             (EngineKind::WolfRpg | EngineKind::GenericMemory, _) => "Addresses change at every start, so only names and types are saved. Scan for the value, then choose Bind… next to the result.",
             (_, None) => "Saved for this game. Values appear once it is connected, and locked ones are held again.",
+            _ if self.list.entries.iter().any(apart) => "Saved for this game, including names and locks. Addresses in Process RAM change at every start: scan for the value, then choose Bind… next to the result.",
             _ => "Saved for this game, including names and locks.",
         });
-        if live.is_some() {
+        if live.or(ram.live()).is_some() {
             let entries = &self.list.entries;
             let chosen = self
                 .bulk
                 .show(ui, &format!("{} values", entries.len()), entries.len());
             if let Some(action) = chosen {
-                let rows: Vec<_> = entries
-                    .iter()
-                    .filter_map(|e| state.current(&e.key))
-                    .collect();
-                self.bulk.apply(&action, rows, &mut state.held);
+                let rows = |state: &GameState, far: bool| -> Vec<_> {
+                    let entries = entries.iter().filter(|e| apart(e) == far);
+                    entries.filter_map(|e| state.current(&e.key)).collect()
+                };
+                let (near, far) = (rows(state, false), rows(&memory, true));
+                let lists = [(near, &mut state.held), (far, &mut memory.held)];
+                self.bulk.apply_to(&action, lists);
             }
         }
-        if !state.unity.message.is_empty() {
-            widgets::banner(ui, &state.unity.message);
+        for message in [&state.unity.message, &memory.unity.message] {
+            if !message.is_empty() {
+                widgets::banner(ui, message);
+            }
         }
         let stacked = ui.available_width() < 820.;
         let height = if stacked { 68. } else { 34. };
         let mut removed = None;
         widgets::list(ui, "quick").show_rows(ui, height, self.list.entries.len(), |ui, range| {
             for index in range {
+                let (live, state) = if apart(&self.list.entries[index]) {
+                    (ram.live().or(live), &mut *memory)
+                } else {
+                    (live, &mut *state)
+                };
                 let row = ui.push_id(index, |ui| {
                     self.row(ui, index, stacked, live, state, translator, message)
                 });
@@ -887,10 +910,15 @@ impl Quick {
             }
         });
         if let Some(index) = removed {
-            let entry = self.remove(index, &mut state.held);
+            let held = if apart(&self.list.entries[index]) {
+                &mut memory.held
+            } else {
+                &mut state.held
+            };
+            let entry = self.remove(index, held);
             // Without its row, this lock would be hard to find again.
             if matches!(entry.key, LockKey::Unity(..)) {
-                state.held.locks.remove(&entry.key);
+                held.locks.remove(&entry.key);
             }
         }
     }
@@ -1148,12 +1176,15 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
             EngineKind::RpgMaker(_),
         ) => true,
         (LockKey::Stat(_, index), EngineKind::RpgMaker(_)) => *index < 8,
-        (LockKey::Unity(action, id), EngineKind::WolfRpg | EngineKind::GenericMemory) => {
-            action == MATCH
-                && id.is_empty()
+        (
+            LockKey::Unity(action, id),
+            EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Unreal,
+        ) if action == MATCH => {
+            id.is_empty()
                 && !entry.label.is_empty()
                 && MEMORY_KINDS.iter().any(|kind| kind.0 == entry.kind)
         }
+        (LockKey::Unity(..), EngineKind::WolfRpg | EngineKind::GenericMemory) => false,
         (LockKey::Unity(action, path), _) => {
             action == PATH
                 && path.len() <= 256

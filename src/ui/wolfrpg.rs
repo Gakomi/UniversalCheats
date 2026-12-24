@@ -37,6 +37,14 @@ impl Inspector {
         }
     }
 
+    /// Starts with a search for all common types.
+    pub(super) fn any_type() -> Self {
+        Self {
+            kind: KINDS.len(),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn tabs(&mut self, ui: &mut Ui, quick: &mut Quick) {
         quick::tab(ui, quick, &mut self.tab, Tab::Search, "Search by Value");
         if !self.database.is_empty() {
@@ -54,6 +62,7 @@ impl Inspector {
         state: &SharedState,
         translator: &Translator,
         message: &mut String,
+        mode: impl FnOnce(&mut Ui),
     ) {
         let mut state = state.lock().unwrap();
         if self.tab == Tab::Labels {
@@ -89,6 +98,7 @@ impl Inspector {
         );
         let (kind, title, _) = KINDS.get(self.kind).copied().unwrap_or(all);
         let types = |ui: &mut Ui| {
+            mode(ui);
             egui::ComboBox::from_id_salt("wolf-kind")
                 .selected_text(title)
                 .width(180.)

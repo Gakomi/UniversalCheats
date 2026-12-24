@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     detector::{Engine, UnityBackend},
+    launchers::App,
     state::{Actor, Named, UnityRow},
 };
 
@@ -77,8 +78,17 @@ fn deck_launcher_and_settings_fit() {
     trainer.install_style(&ctx);
     trainer.show_settings = true;
     trainer.scanning = None;
+    trainer.library = App::samples(&"A very long name that does not fit ".repeat(5));
     let texts = deck_frame(&ctx, &mut trainer, None);
     assert!(trainer.compact);
+    let badges: &[&str] = if cfg!(target_os = "linux") {
+        &["Steam", "Epic Games", "Heroic"]
+    } else {
+        &["Steam", "Epic Games"]
+    };
+    for badge in badges {
+        assert!(texts.iter().any(|(text, _)| text == badge), "no {badge}");
+    }
     assert!(texts.iter().any(|(text, _)| text.contains("Speed Toggle")));
     assert!(
         texts
@@ -124,7 +134,7 @@ fn deck_game_panels_fit() {
         (
             EngineKind::Unreal,
             Scripts::Unreal,
-            &["Speed & TimeScale", "Globals"],
+            &["Speed & TimeScale", "Globals", "Search by Value"],
         ),
         (
             EngineKind::Godot {
@@ -372,6 +382,9 @@ fn demo(engine: EngineKind, title: &str, scripts: Scripts) -> Trainer {
     trainer.quick = Quick::new(&game, title.into());
     trainer.game = Some(game);
     trainer.session = Some(Session::test());
+    if engine == EngineKind::Unreal {
+        trainer.ram = ram::Ram::test();
+    }
     let mut state = trainer.state.lock().unwrap();
     state.gold = 48_250;
     for (id, name, level) in [(1, "Reid", 24), (2, "Priscilla", 22), (3, "Gale", 23)] {
@@ -531,6 +544,64 @@ const GODOT: EngineKind = EngineKind::Godot {
     csharp: false,
 };
 
+const RAM: &str = "Process RAM (Deep Scan)";
+
+/// The properties and the memory of an Unreal game are searched, pinned and
+/// locked apart from each other, and share the Quick tab.
+#[test]
+fn unreal_games_have_two_searches() {
+    let ctx = egui::Context::default();
+    let mut trainer = demo(EngineKind::Unreal, "Star Voyage", Scripts::Unreal);
+    trainer.install_style(&ctx);
+    let click = |trainer: &mut Trainer, title: &str| {
+        let texts = deck_frame(&ctx, trainer, None);
+        let place = texts
+            .iter()
+            .find(|(text, _)| text == title)
+            .or_else(|| texts.iter().find(|(text, _)| text.starts_with(title)));
+        let place = place.unwrap_or_else(|| panic!("no {title} in {texts:?}")).1;
+        let texts = deck_frame(&ctx, trainer, Some(place.center()));
+        texts.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+    };
+    let has = |texts: &[String], text: &str| texts.iter().any(|t| t.contains(text));
+    let texts = click(&mut trainer, "Search by Value");
+    assert!(has(&texts, "PlayerStats · Player #1 · gold") && !has(&texts, "7FF61234ABC0"));
+    click(&mut trainer, "☆");
+    click(&mut trainer, "🔒");
+    let texts = click(&mut trainer, RAM);
+    assert!(has(&texts, "7FF61234ABC0") && !has(&texts, "PlayerStats · "));
+    assert!(has(&texts, "All (i32 + i64 + f32 + f64)"));
+    click(&mut trainer, "☆");
+    let texts = click(&mut trainer, "🔒");
+    assert!(has(&texts, "Unlock All (2)"));
+    assert_eq!(trainer.state.lock().unwrap().held.locks.len(), 1);
+    {
+        let held = &trainer.ram.state.lock().unwrap().held;
+        assert_eq!((held.locks.len(), held.outbox.len()), (1, 1));
+        assert!(held.followed.is_empty());
+    }
+    // One entry by name and one by address, which the end of the process frees.
+    let texts = click(&mut trainer, "★ Quick (2)");
+    assert!(has(&texts, "PlayerStats.gold") && has(&texts, "7FF61234ABC0 · i32"));
+    assert!(has(&texts, "Unbind"));
+    let texts = click(&mut trainer, "🔓 Unlock All (2)");
+    assert!(!has(&texts, "Unlock All ("));
+    trainer.ram.close();
+    trainer.quick.unbind();
+    let texts = click(&mut trainer, "★ Quick (2)");
+    assert!(has(&texts, "Saved name") && has(&texts, "Not bound yet"));
+
+    // Without the bridge, the memory can still be chosen.
+    let mut trainer = demo(EngineKind::Unreal, "Star Voyage", Scripts::Unreal);
+    trainer.session = Some(Session::waiting());
+    let texts = click(&mut trainer, "Search by Value");
+    assert!(has(&texts, "Connect to an Unreal game"));
+    assert!(has(&click(&mut trainer, RAM), "7FF61234ABC0"));
+    trainer.disconnect();
+    let texts = click(&mut trainer, "Search by Value");
+    assert!(!has(&texts, RAM) && !has(&texts, "7FF61234ABC0"));
+}
+
 /// A name, the game, and what to click to get there.
 type Screen = (&'static str, EngineKind, Scripts, &'static [&'static str]);
 
@@ -566,6 +637,18 @@ fn screens() -> Vec<Screen> {
         ),
         ("unity-scan", unity, Scripts::Unity, &["Search by Value"]),
         ("unity-speed", unity, Scripts::Unity, &["Speed & TimeScale"]),
+        (
+            "unreal-scan",
+            EngineKind::Unreal,
+            Scripts::Unreal,
+            &["Search by Value"],
+        ),
+        (
+            "unreal-ram",
+            EngineKind::Unreal,
+            Scripts::Unreal,
+            &["Search by Value", RAM, "☆"],
+        ),
         ("godot", godot, Scripts::Godot, &["Autoloads & Globals"]),
         (
             "memory",
@@ -598,8 +681,8 @@ fn screens() -> Vec<Screen> {
 fn everything_fits_above_a_game() {
     let mut wide = Vec::new();
     for (name, engine, scripts, clicks) in screens() {
-        // Android has other settings.
-        if name == "settings" {
+        // Android has other settings, and no access to the memory of a game.
+        if ["settings", "unreal-ram"].contains(&name) {
             continue;
         }
         for size in [[340., 480.], [370., 685.], [480., 324.], [685., 370.]] {
@@ -646,6 +729,7 @@ fn draw_screens() {
             trainer.install_style(&ctx);
             if matches!(clicks, [] | ["Settings"]) {
                 trainer.session = None;
+                trainer.library = App::samples("Star Voyage");
                 trainer.recent.games = [
                     (mv, "Star Voyage", 2.),
                     (EngineKind::RenPy, "Summer Letters", 1.),

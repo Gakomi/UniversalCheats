@@ -16,6 +16,7 @@ mod launcher;
 #[cfg(target_os = "android")]
 mod native;
 mod quick;
+mod ram;
 mod renpy;
 mod rpgmaker;
 mod scan;
@@ -119,9 +120,9 @@ pub struct Trainer {
     #[cfg(target_os = "android")]
     minimizing: bool,
     #[cfg(not(target_os = "android"))]
-    steam: Vec<crate::steam::App>,
+    library: Vec<crate::launchers::App>,
     #[cfg(not(target_os = "android"))]
-    scanning: Option<std::sync::mpsc::Receiver<Vec<crate::steam::App>>>,
+    scanning: Option<std::sync::mpsc::Receiver<Vec<crate::launchers::App>>>,
     #[cfg(not(target_os = "android"))]
     overlay: crate::overlay::Overlay,
     #[cfg(not(target_os = "android"))]
@@ -146,6 +147,7 @@ pub struct Trainer {
     renpy: renpy::Inspector,
     unity: unity::Inspector,
     wolf: wolfrpg::Inspector,
+    ram: ram::Ram,
     message: String,
     /// A copy of the game is running that we have no access to.
     #[cfg(target_os = "linux")]
@@ -194,7 +196,7 @@ impl Trainer {
             #[cfg(target_os = "android")]
             minimizing: false,
             #[cfg(not(target_os = "android"))]
-            steam: Vec::new(),
+            library: Vec::new(),
             #[cfg(not(target_os = "android"))]
             scanning: wrapped
                 .as_ref()
@@ -226,6 +228,7 @@ impl Trainer {
             renpy: Default::default(),
             unity: Default::default(),
             wolf: Default::default(),
+            ram: Default::default(),
             message: String::new(),
             #[cfg(target_os = "linux")]
             stray: false,
@@ -307,6 +310,7 @@ impl Trainer {
             self.message
                 .push_str(&format!("\n{}", session.launch_details));
         }
+        self.ram.close();
         self.maker.end_session();
         self.quick.end_session();
         *self.state.lock().unwrap() = Default::default();
@@ -349,9 +353,14 @@ impl Trainer {
         let quick = &mut self.quick;
         let (state, translator, message) = (&self.state, &self.translator, &mut self.message);
         if quick.open {
-            return quick.show(ui, session, state, translator, message);
+            return quick.show(ui, session, state, &self.ram, translator, message);
         }
         let bar = &mut self.search;
+        // Only a game that was started from here lets us read its memory.
+        let has_ram = engine == EngineKind::Unreal && session.is_some();
+        if has_ram && self.ram.on && self.unity.searching() {
+            return self.ram.show(ui, game, bar, quick, translator, message);
+        }
         match engine {
             EngineKind::RpgMaker(_) => self
                 .maker
@@ -359,12 +368,16 @@ impl Trainer {
             EngineKind::RenPy => self
                 .renpy
                 .show(ui, bar, quick, session, state, translator, message),
-            EngineKind::WolfRpg | EngineKind::GenericMemory => self
-                .wolf
-                .show(ui, bar, quick, session, state, translator, message),
-            _ => self
-                .unity
-                .show(ui, engine, bar, quick, session, state, translator, message),
+            EngineKind::WolfRpg | EngineKind::GenericMemory => {
+                self.wolf
+                    .show(ui, bar, quick, session, state, translator, message, |_| ())
+            }
+            _ => {
+                let ram = has_ram.then_some(&mut self.ram.on);
+                self.unity.show(
+                    ui, engine, bar, quick, session, state, translator, message, ram,
+                )
+            }
         }
     }
 }
@@ -474,16 +487,18 @@ impl Trainer {
             self.connection(ui);
             {
                 let locks = &mut self.state.lock().unwrap().held.locks;
-                if !locks.is_empty()
+                let memory = &mut self.ram.state.lock().unwrap().held.locks;
+                let count = locks.len() + memory.len();
+                if count > 0
                     && ui
                         .button(
-                            RichText::new(format!("🔓 Unlock All ({})", locks.len()))
-                                .color(theme::AMBER),
+                            RichText::new(format!("🔓 Unlock All ({count})")).color(theme::AMBER),
                         )
                         .on_hover_text("Let the game change every locked value again")
                         .clicked()
                 {
                     locks.clear();
+                    memory.clear();
                 }
             }
             #[cfg(target_os = "android")]
@@ -613,17 +628,18 @@ impl Trainer {
         if let Some(rx) = &self.scanning {
             match rx.try_recv() {
                 Ok(apps) => {
-                    self.steam = apps;
+                    self.library = apps;
                     // Refresh must never replace a direct runner with Steam.
-                    self.options.steam_id = self.options.steam_id.filter(|id| {
-                        self.steam.iter().any(|a| {
-                            a.id == *id && self.game.as_ref().is_some_and(|g| g.root == a.root)
-                        })
-                    });
+                    let app = self
+                        .game
+                        .as_ref()
+                        .and_then(|g| self.library.iter().find(|app| app.root == g.root));
+                    let steam = app.and_then(crate::launchers::App::steam_id);
+                    self.options.steam_id = self.options.steam_id.filter(|id| Some(*id) == steam);
                     self.scanning = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.message = "Steam scan failed".into();
+                    self.message = "The search for installed games failed.".into();
                     self.scanning = None;
                 }
                 Err(_) => {}
@@ -642,6 +658,7 @@ impl Trainer {
             self.disconnect();
         }
         self.quick.sync(self.session.as_ref(), &self.state);
+        self.ram.sync(&mut self.quick);
         self.quick.save_when_due(ctx);
         if let Some(speed) = self.state.lock().unwrap().held.chosen_speed.take() {
             self.recent.set_speed(&self.selection, speed);

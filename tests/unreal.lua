@@ -53,8 +53,7 @@ local function value(struct, fields)
 end
 
 local grown = false
-local function list(...)
-    local items = {...}
+local function listOf(items)
     local function reach(i)
         if i < 1 then error("TArray index out of range.") end
         while #items < i do grown = true; items[#items+1] = 0 end
@@ -69,6 +68,7 @@ local function list(...)
         __newindex=function(_, i, new) reach(i); items[i] = new end,
     })
 end
+local function list(...) return listOf({...}) end
 
 -- `entries` are {key, value}. `enum` is {property name, names of the numbers}.
 local function map(entries, enum)
@@ -116,6 +116,7 @@ if arg[3] == "containers" then
     local Amount = class("CurrencyInfo", class("CurrencyBase", nil, {{"Amount", "IntProperty"}}), {{"Id", "IntProperty"}})
     local Deep = class("Deep", nil, {{"Karma_5_0123456789ABCDEF0123456789ABCDEF", "IntProperty"}})
     local Wallet = class("Wallet", nil, {{"Inner", "StructProperty", Deep}, {"History", "ArrayProperty", "IntProperty"}})
+    local Shop = class("Shop", nil, {{"Prices", "ArrayProperty", "IntProperty"}})
     local function amount(id, n) return value(Amount, {Id=id, Amount=n}) end
     local text = {type=function() return "FString" end, ToString=function() return "a/b.\"c\"" end}
 
@@ -126,10 +127,22 @@ if arg[3] == "containers" then
         {"CurrencyMap", "MapProperty"}, {"Stock", "MapProperty"}, {"ByType", "MapProperty"},
         {"Texts", "MapProperty"}, {"Names", "MapProperty"}, {"Wallet", "StructProperty", Wallet},
         {"Manager", "ObjectProperty"},
+        -- Only a search reads as much as this.
+        {"Huge", "ArrayProperty", "IntProperty"}, {"Shops", "ArrayProperty", Shop}, {"Rates", "MapProperty"},
+        {"Outer", "StructProperty", class("Outer", nil, {{"A", "StructProperty", class("A", nil,
+            {{"B", "StructProperty", class("B", nil, {{"C", "StructProperty", Deep}})}})}})},
     })
     local deep = value(Deep, {["Karma_5_0123456789ABCDEF0123456789ABCDEF"]=720})
     local many = {}
     for i = 1, 300 do many[i] = i == 257 and 720 or i end
+    local huge, shops, rates = {}, {}, {}
+    for i = 1, 200000 do huge[i] = 5 end
+    huge[199999] = 720
+    local full, same = {}, {}
+    for i = 1, 100 do full[i], same[i] = 5, i == 78 and 720 or 5 end
+    for i = 1, 2000 do shops[i] = value(Shop, {Prices=listOf(i == 1501 and same or full)}) end
+    for i = 1, 3000 do rates[i] = {name("Rate" .. i), i == 2500 and 720 or 5} end
+    local deepest = {["Karma_5_0123456789ABCDEF0123456789ABCDEF"]=720}
     local instance = object(Instance, "DsGameInstance_1", {
         CurrencyArray=list(amount(1, 5), amount(2, 720)), Slots=list(table.unpack(many)),
         CurrencyMap=map{{name("Gold"), 5}, {name("Karma"), 720}},
@@ -137,7 +150,9 @@ if arg[3] == "containers" then
         ByType=map({{0, 5}, {1, 720}}, {"ByType", {["ECurrency::Gold"]=0, ["ECurrency::Karma"]=1}}),
         Texts=map{{text, 720.0}}, Names=map{{1, name("not a number")}},
         Wallet=value(Wallet, {Inner=deep, History=list()}), Manager=manager,
+        Huge=listOf(huge), Shops=listOf(shops), Rates=map(rates), Outer={A={B={C=deepest}}},
     })
+    object(class("DsHud", engine("UserWidget"), {{"Shown", "IntProperty"}}), "DsHud_1", {Shown=720})
     local Shared = engine("GameInstanceSubsystem", Subsystem)
     local karma = object(class("DsKarmaSubsystem", Shared, {{"Karma", "Int64Property"}}), "DsKarmaSubsystem_1", {Karma=720})
     -- Neither content nor lists of the engine are searched.
@@ -217,13 +232,15 @@ function LoopInGameThreadWithDelay(delay, f) loops[#loops+1] = {delay=delay, run
 function CancelDelayedAction(handle) assert(loops[handle].run); loops[handle].run = nil end
 
 dofile(arg[1])
-local start, frame = os.time(), 0
+local start, frame, slowest = os.time(), 0, 0
 while loops[1].run do
     frame = frame + 1
     for i = 1, #loops do
         local loop = loops[i]
         if loop.run and frame % (loop.delay // 10 + 1) == 0 then
+            local before = os.clock()
             loop.run()
+            slowest = math.max(slowest, os.clock() - before)
             if i == 1 then held() end
         end
     end
@@ -231,5 +248,6 @@ while loops[1].run do
     os.execute("sleep 0.008")
 end
 finish()
+io.stderr:write(("Longest pause of the game: %.0f ms\n"):format(slowest * 1000))
 assert(world.TimeDilation == 1)
 assert(io.open(arg[2], "w")):close()

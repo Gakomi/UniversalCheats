@@ -5,6 +5,8 @@ use super::{
     Trainer, rpgmaker, theme, unity,
     widgets::{self, banner, chip},
 };
+#[cfg(not(target_os = "android"))]
+use crate::launchers::App;
 use crate::{
     bridges,
     config::Recent,
@@ -57,12 +59,15 @@ enum Choice {
 }
 
 impl Trainer {
-    /// The installed app at this place, if Steam knows one.
+    /// The installed game at this place, if a launcher knows one.
+    #[cfg(not(target_os = "android"))]
+    fn installed(&self, game: &Game) -> Option<&App> {
+        self.library.iter().find(|app| app.root == game.root)
+    }
+
     #[cfg(not(target_os = "android"))]
     fn title(&self, game: &Game) -> String {
-        self.steam
-            .iter()
-            .find(|app| app.root == game.root)
+        self.installed(game)
             .map_or_else(|| title(game), |app| app.title.clone())
     }
 
@@ -79,6 +84,7 @@ impl Trainer {
         self.renpy = Default::default();
         self.unity = unity::Inspector::default();
         self.wolf = super::wolfrpg::Inspector::new(game);
+        self.ram = super::ram::Ram::new();
     }
 
     /// A session has just started. Remembers the game and gives it the saved
@@ -94,6 +100,10 @@ impl Trainer {
             steam_id: self.options.steam_id,
             #[cfg(target_os = "android")]
             steam_id: None,
+            #[cfg(not(target_os = "android"))]
+            epic: self.options.epic.clone(),
+            #[cfg(target_os = "android")]
+            epic: None,
             speed: 1.,
             #[cfg(target_os = "linux")]
             runner: self.options.runner.clone(),
@@ -148,18 +158,35 @@ impl Trainer {
 
     pub(super) fn select(&mut self, path: Option<PathBuf>) {
         let Some(path) = path else { return };
+        #[cfg(not(target_os = "android"))]
+        {
+            self.options.steam_id = None;
+            self.options.epic = None;
+        }
         match detector::detect(&path) {
-            Ok(game) => {
+            #[cfg_attr(target_os = "android", allow(unused_mut))]
+            Ok(mut game) => {
+                #[cfg(target_os = "linux")]
+                let same = self.game.as_ref().is_some_and(|g| g.root == game.root);
+                #[cfg(target_os = "linux")]
+                if !same {
+                    // The prefix and options of one game are wrong for another.
+                    self.options.runner = Default::default();
+                    self.options.text.clear();
+                }
                 #[cfg(not(target_os = "android"))]
-                {
+                if let Some(app) = self.library.iter().find(|app| app.root == game.root) {
                     let folder = path.is_dir()
                         && !matches!(game.engine, EngineKind::Unity(_) | EngineKind::Unreal)
                         && !needs_wrapper(&game.scripts);
-                    self.options.steam_id = self
-                        .steam
-                        .iter()
-                        .find(|app| folder && app.root == game.root)
-                        .map(|app| app.id);
+                    self.options.steam_id = app.steam_id().filter(|_| folder);
+                    // Launchers know the whole game, of which this can be a part.
+                    game.has_anticheat |= app.has_anticheat;
+                    #[cfg(target_os = "linux")]
+                    if let Some(entry) = app.heroic().filter(|_| !same) {
+                        let windows = matches!(game.runtime(), Some(Runtime::WineOrProton { .. }));
+                        (self.options.runner, self.options.text) = entry.launch(windows);
+                    }
                 }
                 let title = self.title(&game);
                 self.show_game(&game, title);
@@ -172,6 +199,11 @@ impl Trainer {
                 #[cfg(target_os = "linux")]
                 {
                     self.protons = bridges::proton_scripts(&game);
+                    if let bridges::Runner::Proton(script) = &self.options.runner
+                        && !self.protons.contains(script)
+                    {
+                        self.protons.push(script.clone());
+                    }
                 }
                 #[cfg(target_os = "android")]
                 if let Some(exe) = &game.executable {
@@ -183,10 +215,6 @@ impl Trainer {
                 *self.state.lock().unwrap() = Default::default();
             }
             Err(error) => {
-                #[cfg(not(target_os = "android"))]
-                {
-                    self.options.steam_id = None;
-                }
                 self.game = None;
                 self.quick = Default::default();
                 self.message = error;
@@ -277,19 +305,19 @@ impl Trainer {
         #[cfg(not(target_os = "android"))]
         {
             self.options.steam_id = recent.steam_id;
+            self.options.epic = recent.epic;
         }
+        // Without its runner, keep the one that Heroic names or choose another.
         #[cfg(target_os = "linux")]
         {
-            if let bridges::Runner::Proton(script) = &recent.runner
-                && !self.protons.contains(script)
-                && script.is_file()
-            {
-                self.protons.push(script.clone());
+            if recent.runner.exists() {
+                if let bridges::Runner::Proton(script) = &recent.runner
+                    && !self.protons.contains(script)
+                {
+                    self.protons.push(script.clone());
+                }
+                self.options.runner = recent.runner;
             }
-            self.options.runner = match recent.runner {
-                bridges::Runner::Proton(script) if !script.is_file() => bridges::Runner::Auto,
-                runner => runner,
-            };
             self.options.text = recent.options;
         }
         if launch && self.launchable() && self.ready() {
@@ -364,56 +392,38 @@ impl Trainer {
         if self.session.is_none() {
             let mut selected = None;
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Detected Steam Games");
+                ui.strong("Installed Games");
+                ui.weak(if cfg!(windows) {
+                    "Steam · Epic Games"
+                } else {
+                    "Steam · Heroic (Epic, GOG, Amazon)"
+                });
                 if self.scanning.is_some() {
                     ui.spinner();
                 } else if ui.button("Refresh").clicked() {
                     self.scanning = Some(scan());
                 }
-                if self.steam.is_empty() && self.scanning.is_none() {
+                if self.library.is_empty() && self.scanning.is_none() {
                     ui.weak("No games found");
                 }
             });
-            if !self.steam.is_empty() {
+            if !self.library.is_empty() {
                 egui::ScrollArea::vertical()
-                    .id_salt("steam")
+                    .id_salt("library")
                     .max_height(132.)
                     .show(ui, |ui| {
-                        for app in &self.steam {
+                        for app in &self.library {
                             let current = self.game.as_ref().is_some_and(|g| g.root == app.root);
-                            if ui.push_id(app.id, |ui| steam_row(ui, app, current)).inner {
-                                selected = Some(app.root.clone());
+                            let row = ui.push_id(&app.root, |ui| library_row(ui, app, current));
+                            if row.inner {
+                                selected = Some(app.path.clone());
                             }
                         }
                     });
             }
             // A finished download launches the game it was started for.
             self.select(selected.filter(|_| self.download.is_none()));
-            if let Some(app) = self.steam.iter().find(|a| {
-                self.game.as_ref().is_some_and(|g| {
-                    g.root == a.root
-                        && !g.has_anticheat
-                        && !needs_wrapper(&g.scripts)
-                        && !matches!(
-                            g.scripts,
-                            Scripts::Unavailable | Scripts::Unity | Scripts::Unreal
-                        )
-                })
-            }) {
-                let mut enabled = self.options.steam_id.is_some();
-                if ui
-                    .checkbox(&mut enabled, "Launch via Steam for Achievements")
-                    .changed()
-                {
-                    self.options.steam_id = enabled.then_some(app.id);
-                }
-                if enabled {
-                    ui.small(format!(
-                        "{} · AppID {} · Uses Steam’s compatibility and launch options",
-                        app.title, app.id
-                    ));
-                }
-            }
+            self.launcher_choice(ui);
         }
         ui.horizontal_wrapped(|ui| {
             let idle = self.session.is_none() && self.download.is_none();
@@ -434,6 +444,48 @@ impl Trainer {
                 self.select(rfd::FileDialog::new().pick_folder());
             }
         });
+    }
+
+    /// Lets the launcher which owns the selected game start it.
+    #[cfg(not(target_os = "android"))]
+    fn launcher_choice(&mut self, ui: &mut Ui) {
+        let Some(game) = &self.game else { return };
+        if game.has_anticheat || game.scripts == Scripts::Unavailable {
+            return;
+        }
+        let Some(app) = self.library.iter().find(|app| app.root == game.root) else {
+            return;
+        };
+        // These need our environment, which Steam does not pass on.
+        let direct = needs_wrapper(&game.scripts)
+            || matches!(game.scripts, Scripts::Unity | Scripts::Unreal);
+        if let Some(id) = app.steam_id().filter(|_| !direct) {
+            let mut enabled = self.options.steam_id.is_some();
+            if ui
+                .checkbox(&mut enabled, "Launch via Steam for Achievements")
+                .changed()
+            {
+                self.options.steam_id = enabled.then_some(id);
+            }
+            if enabled {
+                ui.small(format!(
+                    "{} · AppID {id} · Uses Steam’s compatibility and launch options",
+                    app.title
+                ));
+            }
+        } else if let Some(url) = app.epic_url() {
+            let mut enabled = self.options.epic.is_some();
+            if ui
+                .checkbox(&mut enabled, "Launch via Epic Games")
+                .on_hover_text("For games that close at once or ask for the Epic Games Launcher. It gives them their login ticket.")
+                .changed()
+            {
+                self.options.epic = enabled.then(|| url.to_owned());
+            }
+            if enabled {
+                ui.small("The Epic Games Launcher starts the game. The bridge waits for it and is removed when the game closes.");
+            }
+        }
     }
 
     /// Whether the selected game can be started from here.
@@ -652,6 +704,16 @@ impl Trainer {
             if self.options.steam_id.is_none() {
                 linux_options(ui, game, &mut self.options, &mut self.protons);
             }
+            #[cfg(target_os = "linux")]
+            let heroic = {
+                let entry = self.installed(game).and_then(App::heroic);
+                if let Some(entry) = entry {
+                    heroic_wrapper(ui, entry);
+                }
+                entry.is_some()
+            };
+            #[cfg(windows)]
+            let heroic = false;
             match &game.scripts {
                 Scripts::Unavailable => (),
                 Scripts::Godot => {
@@ -674,14 +736,16 @@ impl Trainer {
                         ui.label("Uses the installed BepInEx · Only our temporary plugin is added and removed");
                     }
                     #[cfg(not(target_os = "android"))]
-                    if self.unity.problem.is_none() {
+                    if self.unity.problem.is_none() && !heroic {
                         copy_launch_option(ui);
                     }
                 }
                 Scripts::Memory => {
                     ui.label("Reads and edits values in the running game's memory. No game files are added or changed.");
                     #[cfg(not(target_os = "android"))]
-                    copy_launch_option(ui);
+                    if !heroic {
+                        copy_launch_option(ui);
+                    }
                 }
                 Scripts::RenPy(dir) => {
                     metadata(ui, "Ren'Py scripts", dir.display());
@@ -771,7 +835,7 @@ impl Trainer {
 
 /// Returns whether this game was chosen.
 #[cfg(not(target_os = "android"))]
-fn steam_row(ui: &mut Ui, app: &crate::steam::App, current: bool) -> bool {
+fn library_row(ui: &mut Ui, app: &App, current: bool) -> bool {
     let size = egui::vec2(ui.available_width(), 26.);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hot = response.hovered() || response.has_focus();
@@ -783,12 +847,17 @@ fn steam_row(ui: &mut Ui, app: &crate::steam::App, current: bool) -> bool {
     let inner = rect.shrink2(egui::vec2(6., 0.));
     let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(layout));
     ui.style_mut().interaction.selectable_labels = false;
+    let color = match app.badge() {
+        "Epic Games" => theme::BRIGHT,
+        "Heroic" => theme::VIOLET,
+        _ => theme::CYAN,
+    };
+    widgets::pill(&mut ui, app.badge(), color);
     widgets::engine_pill(&mut ui, app.engine);
     if app.has_anticheat {
         widgets::pill(&mut ui, "Blocked: anti-cheat", theme::ROSE);
     }
-    let text = format!("{}  ·  {}", app.title, app.id);
-    ui.add(egui::Label::new(text).truncate());
+    ui.add(egui::Label::new(app.label()).truncate());
     response.clicked()
 }
 
@@ -879,6 +948,37 @@ fn copy_launch_option(ui: &mut Ui) {
     }
 }
 
+/// How to connect a game that Heroic starts itself.
+#[cfg(target_os = "linux")]
+fn heroic_wrapper(ui: &mut Ui, entry: &crate::launchers::heroic::Entry) {
+    let Ok(program) = std::env::current_exe() else {
+        return;
+    };
+    ui.weak("Uses the runner, prefix and environment from Heroic's settings for this game.");
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("Copy Heroic wrapper")
+            .on_hover_text("For games that need their store login. In Heroic open the game's Settings → Advanced → Wrapper command, paste this as the wrapper and enter --wrap as its arguments. Then start the game from Heroic.")
+            .clicked()
+        {
+            ui.ctx().copy_text(program.display().to_string());
+        }
+        ui.weak("Wrapper arguments: --wrap");
+    });
+    if entry.is_flatpak() {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Copy Flatpak permission").clicked() {
+                let folder = program.parent().unwrap_or(&program);
+                ui.ctx().copy_text(format!(
+                    "flatpak override --user --filesystem=\"{}\" com.heroicgameslauncher.hgl",
+                    folder.display()
+                ));
+            }
+            ui.weak("The wrapper needs this once, as Heroic's Flatpak cannot see UniversalCheats.");
+        });
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn linux_options(
     ui: &mut Ui,
@@ -897,6 +997,10 @@ fn linux_options(
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut options.runner, Runner::Auto, "Automatic");
                     ui.selectable_value(&mut options.runner, Runner::Wine, "Wine");
+                    if let custom @ Runner::Custom(_) = options.runner.clone() {
+                        let label = custom.label();
+                        ui.selectable_value(&mut options.runner, custom, label);
+                    }
                     for script in protons.iter() {
                         let runner = Runner::Proton(script.clone());
                         let label = runner.label();
@@ -940,10 +1044,10 @@ fn linux_options(
 }
 
 #[cfg(not(target_os = "android"))]
-pub(super) fn scan() -> std::sync::mpsc::Receiver<Vec<crate::steam::App>> {
+pub(super) fn scan() -> std::sync::mpsc::Receiver<Vec<App>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(crate::steam::scan());
+        let _ = tx.send(crate::launchers::scan());
     });
     rx
 }

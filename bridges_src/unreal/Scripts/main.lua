@@ -53,12 +53,16 @@ local RANGES = {
 }
 -- Classes searched by value. Plain objects of the game's own classes, such as
 -- managers, are added to them by `ownClass`.
-local SEARCHED = {"GameInstance", "Actor", "ActorComponent", "Subsystem", "SaveGame",
-    "UserWidget", "AttributeSet"}
-local MAX_OBJECTS, MAX_ROWS, MAX_FOUND, MAX_UNKNOWN, SHOWN = 128, 4096, 50000, 200000, 500
--- Structs are opened this many levels deep. Limits of one list, one map and
--- all lists and maps of an object.
-local DEPTH, LIST, MAP, ROOM = 3, 256, 1024, 4096
+local SEARCHED = {"GameInstance", "Subsystem", "UserWidget", "AttributeSet", "SaveGame",
+    "Actor", "ActorComponent"}
+-- Of all actors, these come first in the results.
+local PLAYERS = {"PlayerState", "PlayerController", "GameStateBase", "Pawn"}
+-- The lists of the tabs stop at MAX_ROWS. A search looks at everything, records
+-- up to MAX_FOUND matches and sends the first SHOWN.
+local MAX_OBJECTS, MAX_ROWS, MAX_FOUND, SHOWN = 128, 4096, 200000, 2000
+-- Structs are opened this many levels deep. The tabs leave out the last two and
+-- read this much of one list, one map and all lists and maps of an object.
+local DEPTH, LIST, MAP, ROOM = 5, 256, 1024, 4096
 local BUDGET = 0.016 -- Seconds of search work per frame
 local GONE = "This entry no longer exists. Scan again."
 
@@ -268,25 +272,33 @@ local function labelOf(key, box)
     return '["' .. text .. '"]'
 end
 
-local room = 0 -- Entries which may still be read of the current object
+-- What to read of the current object: `room` is the number of entries left, and
+-- `lowest` the last level of structs. A search has `defer(item, up, first)` to go
+-- on with a long list or map in another frame.
+local limits = {room=0, lowest=0}
+local started = 0 -- When the work of this frame began
+local function late() return os.clock() - started > BUDGET end
 
+-- Up to `limit` entries of a map, and the number of the next one if there is one.
 -- The callback of `ForEach` must return true or nothing: UE4SS breaks on false.
-local function entriesOf(map, box)
-    local list, limit = {}, math.min(MAP, room)
+local function entriesOf(map, box, first, limit)
+    local list, at, more = {}, 0, nil
     if limit < 1 or #map == 0 then return list end
     map:ForEach(function(key, value)
+        at = at + 1
+        if at < first then return end
+        if #list >= limit then more = at; return true end
         value = value:get()
         local what = type(value)
         local struct = what ~= "number" and what ~= "boolean"
         if struct and (box.left < 0 or value:type() ~= "UScriptStruct") then return true end
         local known, label, raw = pcall(labelOf, key, box)
         if not known then return true end
-        list[#list+1] = {label=label, raw=raw, value=value, struct=struct}
+        list[#list+1] = {label=label, raw=raw, value=value, struct=struct, at=at}
         -- Every read of an enum lists all its names again.
-        if box.names then limit = math.min(limit, 20000 // box.names) end
-        if #list >= limit then return true end
+        if box.names then limit = math.min(limit, 1 + 20000 // box.names) end
     end)
-    return list
+    return list, more
 end
 
 local function kindOf(value)
@@ -302,19 +314,23 @@ end
 
 -- Calls visit(kind, value, item, up) for all values of an object or struct.
 local walk
-local function walkBox(box, item, visit, up)
-    local here = {item=item, up=up}
+local function walkBox(box, item, visit, up, first)
+    local here, defer = {item=item, up=up}, limits.defer
+    first = first or 1
     if item.box == "list" then
-        for i = 1, math.min(#box, LIST, room) do
-            room = room - 1
+        for i = first, defer and #box or math.min(#box, LIST, limits.room) do
+            if defer and i > first and (item.fields or i % 16 == 0) and late() then return defer(item, up, i) end
+            limits.room = limits.room - 1
             here.key, here.kind = i - 1, item.element
             if item.element then visit(item.element, box[i], nil, here)
             else walk(box[i], item.fields, visit, here) end
         end
         return
     end
-    for _, entry in ipairs(entriesOf(box, item)) do
-        room = room - 1
+    local entries, more = entriesOf(box, item, first, math.min(MAP, limits.room))
+    for i, entry in ipairs(entries) do
+        if defer and i > 1 and late() then return defer(item, up, entry.at) end
+        limits.room = limits.room - 1
         here.key, here.raw = entry.label, entry.raw
         if entry.struct then
             here.kind = nil
@@ -324,6 +340,7 @@ local function walkBox(box, item, visit, up)
             visit(here.kind, entry.value, nil, here)
         end
     end
+    if more and defer then defer(item, up, more) end
 end
 
 function walk(base, list, visit, up)
@@ -333,11 +350,11 @@ function walk(base, list, visit, up)
             from = item.from
             ok, holder = pcall(inside, base, from)
         end
-        if ok then
+        if ok and item.left >= limits.lowest then
             local known, value = pcall(get, holder, item.key)
             if not known then value = nil end
             if item.kind and value ~= nil then visit(item.kind, value, item, up)
-            elseif value and room > 0 then pcall(walkBox, value, item, visit, up) end
+            elseif value and limits.room > 0 then pcall(walkBox, value, item, visit, up) end
         end
     end
 end
@@ -356,7 +373,11 @@ local function entryOf(map, node)
             known[label] = value
             if not memo and label == node.label then return true end
         end)
-        if memo then memo[map] = known end
+        if memo then
+            memo[map] = known
+            -- Opening a large map must not use up the frame before anything is read.
+            if not memo.opened then memo.opened, started = true, os.clock() end
+        end
     end
     return assert(known[node.label], GONE)
 end
@@ -438,20 +459,39 @@ local function numeric(value)
     if type(value) == "number" and value == value then return value end
 end
 
+-- Where an item was found, for later. The original changes while its list is read.
+local function copyOf(up)
+    return up and {item=up.item, up=copyOf(up.up), key=up.key, raw=up.raw, kind=up.kind}
+end
+
 -- Adds the values of an object for which keep(kind, number, engine) is true.
-local function slotsOf(obj, group, keep, list)
+-- With later(resume), it reads whole lists and maps, in as many frames as needed.
+local function slotsOf(obj, group, keep, list, later)
     local class = obj:GetClass()
     local layout = layoutOf(class)
     if #layout == 0 then return end
     local at
-    room = ROOM
-    walk(obj, layout, function(kind, value, item, up)
+    local function visit(kind, value, item, up)
         local number = numeric(value)
         if number and keep(kind, number, item and item.engine) then
             at = at or describe(obj, class, group)
             list[#list+1] = setmetatable({at=at, item=nodeOf(item, up), last=number}, SLOT)
         end
-    end)
+    end
+    limits = {room=ROOM, lowest=DEPTH - 4}
+    if later then
+        local whole = {room=math.huge, lowest=-1}
+        function whole.defer(item, up, first)
+            local path = copyOf(up)
+            later(function()
+                if not valid(obj) then return end
+                limits = whole
+                walkBox(fetch(obj, nodeOf(item, path)), item, visit, path, first)
+            end)
+        end
+        limits = whole
+    end
+    walk(obj, layout, visit)
 end
 
 -- The objects which usually hold a game's state.
@@ -585,17 +625,28 @@ end
 -- A job has a queue of batches: calls visit(item) for all their items.
 local function search(text)
     local any = text == ""
-    local hit, limit = goal(any and "any" or "exact", text), any and MAX_UNKNOWN or MAX_FOUND
-    local queue, kept, names = {}, {}, {}
+    local hit, queue, kept, names = goal(any and "any" or "exact", text), {}, {}, {}
     local function later(items, visit) queue[#queue+1] = {items=items, visit=visit} end
+    -- Right after the current batch, so that the results stay in order.
+    local function soon(resume) table.insert(queue, job.batch + 1, {items={resume}, visit=resume}) end
     local function keep(kind, number, engine)
         -- Positions and timers of the engine change all the time.
-        return #kept < limit and not (any and engine) and hit(kind, number)
+        return #kept < MAX_FOUND and not (any and engine) and hit(kind, number)
+    end
+    local function inspect(obj)
+        if #kept < MAX_FOUND and valid(obj) then slotsOf(obj, "match", keep, kept, soon) end
     end
     local function objectsOf(name)
-        later(FindAllOf(name) or {}, function(obj)
-            if #kept < limit and valid(obj) then slotsOf(obj, "match", keep, kept) end
+        local rest = {}
+        later(FindAllOf(name) or {}, name ~= "Actor" and inspect or function(obj)
+            if not valid(obj) then return end
+            local bases = layoutOf(obj:GetClass()).bases
+            for _, player in ipairs(PLAYERS) do
+                if bases[player] then return inspect(obj) end
+            end
+            rest[#rest+1] = obj
         end)
+        later(rest, inspect)
     end
     later(SEARCHED, objectsOf)
     later({"Class"}, function(type)
@@ -607,13 +658,13 @@ local function search(text)
             end
         end)
     end)
-    found, job = {}, {queue=queue, batch=1, at=0, kept=kept, limit=limit}
+    found, job = {}, {queue=queue, batch=1, at=0, kept=kept, any=any}
 end
 
 local function filter(mode, text)
     assert(not job, "The previous scan is still running")
     local hit, kept = goal(mode, text), {}
-    job = {batch=1, at=0, kept=kept, limit=math.huge, queue={{items=found, visit=function(slot)
+    job = {batch=1, at=0, kept=kept, queue={{items=found, visit=function(slot)
         if not valid(slot.obj) then return end
         local number, last = numeric(read(slot)), slot.last
         if number and hit(slot.kind, number, last) then
@@ -626,16 +677,14 @@ end
 -- True when a scan is done.
 local function work()
     if not job then return end
-    local start = os.clock()
-    memo = {}
+    started, memo = os.clock(), {}
     repeat
         local batch = job.queue[job.batch]
         if not batch then
-            local full = #job.kept >= job.limit
-            if full and job.limit == MAX_UNKNOWN then
-                message = "Only the first 200000 values were recorded, so the right one may be missing."
-            elseif full then
-                message = "Too many matches. Change the value in game and scan again."
+            -- A filter keeps no more than the search before it has found.
+            if #job.kept >= MAX_FOUND and job.any ~= nil then
+                message = job.any and "Only the first 200000 values were recorded, so the right one may be missing."
+                    or "Stopped after 200000 matches. Change the value in game and scan again."
             end
             found, job, memo = job.kept, nil, nil
             return true
@@ -648,7 +697,7 @@ local function work()
         else
             pcall(batch.visit, item)
         end
-    until os.clock() - start > BUDGET
+    until late()
     memo = nil
 end
 
@@ -686,15 +735,21 @@ local function parseScale(value)
     return scale
 end
 
+-- The results which the trainer knows, by ID.
+local shown = {}
+local function matchOf(id)
+    if shown.list ~= found then
+        shown = {list=found}
+        for i = 1, math.min(#found, SHOWN) do shown[found[i].id] = found[i] end
+    end
+    return shown[id]
+end
+
 local function find(action, id, kind)
     local held = locks[action .. ":" .. id]
     local slot = slots[action .. id] or held and held.slot
     if action == "path" then slot = tracks[id] and tracks[id].slot end
-    if not slot and action == "match" then
-        for i = 1, math.min(#found, SHOWN) do
-            if found[i].id == id then slot = found[i]; break end
-        end
-    end
+    if not slot and action == "match" then slot = matchOf(id) end
     assert(slot and valid(slot.obj) and slot.kind == kind, "This value disappeared. Scan again.")
     return slot
 end
@@ -704,7 +759,7 @@ end
 -- entry: Items[0].Count or Currency["Gold"]. " [2]" at the end means the second
 -- object of this class.
 -- Times are counted in 40 ms steps. os.clock is not wall time on every platform.
-local TICKS, SCAN, FRAME, BEAT = 0, 75, 9, 25
+local TICKS, SCAN, BEAT = 0, 75, 25
 local nextBind, bindDelay, round = 0, SCAN, 0
 
 local function bindSoon()
@@ -721,13 +776,8 @@ local function track(path, group, id)
     tracks[path] = entry
     if id and id ~= "" then
         -- Pinned from a list: this very object, until it is gone.
-        for _, list in ipairs({slots, found}) do
-            local slot = list == slots and slots[group .. id]
-            for i = 1, list == found and group == "match" and math.min(#found, SHOWN) or 0 do
-                if found[i].id == id then slot = found[i]; break end
-            end
-            if slot then entry.slot = slot; return end
-        end
+        entry.slot = slots[group .. id] or group == "match" and matchOf(id) or nil
+        if entry.slot then return end
     end
     bindSoon()
 end
@@ -750,14 +800,18 @@ local function seek(base, list, name, up)
                     value, fields = box[index + 1], item.fields
                 end
             else
-                for _, entry in ipairs(entriesOf(box, item)) do
-                    if tail:sub(1, #entry.label) == entry.label:lower() then
-                        here.key, here.raw, rest = entry.label, entry.raw, tail:sub(#entry.label + 1)
-                        value = entry.value
-                        if entry.struct then fields = structOf(value, item.left) else here.kind = kindOf(value) end
-                        break
+                local entries, more = nil, 1
+                repeat
+                    entries, more = entriesOf(box, item, more, MAP)
+                    for _, entry in ipairs(entries) do
+                        if tail:sub(1, #entry.label) == entry.label:lower() then
+                            here.key, here.raw, rest = entry.label, entry.raw, tail:sub(#entry.label + 1)
+                            value = entry.value
+                            if entry.struct then fields = structOf(value, item.left) else here.kind = kindOf(value) end
+                            break
+                        end
                     end
-                end
+                until here.key or not more
             end
             if rest == "" and here.kind then return nodeOf(nil, here) end
             if fields and rest:sub(1, 1) == "." then
@@ -790,7 +844,6 @@ local function bind()
                             local owner = valid(obj) and obj:GetFName():ToString()
                             if owner and not owner:find("^Default__") and (other.owner or owner) == owner then
                                 local class = obj:GetClass()
-                                room = ROOM
                                 local ok, node = pcall(seek, obj, layoutOf(class), other.name)
                                 if ok and node then
                                     left = left - 1
@@ -859,6 +912,18 @@ local function apply(line)
         end
         return
     end
+    local mode, number = line:match(
+        '^%s*{%s*"cmd"%s*:%s*"value_scan"%s*,%s*"mode"%s*:%s*"([%l_]+)"%s*,%s*"value"%s*:%s*"([%w%.%+%-]*)"%s*}%s*$')
+    if mode then
+        message = ""
+        if mode == "clear" then found, job = {}, nil
+        elseif mode == "unknown" then search("")
+        elseif mode == "exact_value" then
+            assert(number ~= "", "Enter a number")
+            search(number)
+        else filter(mode, number) end
+        return
+    end
     local op, rest = line:match('^{"op":"(%a+)",(.*)$')
     if op then line = "{" .. rest end
     local action, id, kind, value = line:match(
@@ -898,12 +963,6 @@ local function apply(line)
         scan()
     elseif action == "scan" then
         scan()
-    elseif action == "find" then
-        search(value)
-    elseif action == "filter" then
-        filter(kind, value)
-    elseif action == "clear" then
-        found, job = {}, nil
     elseif action == "scale" then
         speed = nil
         setScale(parseScale(value))
@@ -927,26 +986,35 @@ local function show(kind, value)
     return narrow(tonumber(text)) == value and text or ("%.9g"):format(value)
 end
 
+-- A long list takes a few milliseconds of a frame, so it is sent less often.
+local FRAME, LONG = 9, 500
+local interval = FRAME
 local function snapshot()
     local rows, sent, count = {}, {}, 0
     memo = {}
     local function emit(slot, path)
-        if not valid(slot.obj) then return end
-        local group, id = path and "path" or slot.group, path or slot.id
-        local key = group .. id
-        if sent[key] or count >= MAX_ROWS then return end
+        if count >= MAX_ROWS or not valid(slot.obj) then return end
+        -- Only the value of a row changes. Thousands of rows need to be quick.
+        local key, head = rawget(slot, "key"), rawget(slot, "head")
+        if path or not key then
+            local group, id = path and "path" or slot.group, path or slot.id
+            key = group .. id
+            head = ('{"id":%s,"group":%s,"owner":%s,"className":%s,"instance":%d,"name":%s,"kind":%s,"value":"')
+                :format(quote(id), quote(group), quote(slot.owner), quote(slot.className),
+                    slot.instance, quote(slot.name), quote(slot.kind))
+            if not path then slot.key, slot.head = key, head end
+        end
+        if sent[key] then return end
         local ok, value = pcall(read, slot)
         if not ok or type(value) ~= "boolean" and type(value) ~= "number" then return end
         sent[key] = true
         count = count + 1
         local last, previous = rawget(slot, "last"), "null"
-        if group == "match" and last then
+        if not path and slot.group == "match" and last then
             if slot.kind == "Bool" then last = last == 1 end
-            previous = quote(show(slot.kind, last))
+            previous = '"' .. show(slot.kind, last) .. '"'
         end
-        rows[count] = ('{"id":%s,"group":%s,"owner":%s,"className":%s,"instance":%d,"name":%s,"kind":%s,"value":%s,"previous":%s}')
-            :format(quote(id), quote(group), quote(slot.owner), quote(slot.className),
-                slot.instance, quote(slot.name), quote(slot.kind), quote(show(slot.kind, value)), previous)
+        rows[count] = head .. show(slot.kind, value) .. '","previous":' .. previous .. "}"
     end
     for path, entry in pairs(tracks) do
         if entry.slot then emit(entry.slot, path) end
@@ -962,6 +1030,7 @@ local function snapshot()
         if count >= MAX_ROWS then message = "Snapshot limited to 4096 properties." end
     end
     memo = nil
+    interval = count > LONG and 3 * FRAME or FRAME
     table.sort(rows)
     local world = FindFirstOf("WorldSettings")
     return ('{"type":"unreal","unreal":{"scale":%s,"rows":[%s],"message":%s,"matches":%d,"searching":%s}}')
@@ -1062,8 +1131,9 @@ local function step()
         hold()
         if speed then pcall(setScale, speed) end
         if due and not pending then
-            nextFrame = TICKS + FRAME
-            return snapshot()
+            local result = snapshot()
+            nextFrame = TICKS + interval
+            return result
         end
     end)
     if not success then
