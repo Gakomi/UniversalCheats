@@ -62,6 +62,7 @@ const Import IMPORTS[] = {
     {&api.gchandle_free, "gchandle_free", "gchandle_free", true},
 
     {&api.domain_get, "domain_get", nullptr, true},
+    {&api.get_corlib, "get_corlib", nullptr, false},
     {&api.domain_get_assemblies, "domain_get_assemblies", nullptr, true},
     {&api.assembly_get_image, "assembly_get_image", "assembly_get_image", true},
     {&api.image_get_class_count, "image_get_class_count", nullptr, false},
@@ -115,6 +116,27 @@ bool load_runtime(void* library, bool mono) {
         memcpy(import.to, &found, sizeof found);
     }
     return true;
+}
+
+// A slow device can take seconds to get here. Nothing below reads anything that
+// may not exist yet: IL2CPP publishes corlib once it can look up classes, and
+// fills String.Empty right after it has started the finalizer.
+bool runtime_started() {
+    if (api.get_corlib && api.class_get_static_field_data) {
+        const Image* corlib = api.get_corlib();
+        Class* string = corlib ? api.class_from_name(corlib, "System", "String") : nullptr;
+        const char* data = string ? api.class_get_static_field_data(string) : nullptr;
+        if (!data) return false;
+        void* position = nullptr;
+        while (Field* field = api.class_get_fields(string, &position)) {
+            if (strcmp(api.field_get_name(field), "Empty") != 0) continue;
+            if (!load<void*>(data + int(api.field_get_offset(field)))) return false;
+            break;
+        }
+    }
+    // Asks for the thread of the finalizer. Since Unity 6 this crashes if there
+    // is no finalizer yet.
+    return (api.is_vm_thread(nullptr) & 0xff) != 0;
 }
 
 // Unity before 2019.3 has no function for static_fields. It is word 23 of the

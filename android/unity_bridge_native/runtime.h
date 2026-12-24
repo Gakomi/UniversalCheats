@@ -57,6 +57,7 @@ struct Api {
 
     // IL2CPP
     void* (*domain_get)();
+    const Image* (*get_corlib)();
     void* const* (*domain_get_assemblies)(void* domain, size_t* count);
     const Image* (*assembly_get_image)(void* assembly);
     size_t (*image_get_class_count)(const Image*);
@@ -94,6 +95,8 @@ extern Api api;
 
 /// Fills "api". False if the game hides the functions it needs.
 bool load_runtime(void* library, bool mono);
+/// Whether IL2CPP is up, so that its other functions can be called.
+bool runtime_started();
 /// Must run once on Unity's thread, or an attached one, before anything below.
 void prepare_runtime();
 

@@ -63,6 +63,9 @@ game can free them as usual.
 - Asking IL2CPP for a static field of a class that the game has not used yet
   crashes. Its `static_fields` pointer is null then, so look at that first.
   Never run a static constructor.
+- Before `il2cpp_init` is done, almost every function of IL2CPP crashes, on a slow
+  device for seconds. Since Unity 6 even `il2cpp_is_vm_thread` does. Call nothing
+  until `runtime_started` says so.
 - Offsets of fields in a struct include the header of an object. Generic
   structs only have offsets after `class_value_size` was called.
 - Thread-static fields have a negative offset.

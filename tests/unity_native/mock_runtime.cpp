@@ -5,6 +5,7 @@
 // any use of it. test_mock.py writes to Game.Control.action to make things
 // happen in the game, see "act".
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <unistd.h>
 
 #ifdef MONO
 #define API(name) mono_##name
@@ -581,9 +583,26 @@ void act(int action) {
 
 // --- Exports ------------------------------------------------------------------
 
+// How far il2cpp_init has come, which takes a while on a slow phone: nothing,
+// the classes, everything.
+std::atomic<int> started{0};
+
 EXPORT void mock_start() {
+#ifdef MONO
     build_engine();
+#else
+    usleep(1500000);
+    build_engine();
+    void* text;
+    char* const empty = string_type->statics.data();
+    memcpy(&text, empty, sizeof text);
+    memset(empty, 0, sizeof text);
+    started = 1;
+    usleep(700000);
+    memcpy(empty, &text, sizeof text);
+#endif
     build_game();
+    started = 2;
 }
 
 EXPORT Method* mock_tasks() { return tasks; }
@@ -725,7 +744,11 @@ EXPORT String* il2cpp_string_new_utf16(const char16_t* value, int length) { retu
 EXPORT void il2cpp_gc_wbarrier_set_field(void*, void** at, void* value) { *at = value; }
 EXPORT void* il2cpp_thread_attach(void*) { return &corlib; }
 EXPORT void il2cpp_thread_detach(void*) {}
-// Becomes ready some time after the library is loaded.
-EXPORT bool il2cpp_is_vm_thread(void*) { return !components.empty(); }
+EXPORT const Image* il2cpp_get_corlib() { return started ? &corlib : nullptr; }
+// Unity 6 reads the data of the finalizer here, which does not exist before.
+EXPORT bool il2cpp_is_vm_thread(void*) {
+    if (started < 2) abort();
+    return true;
+}
 EXPORT void* il2cpp_resolve_icall(const char* name) { return native(name); }
 #endif

@@ -346,6 +346,7 @@ If you cancel or the phone restarts between uninstalling and installing, the gam
 - The library is added for each ARM type that the game contains. Unity games with Mono are always 32-bit, so they need a device that still runs 32-bit apps.
 - Search by Value also finds numbers inside lists, dictionaries and saved data objects that active components refer to.
 - The connection stays usable while a scene loads. Changes apply when the game continues.
+- Unity 6 games patched with v0.4.0 can close right after they start on a slow device. A patched game keeps the library it was patched with, so back up its saves, restore the original and patch it again.
 - Games that never use Unity's time scale are often built without it. Their speed cannot be changed, and the trainer says so. Everything else works.
 - Games which hide or encrypt their IL2CPP or Mono functions still start, but the trainer reports that their values cannot be read.
 

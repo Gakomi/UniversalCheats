@@ -981,8 +981,7 @@ public:
             if (!done && ++tries > 40) problem = "This version of Unity is not supported.";
             return;
         }
-        // Asks for the thread of the finalizer, which starts last.
-        if (!(api.is_vm_thread(nullptr) & 0xff) || ++tries < 4) return;
+        if (!runtime_started() || ++tries < 4) return;
         done = replace_tasks();
         // Enough time for a few frames of a game that is not paused.
         next = now + 2 * SECOND;
