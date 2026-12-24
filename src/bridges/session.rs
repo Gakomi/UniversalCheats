@@ -4,7 +4,7 @@ use super::{godot, injector, launcher, mailbox, mv_mz, provision, renpy, rgss, u
 use crate::{
     config::SharedSettings,
     detector::Game,
-    state::{ActorField, GameState, Held, LockKey, Locks, PATH, SharedState},
+    state::{ActorField, GameState, Held, LockKey, Locks, PATH, SharedState, is_memory_path},
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -767,9 +767,11 @@ async fn serve_memory(
                 // Addresses, pins and locks must never migrate to a successor.
                 if role != Role::Wolf {
                     let mut state = state.lock().unwrap();
-                    let speed = state.held.speed;
+                    let held = std::mem::take(&mut state.held);
                     *state = GameState::default();
-                    state.held.speed = speed;
+                    state.held.speed = held.speed;
+                    // These are found by their path instead.
+                    state.held.followed = held.followed;
                 }
                 // One that ends right away was a launcher or is starting again.
                 // Then the monitor decides, which waits longer.
@@ -871,6 +873,8 @@ async fn exchange<S, E>(
         let held = &mut state.lock().unwrap().held;
         held.outbox.clear();
         held.locks.retain(|key, _| match key {
+            // The user has to see first that its path still leads to the value.
+            key if is_memory_path(key) => false,
             LockKey::Unity(action, _) => [PATH, "pref", "scale"].contains(&action.as_str()),
             _ => true,
         });

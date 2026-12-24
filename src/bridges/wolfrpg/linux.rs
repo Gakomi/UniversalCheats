@@ -1,10 +1,9 @@
 use std::{
-    cell::OnceCell,
     fs, io,
     ops::Range,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::Path,
-    sync::Once,
+    sync::{Once, OnceLock},
     time::Duration,
 };
 use x11rb::{
@@ -175,8 +174,8 @@ pub(crate) struct Process {
     /// Refers to this process only, even if its ID is used again.
     handle: OwnedFd,
     exe: String,
-    limit: u64,
-    windows: OnceCell<Option<Windows>>,
+    header: super::Header,
+    windows: OnceLock<Option<Windows>>,
 }
 
 fn part(address: u64, len: usize) -> libc::iovec {
@@ -196,8 +195,8 @@ impl Process {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            limit: super::address_limit(exe),
-            windows: OnceCell::new(),
+            header: super::Header::read(exe),
+            windows: OnceLock::new(),
         };
         // Nothing is mapped at address zero, so this only checks for access.
         if process.read(0, &mut [0]) == 0
@@ -240,8 +239,24 @@ impl Process {
         Ok(parse(
             &String::from_utf8_lossy(&maps),
             &self.exe,
-            self.limit,
+            self.header.limit,
         ))
+    }
+
+    /// Where the program file is loaded.
+    pub(super) fn image(&self) -> Option<super::route::Image> {
+        let maps = fs::read(format!("/proc/{}/maps", self.pid)).ok()?;
+        let mut range = file_range(&String::from_utf8_lossy(&maps), &self.exe)?;
+        // Wine does not map every section of a Windows program from its file.
+        let read = |at: u64, buffer: &mut [u8]| self.read(at, buffer);
+        if let Some(size) = super::Header::size(read, range.start) {
+            range.end = range.start + size;
+        }
+        Some(super::route::Image {
+            range,
+            stamp: self.header.stamp,
+            wide: self.header.wide,
+        })
     }
 
     /// Bytes read from the start of `buffer`. Zero if nothing is mapped there.
@@ -413,23 +428,47 @@ impl Windows {
     }
 }
 
+/// Addresses, access and file of one mapping.
+fn mapping(line: &str) -> Option<(Range<u64>, &str, &str)> {
+    let mut fields = line.splitn(6, ' ');
+    let (start, end) = fields.next()?.split_once('-')?;
+    let access = fields.next()?;
+    let path = fields.nth(3).unwrap_or_default().trim();
+    let range = u64::from_str_radix(start, 16).ok()?..u64::from_str_radix(end, 16).ok()?;
+    Some((range, access, path))
+}
+
+fn is_file(path: &str, exe: &str) -> bool {
+    let name = path.rsplit('/').next();
+    name.is_some_and(|name| name.eq_ignore_ascii_case(exe))
+}
+
+/// Every section of a program file, with the variables which follow it.
+fn file_range(maps: &str, exe: &str) -> Option<Range<u64>> {
+    let mut found: Option<Range<u64>> = None;
+    for (range, access, path) in maps.lines().filter_map(mapping) {
+        let follows = |known: &Range<u64>| {
+            path.is_empty() && access.starts_with("rw") && range.start == known.end
+        };
+        match &mut found {
+            None if is_file(path, exe) => found = Some(range),
+            Some(known) if is_file(path, exe) || follows(known) => known.end = range.end,
+            _ => (),
+        }
+    }
+    found
+}
+
 fn parse(maps: &str, exe: &str, limit: u64) -> Vec<Range<u64>> {
     let mut last = 0;
     maps.lines()
         .filter_map(|line| {
-            let mut fields = line.splitn(6, ' ');
-            let (start, end) = fields.next()?.split_once('-')?;
-            let access = fields.next()?;
-            let path = fields.nth(3).unwrap_or_default().trim();
+            let (range, access, path) = mapping(line)?;
             // Libraries, devices and shared memory hold nothing of the game.
             let own = path.is_empty()
                 || path == "[heap]"
                 || path.starts_with("[anon")
-                || path
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(exe));
-            let range = u64::from_str_radix(start, 16).ok()?..u64::from_str_radix(end, 16).ok()?;
+                || is_file(path, exe);
             (own && access.starts_with("rw") && access.ends_with('p') && range.end <= limit)
                 .then_some(range)
         })
@@ -520,6 +559,13 @@ fn only_the_games_own_memory_is_listed() {
     assert_eq!(parse(maps, "game.EXE", 1 << 32), expected);
     expected.push(0x7f0000000000..0x7f0000100000);
     assert_eq!(parse(maps, "Game.exe", u64::MAX), expected);
+    // The next mapping holds variables that start with zero.
+    assert_eq!(file_range(maps, "game.EXE"), Some(0x400000..0x510000));
+    assert_eq!(
+        file_range(&maps.replace("00600000-", "00510000-"), "Game.exe"),
+        Some(0x400000..0x700000)
+    );
+    assert_eq!(file_range(maps, "Other.exe"), None);
 }
 
 #[test]

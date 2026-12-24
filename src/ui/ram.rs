@@ -33,7 +33,7 @@ pub(super) fn mode(ui: &mut Ui, on: &mut bool) {
         (
             true,
             "Process RAM (Deep Scan)",
-            "Searches the whole memory of the game, for values that have no name. Addresses change at every start. Works without the bridge as well.",
+            "Searches the whole memory of the game, for values that have no name. A pinned one gets a path by which it is found after a restart, if there is one. Works without the bridge as well.",
         ),
     ] {
         ui.selectable_value(on, value, title).on_hover_text(hint);
@@ -73,8 +73,29 @@ impl Ram {
         self.session.as_ref().filter(|s| s.live())
     }
 
-    /// Addresses end with the process they belong to.
-    pub(super) fn sync(&mut self, quick: &mut Quick) {
+    fn open(&mut self, game: &Game, quick: &Quick) {
+        match bridges::process_memory(game, self.state.clone()) {
+            Ok(session) => {
+                quick.restore(&self.state, true);
+                self.session = Some(session);
+            }
+            Err(e) => self.problem = e.to_string(),
+        }
+    }
+
+    /// Addresses end with the process they belong to. `game` was started from
+    /// here, and may have pinned values in its memory.
+    pub(super) fn sync(&mut self, quick: &mut Quick, game: Option<&Game>) {
+        if let Some(game) = game
+            && self.session.is_none()
+            && self.problem.is_empty()
+            && quick.needs_memory()
+        {
+            self.open(game, quick);
+        }
+        if self.session.is_some() {
+            quick.adopt(&self.state);
+        }
         let live = self.live().is_some();
         if std::mem::replace(&mut self.connected, live) && !live {
             quick.unbind();
@@ -98,10 +119,7 @@ impl Ram {
         message: &mut String,
     ) {
         if self.session.is_none() && self.problem.is_empty() {
-            match bridges::process_memory(game, self.state.clone()) {
-                Ok(session) => self.session = Some(session),
-                Err(e) => self.problem = e.to_string(),
-            }
+            self.open(game, quick);
         }
         let on = &mut self.on;
         let Some(session) = self.session.as_ref().filter(|s| s.live()) else {

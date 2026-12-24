@@ -2,16 +2,21 @@
 use super::{Bridge, LaunchOptions, Session, session};
 use crate::{
     detector::Game,
-    state::{Compare, SharedState, Target, UnityRow},
+    state::{Compare, MEMORY, PATH, RouteState, SharedState, Target, UnityRow},
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::Deserialize;
 use std::{
     cmp::Ordering,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
     ops::Range,
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use sysinfo::System;
@@ -24,6 +29,7 @@ mod memory;
 #[cfg(target_os = "windows")]
 #[path = "wolfrpg/windows.rs"]
 mod memory;
+mod route;
 pub(super) use memory::Process;
 #[cfg(target_os = "linux")]
 pub(super) use memory::adopt_descendants;
@@ -227,25 +233,88 @@ pub(super) fn find(sys: &mut System, exe: &Path, scope: Scope<'_>) -> io::Result
     }
 }
 
-/// Whether an executable is a 32-bit program, as all WOLF versions so far.
-/// Wine keeps its own 64-bit data above the addresses such a game can use.
-fn address_limit(exe: &Path) -> u64 {
-    use std::io::{Read, Seek, SeekFrom};
-    let machine = || {
-        let mut file = std::fs::File::open(exe).ok()?;
-        let mut offset = [0; 4];
-        file.seek(SeekFrom::Start(0x3c)).ok()?;
-        file.read_exact(&mut offset).ok()?;
-        let mut header = [0; 6];
-        file.seek(SeekFrom::Start(u32::from_le_bytes(offset).into()))
-            .ok()?;
-        file.read_exact(&mut header).ok()?;
-        (header[..4] == *b"PE\0\0").then_some([header[4], header[5]])
-    };
-    if machine() == Some([0x4c, 0x01]) {
-        1 << 32
-    } else {
-        u64::MAX
+/// What the program file of a game tells about its memory.
+struct Header {
+    /// The end of the addresses it can use. WOLF RPG games are 32-bit programs
+    /// so far, and Wine keeps its own 64-bit data above their addresses.
+    limit: u64,
+    /// Whether pointers have eight bytes.
+    wide: bool,
+    /// Tells versions of the game apart.
+    stamp: u32,
+}
+
+impl Header {
+    fn read(exe: &Path) -> Self {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        if let Ok(file) = std::fs::File::open(exe) {
+            let _ = file.take(4096).read_to_end(&mut bytes);
+        }
+        let word = |at: usize| {
+            let word = bytes.get(at..at + 4)?;
+            Some(u32::from_le_bytes(word.try_into().unwrap()))
+        };
+        // The machine follows the signature.
+        let machine = word(0x3c)
+            .map(|at| at as usize)
+            .filter(|at| word(*at) == Some(0x4550))
+            .and_then(|at| word(at + 4));
+        let windows = machine.is_some_and(|m| m as u16 == 0x014c);
+        let linux = bytes.starts_with(b"\x7fELF\x01");
+        Self {
+            limit: if windows { 1 << 32 } else { u64::MAX },
+            wide: !windows && !linux,
+            stamp: bytes.iter().fold(0x811c_9dc5, |hash, byte| {
+                (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
+            }),
+        }
+    }
+
+    /// The size of a loaded Windows program, from its header in memory.
+    fn size(read: impl Fn(u64, &mut [u8]) -> usize, base: u64) -> Option<u64> {
+        let word = |at: u64| {
+            let mut bytes = [0; 4];
+            (read(base + at, &mut bytes) == 4).then(|| u64::from(u32::from_le_bytes(bytes)))
+        };
+        if word(0)? as u16 != u16::from_le_bytes(*b"MZ") {
+            return None;
+        }
+        word(word(0x3c)? + 0x50)
+    }
+}
+
+/// Fills `buffer` with what can be read, and tells which parts that are. The
+/// game may have released some of the memory since it was listed.
+fn read_parts(
+    read: impl Fn(u64, &mut [u8]) -> usize,
+    start: u64,
+    buffer: &mut [u8],
+) -> Vec<Range<usize>> {
+    const PAGE: u64 = 4096;
+    let mut parts = Vec::new();
+    let mut at = 0;
+    while at < buffer.len() {
+        let count = read(start + at as u64, &mut buffer[at..]);
+        if count > 0 {
+            parts.push(at..at + count);
+            at += count;
+        }
+        if at < buffer.len() {
+            // The next page can still be there.
+            at = ((start + at as u64 + 1).next_multiple_of(PAGE) - start) as usize;
+        }
+    }
+    parts
+}
+
+impl route::Memory for Process {
+    fn regions(&self) -> io::Result<Vec<Range<u64>>> {
+        Process::regions(self)
+    }
+
+    fn read(&self, address: u64, buffer: &mut [u8]) -> usize {
+        Process::read(self, address, buffer)
     }
 }
 
@@ -477,11 +546,77 @@ struct Command {
     value: String,
 }
 
+/// A value that is found by its routes instead of its address.
+struct Tracked {
+    kind: Kind,
+    routes: route::Routes,
+    hints: route::Hints,
+    /// Where it is now, if the game has it.
+    slot: Option<Slot>,
+    lock: Option<[u8; 8]>,
+    /// Checks to leave out, as the value was not there.
+    rest: u32,
+}
+
+impl Tracked {
+    fn parse(path: &str) -> Option<Self> {
+        let (kind, routes) = path.strip_prefix(MEMORY)?.split_once(':')?;
+        Some(Self {
+            kind: Kind::named(kind)?,
+            routes: routes.parse().ok()?,
+            hints: Default::default(),
+            slot: None,
+            lock: None,
+            rest: 0,
+        })
+    }
+}
+
+/// A search for routes to one address, in threads of its own.
+struct Finder {
+    slot: Slot,
+    progress: Arc<AtomicU32>,
+    cancel: Arc<AtomicBool>,
+    result: mpsc::Receiver<Option<route::Routes>>,
+}
+
+impl Finder {
+    fn start(slot: Slot, process: Arc<Process>, image: route::Image) -> Self {
+        let progress = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (send, result) = mpsc::channel();
+        let (counter, stop) = (progress.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let found = route::find(&*process, &image, slot.address, &counter, &stop);
+            let _ = send.send(found.ok().flatten());
+        });
+        Self {
+            slot,
+            progress,
+            cancel,
+            result,
+        }
+    }
+}
+
+impl Drop for Finder {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
 struct Engine {
     rounded: bool,
     speed: f32,
     speed_available: bool,
-    process: Process,
+    process: Arc<Process>,
+    /// None if the program file was not found in memory.
+    image: Option<route::Image>,
+    /// By path.
+    tracked: BTreeMap<String, Tracked>,
+    /// Pinned addresses, and what is known about routes to them.
+    routes: BTreeMap<Slot, RouteState>,
+    finder: Option<Finder>,
     buffer: Vec<u8>,
     searches: Vec<Search>,
     live: bool,
@@ -496,7 +631,11 @@ impl Engine {
             rounded,
             speed: 1.,
             speed_available: false,
-            process,
+            image: process.image(),
+            process: Arc::new(process),
+            tracked: BTreeMap::new(),
+            routes: BTreeMap::new(),
+            finder: None,
             buffer: vec![0; CHUNK + 8],
             searches: Vec::new(),
             live: true,
@@ -636,9 +775,45 @@ impl Engine {
                 if let Some(slot) = Slot::parse(&command.id) {
                     if command.value == "true" {
                         self.pins.insert(slot);
+                        self.routes.entry(slot).or_insert(RouteState::Searching(0));
                     } else {
                         self.pins.remove(&slot);
+                        self.routes.remove(&slot);
+                        self.finder.take_if(|finder| finder.slot == slot);
                     }
+                }
+            }
+            "route" => {
+                if let Some(slot) = Slot::parse(&command.id) {
+                    self.routes.insert(slot, RouteState::Searching(0));
+                }
+            }
+            "track" => {
+                self.track(&command.id);
+            }
+            "untrack" => {
+                self.tracked.remove(&command.id);
+            }
+            PATH => {
+                let op = command.op.as_deref();
+                let Some(value) = self.track(&command.id) else {
+                    return Ok(());
+                };
+                if op == Some("unlock") {
+                    value.lock = None;
+                    return Ok(());
+                }
+                let (Some(new), slot) = (value.kind.encode(&command.value), value.slot) else {
+                    self.message = "This number does not fit the value's type.".into();
+                    return Ok(());
+                };
+                if op == Some("lock") {
+                    value.lock = Some(new);
+                }
+                if let Some(slot) = slot
+                    && !self.write(slot, new, regions)
+                {
+                    self.message = "The game has released this memory.".into();
                 }
             }
             "match" => {
@@ -693,7 +868,8 @@ impl Search {
                     // eight-byte value can cross into the next chunk.
                     let extra = (region.end - region.start - length).min((size - stride) as u64);
                     let buffer = &mut scratch[..(length + extra) as usize];
-                    let read = process.read(region.start, buffer);
+                    let read = |at: u64, part: &mut [u8]| process.read(at, part);
+                    let parts = read_parts(read, region.start, buffer);
                     let any = matches!(scan.test, Test::Any);
                     let mut kept = vec![
                         0u64;
@@ -703,10 +879,11 @@ impl Search {
                             0
                         }
                     ];
-                    for at in (0..length as usize).step_by(stride) {
-                        if at + size > read {
-                            break;
-                        }
+                    let starts = parts.iter().flat_map(|part| {
+                        let end = (part.end + 1).saturating_sub(size);
+                        (part.start..end.min(length as usize)).step_by(stride)
+                    });
+                    for at in starts {
                         let now = &buffer[at..at + size];
                         if !kind.passes(now, &[], &scan.test) {
                             continue;
@@ -717,10 +894,10 @@ impl Search {
                             scan.found.push(region.start + at as u64, now);
                         }
                     }
-                    if any && read > 0 {
+                    if any && let Some(last) = parts.last() {
                         scan.blocks.push(Block {
                             start: region.start,
-                            bytes: buffer[..read].to_vec(),
+                            bytes: buffer[..last.end].to_vec(),
                             kept,
                         });
                     }
@@ -743,9 +920,11 @@ impl Search {
                         break;
                     };
                     let buffer = &mut scratch[..block.bytes.len()];
-                    let read = process.read(block.start, buffer);
+                    let read = |at: u64, part: &mut [u8]| process.read(at, part);
+                    let parts = read_parts(read, block.start, buffer);
                     // Most of a game's memory never changes.
-                    let same = read == buffer.len() && *buffer == *block.bytes;
+                    let whole = parts.first().is_some_and(|part| part.len() == buffer.len());
+                    let same = whole && *buffer == *block.bytes;
                     if same && let Test::Against(compare) = scan.test {
                         if compare.accepts(Ordering::Equal) {
                             scan.blocks.push(block);
@@ -754,8 +933,10 @@ impl Search {
                     }
                     let mut kept = vec![0u64; block.kept.len()];
                     for at in block.offsets(stride) {
-                        if at + size > read {
-                            break;
+                        let inside =
+                            |part: &Range<usize>| part.start <= at && at + size <= part.end;
+                        if !parts.iter().any(inside) {
+                            continue;
                         }
                         let previous = &block.bytes[at..at + size];
                         if kind.passes(&buffer[at..at + size], previous, &scan.test) {
@@ -763,7 +944,7 @@ impl Search {
                         }
                     }
                     if kept.iter().any(|bits| *bits != 0) {
-                        block.bytes[..read].copy_from_slice(&buffer[..read]);
+                        block.bytes.copy_from_slice(buffer);
                         block.kept = kept;
                         scan.blocks.push(block);
                     }
@@ -824,10 +1005,88 @@ impl Search {
 }
 
 impl Engine {
+    /// The value with this path, which is looked up when it is new.
+    fn track(&mut self, path: &str) -> Option<&mut Tracked> {
+        if !self.tracked.contains_key(path) {
+            let mut value = Tracked::parse(path)?;
+            Self::locate(&self.process, self.image.as_ref()?, &mut value);
+            self.tracked.insert(path.into(), value);
+        }
+        self.tracked.get_mut(path)
+    }
+
+    fn locate(process: &Process, image: &route::Image, value: &mut Tracked) {
+        /// Checks between two attempts to find a value which is not there.
+        const REST: u32 = 8;
+        let address = value.routes.resolve(process, image, &mut value.hints);
+        value.slot = address.map(|address| Slot {
+            address,
+            kind: value.kind,
+        });
+        value.rest = if address.is_none() { REST } else { 0 };
+    }
+
+    /// Follows the values with a path to where they are now.
+    fn follow(&mut self) {
+        let Some(image) = &self.image else { return };
+        for value in self.tracked.values_mut() {
+            if value.rest > 0 {
+                value.rest -= 1;
+            } else {
+                Self::locate(&self.process, image, value);
+            }
+        }
+    }
+
+    /// Looks for routes to the pinned addresses, one after the other. Returns
+    /// whether one search has ended.
+    fn search_routes(&mut self) -> bool {
+        let mut ended = false;
+        if let Some(finder) = &self.finder {
+            let state = match finder.result.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    RouteState::Searching(finder.progress.load(Relaxed))
+                }
+                Ok(Some(routes)) => {
+                    let kind = finder.slot.kind.name();
+                    RouteState::Found(format!("{MEMORY}{kind}:{routes}"))
+                }
+                _ => RouteState::Missing,
+            };
+            let slot = finder.slot;
+            ended = !matches!(state, RouteState::Searching(_));
+            if ended {
+                self.finder = None;
+            }
+            self.routes.insert(slot, state);
+        }
+        // A scan reads the same memory and is what the user waits for.
+        if self.finder.is_some() || self.searching() {
+            return ended;
+        }
+        let waiting = |state: &RouteState| matches!(state, RouteState::Searching(_));
+        if let Some((&slot, _)) = self.routes.iter().find(|(_, state)| waiting(state)) {
+            match &self.image {
+                Some(image) => {
+                    let image = image.clone();
+                    self.finder = Some(Finder::start(slot, self.process.clone(), image));
+                }
+                None => {
+                    self.routes.insert(slot, RouteState::Missing);
+                }
+            }
+        }
+        ended
+    }
+
     /// Puts locked values back. While nothing changed, this only reads them.
     fn hold(&self) {
         let mut regions = None;
-        for (&slot, &value) in &self.locks {
+        let tracked = self
+            .tracked
+            .values()
+            .filter_map(|v| Some((v.slot?, v.lock?)));
+        for (slot, value) in self.locks.iter().map(|(s, v)| (*s, *v)).chain(tracked) {
             let size = slot.kind.size();
             if self
                 .read(slot)
@@ -863,25 +1122,43 @@ impl Engine {
             .chain(self.locks.keys())
             .filter(|slot| !shown.contains(slot))
             .collect();
-        let rows: Vec<_> = matches
+        let mut rows: Vec<_> = matches
             .iter()
             .map(|(slot, previous)| (slot, Some(*previous)))
             .chain(others.into_iter().map(|slot| (slot, None)))
             .filter_map(|(slot, previous)| {
                 Some(UnityRow {
-                    id: slot.id(),
-                    group: "match".into(),
                     // Tells results from values that are only pinned or locked.
                     owner: previous.map_or("", |_| "match").into(),
-                    class_name: String::new(),
-                    instance: slot.address as i64,
-                    name: format!("{:08X}", slot.address),
-                    kind: slot.kind.name().into(),
-                    value: slot.kind.show(&self.read(*slot)?)?,
                     previous: previous.and_then(|bytes| slot.kind.show(bytes)),
+                    ..self.row(*slot)?
                 })
             })
             .collect();
+        let mut routes: BTreeMap<String, RouteState> = self
+            .routes
+            .iter()
+            .map(|(slot, state)| (slot.id(), state.clone()))
+            .collect();
+        for (path, value) in &self.tracked {
+            if self
+                .image
+                .as_ref()
+                .is_some_and(|image| !value.routes.fit(image))
+            {
+                routes.insert(path.clone(), RouteState::Outdated);
+            }
+            rows.extend(
+                value
+                    .slot
+                    .and_then(|slot| self.row(slot))
+                    .map(|row| UnityRow {
+                        id: path.clone(),
+                        group: PATH.into(),
+                        ..row
+                    }),
+            );
+        }
         let count: usize = self
             .searches
             .iter()
@@ -894,8 +1171,23 @@ impl Engine {
             "matches": count,
             "searching": self.searching(),
             "paused": !self.live,
+            "routes": routes,
         }})
         .to_string()
+    }
+
+    fn row(&self, slot: Slot) -> Option<UnityRow> {
+        Some(UnityRow {
+            id: slot.id(),
+            group: "match".into(),
+            owner: String::new(),
+            class_name: String::new(),
+            instance: slot.address as i64,
+            name: format!("{:08X}", slot.address),
+            kind: slot.kind.name().into(),
+            value: slot.kind.show(&self.read(slot)?)?,
+            previous: None,
+        })
     }
 }
 
@@ -980,8 +1272,10 @@ pub(super) async fn run(process: Process, stream: DuplexStream, _token: &str, ro
                     }
                     return;
                 }
+                engine.follow();
                 engine.hold();
-                show = engine.live;
+                // Also while live refresh is off, as this comes only once.
+                show = engine.search_routes() || engine.live;
                 ticks = ticks.wrapping_add(1);
             }
             _ = tokio::task::yield_now(), if engine.searching() => {

@@ -221,11 +221,11 @@ Choose the **Mode** next to **First Scan**:
 | Searches | All objects of the game: actors, components, subsystems, open menus, HUD and shop widgets, save games, data assets and the game's own plain objects, with their arrays, maps, sets and nested structs | The whole writable memory of the game |
 | Finds | Values that the game has registered with Unreal | Also money or items in private C++ data |
 | Results | Names, such as `BP_Shop_C.Prices[3].Gold` | Addresses without a name |
-| After a restart | Pinned values and locks return by themselves | Scan again, then choose **Bind…** |
+| After a restart | Pinned values and locks return by themselves | Pinned values return by themselves if a [lasting path](#lasting-paths) was found. Otherwise scan again and choose **Bind…** |
 | Needs | The bridge (UE4SS) | A game started with **Launch & Connect** or `--wrap`. Works even if the bridge does not connect |
 
 - A property scan starts with the player's objects and what they refer to, then goes through all others. The game stands still for a moment at the start, about half a second with 290,000 objects, and then runs less smoothly. Most scans take a few seconds, but a large open-world game with big data tables took about 40. It keeps up to 200,000 matches and shows the first 2,000.
-- If a property scan finds nothing, the game has probably not registered the value with Unreal. No property scan can reach it then. Process RAM can, but its address changes with every start and sometimes while you play.
+- If a property scan finds nothing, the game has probably not registered the value with Unreal. No property scan can reach it then. Process RAM can. The address changes with every start and sometimes while you play, but a pinned value is usually found again by its [lasting path](#lasting-paths).
 - Process RAM works like the [Generic / Memory Trainer](#generic--memory-trainer-desktop) and starts with the type **All (i32 + i64 + f32 + f64)**. Prefer an exact number: **Unknown Initial Value** can record 1 GB at most, which large games exceed. Then choose a single type such as **i32**.
 - Both searches keep their own results, and you can switch between them at any time. Locks of both stay active.
 - A wrong address can crash the game, so narrow the results down to a few before you edit.
@@ -272,7 +272,7 @@ The seventh mode is a fallback for **offline single-player games** with no recog
 
 1. Use **Launch & Connect**, or set the Steam launch option to `"/path/to/universal_cheats" --wrap %command%` (for Heroic, its [wrapper](#step-2-select-a-game)). On Linux and Steam Deck this lets the trainer follow the game through Wine or Proton under normal process permissions. For a running game, select its executable and choose **Attach to Running Process**. Linux may deny unrelated processes under `kernel.yama.ptrace_scope`; close the game and use direct launch or the wrapper. Keep system protections enabled. The trainer checks for anti-cheat again before launch or attach.
 2. In **Search by Value**, enter a number and press **First Scan**, or choose **Unknown Initial Value**. Start with **i32** or try **All (i32 + i64 + f32 + f64)**. You can also select **i16** or **u8 / byte**. Change the value in the game and use **Next Scan** to keep exact, increased, decreased, changed or unchanged values.
-3. Narrow the results before editing. Type a replacement and press Enter or **Set**, use **🔒** to hold it, or **☆** to pin it to **★ Quick**. Turning off **Live refresh** pauses periodic updates while locks keep running. Label pins and use **Bind…** after scanning again in a later session. Disconnect leaves the game running.
+3. Narrow the results before editing. Type a replacement and press Enter or **Set**, use **🔒** to hold it, or **☆** to pin it to **★ Quick**. Turning off **Live refresh** pauses periodic updates while locks keep running. A pinned value gets a [lasting path](#lasting-paths) if there is one. Without one, scan again in a later session and use **Bind…**. Disconnect leaves the game running.
 
 Back up saves first. An incorrect edit can crash the game or corrupt a save. Only accessible writable regions are searched. Encoded values, unaligned data and games that hand off to a separate launcher may not work. Each type retains up to 5,000,000 exact matches. Unknown scans have a combined 1 GiB snapshot budget; if **All** exceeds it, try a single type or an exact value.
 
@@ -283,7 +283,7 @@ Select `Game.exe` or its folder. Games are recognized by `Data.wolf`, `.wolf` fi
 These games cannot load scripts, so UniversalCheats reads and edits numbers in the memory of the running game. It adds no files, and it only touches the game's own writable memory, not libraries or other programs.
 
 - **Search by Value** finds a number by type. Start with **i32**, which WOLF uses for its variables, money and HP. **i64**, **f32**, **f64** and **i32 · 2n+1** (RPG Maker's way of storing whole numbers) are there for unusual games. A next scan keeps the type of the first one. An exact first scan keeps up to 5,000,000 matches; numbers such as 0 or 1 exceed that, so scan when the game shows a less common one. **Unknown Initial Value** has no such limit, but needs about as much memory as the game uses, at most 1 GB. Its results are listed once 5,000,000 or fewer remain.
-- **☆** pins an address to the [★ Quick tab](#-quick-tab). **Addresses change every time the game starts**, so only the name and type are saved. In the next session, scan for the value again and choose **Bind…** beside the result.
+- **☆** pins an address to the [★ Quick tab](#-quick-tab). **Addresses change every time the game starts.** The trainer looks for a [lasting path](#lasting-paths) to the value. If there is none, only the name and type are saved: scan for the value again in the next session and choose **Bind…** beside the result.
 - **Database Labels** lists the names in the game's database when `Data/BasicData/` is unpacked, with optional English translation. Choose **Use for…** to name a pinned value. The names do not tell where a value is stored.
 
 A small number can have thousands of matches. Always narrow them down first: changing the wrong address can crash the game. Save before you edit. A menu that is already open may show the old number until you reopen it.
@@ -349,14 +349,25 @@ To pin a value without searching for it, use **Add**:
 | Unity | `Class.field` or `Object/Class.field`, such as `PlayerStats.hp` or `Player/PlayerStats.hp`, or a PlayerPrefs key |
 | Unreal | `Class.Property`, such as `BP_Hero_C.Health`, `BP_Game_C.Items[0].Count`, `BP_Game_C.Currency["Gold"]` or `BP_Game_C.Unlocked{2}` |
 | Godot | `Node.variable`, such as `Global.gold` or `Player.stats["vit"]` |
-| Generic / Memory Trainer and WOLF RPG Editor | A name and a type. Choose **Bind…** beside a search result to connect it. For Process RAM in Unreal games, pin a result with **☆** instead |
+| Generic / Memory Trainer and WOLF RPG Editor | A name and a type. Choose **Bind…** beside a search result to connect it, or pin a result with **☆**. For Process RAM in Unreal games, use **☆** |
 
 The list is saved for each game with names and locks in `~/.config/UniversalCheats/quick_lists/` (`%APPDATA%\UniversalCheats\quick_lists\` on Windows). At the next launch the tab opens by itself, and **locked values are held again as soon as they exist in the game**. This also applies to a new game, so remove locks you no longer want.
 
 - Unity, Unreal and Godot values are found again by their path, also after a scene change. Values whose object does not exist yet show **Not in the game right now**. If several objects have the same path, add ` [2]` for the second one, and so on. Their order can differ between sessions.
 - After a game update, a renamed value is no longer found. Remove it and pin the new one.
-- For Generic / Memory Trainer, WOLF RPG Editor and Process RAM in Unreal games, only names and types are saved, never addresses or locks.
+- Values in process memory (Generic / Memory Trainer, WOLF RPG Editor and Process RAM in Unreal games) are found again by their [lasting path](#lasting-paths). Their locks are not saved.
 - A Steam game is recognized by its AppID, any other game by its folder. Moving such a folder starts a new list.
+
+### Lasting paths
+
+A value in process memory has another address every time the game starts. When you pin one with **☆**, the trainer looks for the way the game itself takes to it: from a fixed place in the program through its objects, lists and maps. This takes a few seconds for each value while the game keeps running. The entry shows the progress, then **lasting path**. From then on the value appears by itself after a restart and follows the game when it moves the value, for example after loading a save.
+
+- **Check the value after a restart, then lock it again.** Locks of these values are not saved, because a path can lead to the wrong place in rare cases. Choose **Unbind** if it does, and pin the value again.
+- **Only until the game closes** means that no path was found. Choose **↻** to search again, best at another place in the game or with fewer menus open. Otherwise scan again after the restart and choose **Bind…**.
+- Numbers on the screen are often copies. The best one to pin is an address that is left after you spent or gained some and used **Next Scan**.
+- **After a game update** the entry shows **The game was updated** and changes nothing. Scan and pin the value again.
+- Many games keep items or currencies in a table by ID. Such a value is followed by its ID, not by its position. This works for the maps of Unreal and of Windows games made with Microsoft's compiler.
+- Such a path can be shared with **Export Quick List**. It works for others with exactly the same version of the game.
 
 ### Export and import a list
 
@@ -394,7 +405,7 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
   - Toggle the overlay with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers. These are defaults; see [Custom overlay shortcuts](#custom-overlay-shortcuts).
   - On Android, a draggable bubble opens the trainer above the running game. See [Floating Overlay Bubble](#floating-overlay-bubble).
   - Navigate the UI with a controller (D-pad Up/Down to cycle controls, Left/Right to adjust values, A/Start to activate, B to cancel, Y for backspace, X for the built-in on-screen keyboard, triggers for Arrow Up/Down, bumpers to scroll).
-- **★ Quick tab:** Pin, name and lock favorite values in all seven modes. The list is saved for each game and can be exported and imported. See [★ Quick tab](#-quick-tab).
+- **★ Quick tab:** Pin, name and lock favorite values in all seven modes. Pinned values are found again after a restart, also in process memory if there is a [lasting path](#lasting-paths). The list is saved for each game and can be exported and imported. See [★ Quick tab](#-quick-tab).
 - **Recent Games:** Relaunch one of your last 8 games with one click, at its preferred speed. See [Recent Games](#recent-games).
 - **Bulk actions:** Lock, set or multiply every value of a filtered list. See [Bulk actions](#bulk-actions-and-quick-amounts).
 - **Value Lock (`🔒`):** Hold editable values in place in all seven modes. See [Value Lock](#value-lock-).
@@ -436,11 +447,11 @@ Choose **🔒** beside a value to hold it at its current amount, or at the amoun
 
 The bridge restores locked values inside the game's own loop. For generic and WOLF games and for Process RAM the trainer checks four times per second and writes only if a value has changed. The game can still use a different value briefly between checks.
 
-- Locks clear when you disconnect, the game exits or you select another game. The last value stays in the game and may be saved. Locks of values in the [★ Quick tab](#-quick-tab) return at the next launch, except those of memory addresses.
+- Locks clear when you disconnect, the game exits or you select another game. The last value stays in the game and may be saved. Locks of values in the [★ Quick tab](#-quick-tab) return at the next launch, except those of values in process memory.
 - An actor's level and EXP depend on each other, so locking one releases the other.
 - The game's own limits still apply. HP locked above the maximum stays at the maximum.
 - Unity, Unreal and Godot locks are found again by their path after a scene change, a few seconds after the new scene has loaded. If you lock more than 64 values at once, those locks only hold until their objects are destroyed.
-- Generic, WOLF and Process RAM locks belong to a memory address. Remove them before loading a save or returning to the title screen, because the game may then use that memory for something else.
+- Generic, WOLF and Process RAM locks belong to a memory address, unless the value is pinned and has a [lasting path](#lasting-paths). Remove them before loading a save or returning to the title screen, because the game may then use that memory for something else.
 - Locking story flags or switches can block progress. Unlock them if an event stops advancing.
 
 ## Android (ARM64, Android 11+)

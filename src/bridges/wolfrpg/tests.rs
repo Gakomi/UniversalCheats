@@ -688,3 +688,238 @@ fn wine_memory_beside_a_bridge() {
     memory.disconnect().unwrap();
     assert!(!bin.join("ue4ss/Mods/UniversalCheatsUEBridge").exists());
 }
+
+/// Memory released after it was listed must not hide what is beside it.
+#[test]
+fn released_parts_are_left_out() {
+    // Pages 1, 2 and 5 of six are gone, and reading stops there.
+    let gone = |page: u64| [1, 2, 5].contains(&page);
+    let read = |at: u64, buffer: &mut [u8]| {
+        let there = (0..buffer.len()).take_while(|i| !gone((at + *i as u64) / 4096));
+        let count = there.count();
+        buffer[..count].fill(1);
+        count
+    };
+    let mut buffer = vec![0; 5 * 4096 + 0xe00];
+    let parts = read_parts(read, 0x200, &mut buffer);
+    assert_eq!(parts, [0..0xe00, 0x2e00..0x4e00]);
+    let filled: usize = parts.iter().map(|part| part.len()).sum();
+    assert_eq!(buffer.iter().filter(|byte| **byte == 1).count(), filled);
+    let nothing = read_parts(|_, _| 0, 0x1000, &mut buffer);
+    assert!(nothing.is_empty());
+}
+
+/// A pinned address gets a path through the program's own data. It leads to the
+/// value wherever the game moves it, also for a lock.
+#[tokio::test]
+async fn pinned_values_are_followed_by_their_path() {
+    use std::sync::atomic::{AtomicPtr, Ordering::SeqCst};
+    static PLAYER: AtomicPtr<[AtomicPtr<[i32; 16]>; 4]> = AtomicPtr::new(std::ptr::null_mut());
+    let leak = |value: i32| Box::leak(Box::new([value; 16])) as *mut [i32; 16];
+    let (first, second) = (leak(4711), leak(815));
+    let player = Box::leak(Box::new(
+        [const { AtomicPtr::new(std::ptr::null_mut()) }; 4],
+    ));
+    player[2].store(first, SeqCst);
+    PLAYER.store(player, SeqCst);
+    // SAFETY: the memory is never freed, and only the engine changes it.
+    let get = |place: *mut [i32; 16]| unsafe { (&raw const (*place)[5]).read_volatile() };
+
+    let mut client = Client::new();
+    let id = format!("{:x} Int", first as u64 + 20);
+    client.send(None, "live", "", "", "false").await;
+    client.send(None, "pin", &id, "Int", "true").await;
+    client
+        .until("a path", |s| s["routes"][&id]["found"].is_string())
+        .await;
+    let path = client.state["routes"][&id]["found"].as_str().unwrap();
+    let path = path.to_owned();
+    assert!(
+        path.starts_with("memory:Int:") && path.ends_with(">10>14"),
+        "{path}"
+    );
+    client.send(None, "live", "", "", "true").await;
+    client.send(None, "track", &path, "", "").await;
+    client.send(None, "pin", &id, "Int", "false").await;
+    let shows = |s: &Value, value: &str| {
+        let row = s["rows"].as_array().and_then(|rows| rows.first());
+        row.is_some_and(|r| r["id"] == path && r["group"] == "path" && r["value"] == value)
+    };
+    client.until("the value", |s| shows(s, "4711")).await;
+    assert_eq!(client.state["routes"], serde_json::json!({}));
+    player[2].store(second, SeqCst);
+    client.until("another place", |s| shows(s, "815")).await;
+    assert_eq!(client.state["rows"][0]["instance"], second as u64 + 20);
+
+    client.send(Some("lock"), "path", &path, "Int", "99").await;
+    client.until("the lock", |s| shows(s, "99")).await;
+    player[2].store(first, SeqCst);
+    client.until("the lock elsewhere", |s| shows(s, "99")).await;
+    assert_eq!([get(first), get(second)], [99, 99]);
+    // A new save is loading.
+    player[2].store(std::ptr::null_mut(), SeqCst);
+    client
+        .until("nothing", |s| s["rows"] == serde_json::json!([]))
+        .await;
+    client
+        .send(Some("unlock"), "path", &path, "Int", "99")
+        .await;
+    client.until("unlocked", |_| true).await;
+    // SAFETY: as above.
+    unsafe { (&raw mut (*first)[5]).write_volatile(7) };
+    player[2].store(first, SeqCst);
+    client.until("unlocked value", |s| shows(s, "7")).await;
+    client.send(None, "path", &path, "Int", "8").await;
+    client.until("an edit", |s| shows(s, "8")).await;
+    client.send(None, "untrack", &path, "", "").await;
+    client
+        .until("the end", |s| s["rows"] == serde_json::json!([]))
+        .await;
+
+    // The same place in another version of the game is something else.
+    let other = path.replacen("Int:", "Int:1", 1);
+    let other = other
+        .split_once('|')
+        .map(|(_, rest)| format!("memory:Int:1|{rest}"));
+    let other = other.unwrap();
+    client.send(None, "track", &other, "", "").await;
+    client
+        .until("outdated", |s| s["routes"][&other] == "outdated")
+        .await;
+    assert_eq!(client.state["rows"], serde_json::json!([]));
+    // Nothing leads to this one.
+    let id = format!("{:x} Int", 0x10);
+    client.send(None, "pin", &id, "Int", "true").await;
+    client
+        .until("no path", |s| s["routes"][&id] == "missing")
+        .await;
+}
+
+/// A value pinned in one run of a Windows game is found and locked in the next,
+/// although everything has another address by then.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Wine and both mingw-w64 compilers"]
+fn wine_memory_paths_survive_a_restart() {
+    use crate::{
+        bridges::{Edit, launch_and_connect},
+        state::{PATH, RouteState, UnityRow},
+    };
+    let _guard = crate::bridges::tests::PORT_LOCK.lock().unwrap();
+    for compiler in ["x86_64-w64-mingw32-gcc", "i686-w64-mingw32-gcc"] {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Offline Game.exe");
+        let source = dir.path().join("fixture.c");
+        std::fs::write(
+            &source,
+            r#"
+            #include <windows.h>
+            #include <stdlib.h>
+            struct Bag { int size; int filler[8]; volatile int coins; };
+            struct Player { void *name; char filler[40]; struct Bag *bag; };
+            struct Player *player;
+            int main(void) {
+                srand(GetTickCount() ^ GetCurrentProcessId());
+                for (int i = 0; i < 200; i++) if (!malloc(rand() % 5000)) return 2;
+                player = calloc(1, sizeof *player);
+                for (int i = 0; i < 200; i++) if (!malloc(rand() % 5000)) return 2;
+                player->bag = calloc(1, sizeof *player->bag);
+                player->bag->coins = 135792468;
+                int lost = 0;
+                for (int i = 0; i < 600; i++) {
+                    if (player->bag->coins == 864297531) {
+                        if (++lost == 3) return 0;
+                        player->bag->coins = 5;
+                    }
+                    Sleep(100);
+                }
+                return 1;
+            }
+        "#,
+        )
+        .unwrap();
+        let built = std::process::Command::new(compiler)
+            .arg(&source)
+            .arg("-o")
+            .arg(&exe)
+            .status();
+        assert!(built.unwrap().success());
+        let game = crate::detector::detect(&exe).unwrap();
+        let options = LaunchOptions {
+            wrapped: vec!["wine".into(), exe.into_os_string()],
+            ..Default::default()
+        };
+        let mut path: Option<String> = None;
+        let mut places = Vec::new();
+        for _ in 0..2 {
+            let state = SharedState::default();
+            let mut session = launch_and_connect(&game, state.clone(), &options).unwrap();
+            if let Some(path) = &path {
+                let followed = &mut state.lock().unwrap().held.followed;
+                followed.entry(path.clone()).or_default().pinned = true;
+            }
+            let start = Instant::now();
+            let wait = |what: &str, done: &dyn Fn() -> bool| {
+                while !done() {
+                    let late = start.elapsed().as_secs() > 55;
+                    assert!(!late, "{compiler} {what}: {}", session.status());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            };
+            let send = |action: &str, id: &str, value: &str| {
+                let edit = Edit::Unity {
+                    action: action.into(),
+                    id: id.into(),
+                    kind: "Int".into(),
+                    value: value.into(),
+                };
+                session.send(edit).unwrap();
+            };
+            let first =
+                || -> Option<UnityRow> { state.lock().unwrap().unity.rows.first().cloned() };
+            wait("start", &|| session.live());
+            if path.is_none() {
+                send("find", "", "135792468");
+                wait("a scan", &|| {
+                    first().is_some() && !state.lock().unwrap().unity.searching
+                });
+                let row = first().unwrap();
+                send("pin", &row.id, "true");
+                let found = || match state.lock().unwrap().unity.routes.get(&row.id) {
+                    Some(RouteState::Found(path)) => Some(path.clone()),
+                    Some(RouteState::Missing) => panic!("{compiler}: no path"),
+                    _ => None,
+                };
+                wait("a path", &|| found().is_some());
+                path = found();
+                places.push(row.instance);
+                send("match", &row.id, "864297531");
+                wait("three edits", &|| {
+                    if session.live() {
+                        send("match", &row.id, "864297531");
+                    }
+                    session.finished()
+                });
+            } else {
+                wait("the value", &|| first().is_some());
+                let row = first().unwrap();
+                assert_eq!(
+                    (row.group.as_str(), row.value.as_str()),
+                    (PATH, "135792468")
+                );
+                assert_eq!(Some(&row.id), path.as_ref());
+                places.push(row.instance);
+                let lock = Edit::Unity {
+                    action: row.group,
+                    id: row.id,
+                    kind: row.kind,
+                    value: "864297531".into(),
+                };
+                crate::state::toggle_lock(&mut state.lock().unwrap().held.locks, lock);
+                wait("the lock", &|| session.finished());
+            }
+            assert_eq!(session.disconnect().unwrap(), "Game exited.");
+        }
+        assert_ne!(places[0], places[1], "{compiler}");
+    }
+}

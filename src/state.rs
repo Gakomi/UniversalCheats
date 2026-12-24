@@ -22,6 +22,27 @@ pub enum ActorField {
 pub const PATH: &str = "path";
 /// Bridge action for search results, including desktop memory searches.
 pub const MATCH: &str = "match";
+/// How the path of a value in process memory starts. Its type and the routes to
+/// it follow, which only the memory search understands.
+pub const MEMORY: &str = "memory:";
+
+/// Whether a lock or pinned value is found through process memory by its path.
+pub fn is_memory_path(key: &LockKey) -> bool {
+    matches!(key, LockKey::Unity(action, path) if action == PATH && path.starts_with(MEMORY))
+}
+
+/// What is known about finding a pinned address again after a restart.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteState {
+    /// In percent.
+    Searching(u32),
+    /// The path under which it is found from now on.
+    Found(String),
+    Missing,
+    /// This path belongs to another version of the game.
+    Outdated,
+}
 
 /// Identifies one editable value, independent of what it is set to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -63,7 +84,8 @@ fn same(a: &Value, b: &Value) -> bool {
 
 /// A value pinned to the Quick tab. Unity, Unreal and Godot values are keyed by
 /// a path such as `Player/PlayerStats.hp`, which the bridge looks up again after
-/// a restart. Process addresses change every time, so only `kind` is saved.
+/// a restart. Values in process memory have one if a route to them was found.
+/// Of a mere address, which changes every time, only `kind` is saved.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuickEntry {
     pub key: LockKey,
@@ -92,12 +114,22 @@ impl QuickEntry {
         matches!(&self.key, LockKey::Unity(action, _) if action == MATCH)
     }
 
+    /// Found in process memory, by address or by path.
+    pub fn in_memory(&self) -> bool {
+        self.is_address() || is_memory_path(&self.key)
+    }
+
     /// Keeps the label and type of an address until the value is found again.
     pub fn unbind(&mut self) {
         if self.is_address() {
-            self.key = LockKey::Unity(MATCH.into(), String::new());
-            self.lock = None;
+            self.release();
         }
+    }
+
+    /// The same for a path which leads to the wrong value.
+    pub fn release(&mut self) {
+        self.key = LockKey::Unity(MATCH.into(), String::new());
+        self.lock = None;
     }
 
     pub fn is_unbound(&self) -> bool {
@@ -209,6 +241,9 @@ pub struct UnityState {
     pub matches: usize,
     #[serde(default)]
     pub searching: bool,
+    /// By the ID of a pinned address, or by path if it is outdated.
+    #[serde(default)]
+    pub routes: BTreeMap<String, RouteState>,
 }
 
 #[derive(Default, Deserialize, Serialize)]

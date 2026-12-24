@@ -26,7 +26,7 @@ use windows_sys::Win32::{
 pub(crate) struct Process {
     handle: OwnedHandle,
     exe: String,
-    limit: u64,
+    header: super::Header,
 }
 
 impl Process {
@@ -52,7 +52,7 @@ impl Process {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_lowercase(),
-            limit: super::address_limit(exe),
+            header: super::Header::read(exe),
         })
     }
 
@@ -74,11 +74,13 @@ impl Process {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    /// Private writable memory: heaps, stacks and the game's own data section.
-    pub(crate) fn regions(&self) -> io::Result<Vec<Range<u64>>> {
-        let mut regions = Vec::new();
+    /// Every mapping up to the last address a program can use.
+    fn mappings(&self) -> impl Iterator<Item = MEMORY_BASIC_INFORMATION> {
         let mut address = 0u64;
-        while address < self.limit {
+        std::iter::from_fn(move || {
+            if address >= self.header.limit {
+                return None;
+            }
             // SAFETY: the structure is plain data and valid when zeroed.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: `info` is writable and its size is passed along.
@@ -90,33 +92,42 @@ impl Process {
                     size_of::<MEMORY_BASIC_INFORMATION>(),
                 )
             };
-            if size == 0 {
-                break;
-            }
-            let start = info.BaseAddress as u64;
-            let Some(end) = start
+            let end = (info.BaseAddress as u64)
                 .checked_add(info.RegionSize as u64)
-                .filter(|end| *end > address)
-            else {
-                break;
-            };
-            let writable = info.Protect & PAGE_GUARD == 0
-                && info.Protect
-                    & (PAGE_READWRITE
-                        | PAGE_WRITECOPY
-                        | PAGE_EXECUTE_READWRITE
-                        | PAGE_EXECUTE_WRITECOPY)
-                    != 0;
-            if info.State == MEM_COMMIT
-                && writable
-                && end <= self.limit
-                && (info.Type == MEM_PRIVATE || info.Type == MEM_IMAGE && self.own_image(start))
-            {
-                regions.push(start..end);
-            }
+                .filter(|end| size != 0 && *end > address)?;
             address = end;
-        }
-        Ok(regions)
+            Some(info)
+        })
+    }
+
+    /// Private writable memory: heaps, stacks and the game's own data section.
+    pub(crate) fn regions(&self) -> io::Result<Vec<Range<u64>>> {
+        const WRITABLE: u32 =
+            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        let regions = self.mappings().filter_map(|info| {
+            let start = info.BaseAddress as u64;
+            let range = start..start + info.RegionSize as u64;
+            let own = info.State == MEM_COMMIT
+                && info.Protect & PAGE_GUARD == 0
+                && info.Protect & WRITABLE != 0
+                && range.end <= self.header.limit
+                && (info.Type == MEM_PRIVATE || info.Type == MEM_IMAGE && self.own_image(start));
+            own.then_some(range)
+        });
+        Ok(regions.collect())
+    }
+
+    /// Where the program file is loaded.
+    pub(super) fn image(&self) -> Option<super::route::Image> {
+        let mut images = self.mappings().filter(|info| info.Type == MEM_IMAGE);
+        let first = images.find(|info| self.own_image(info.BaseAddress as u64))?;
+        let base = first.AllocationBase as u64;
+        let read = |at: u64, buffer: &mut [u8]| self.read(at, buffer);
+        Some(super::route::Image {
+            range: base..base + super::Header::size(read, base)?,
+            stamp: self.header.stamp,
+            wide: self.header.wide,
+        })
     }
 
     /// Whether an image section belongs to the game and not to a library.
@@ -141,8 +152,9 @@ impl Process {
     pub(crate) fn read(&self, address: u64, buffer: &mut [u8]) -> usize {
         let mut count = 0;
         // SAFETY: the buffer is writable for its whole length. An invalid
-        // address in the other process only makes the call fail.
-        let ok = unsafe {
+        // address in the other process only makes the call fail, and `count`
+        // has what was read before it.
+        unsafe {
             ReadProcessMemory(
                 self.handle.as_raw_handle(),
                 address as *const c_void,
@@ -151,7 +163,7 @@ impl Process {
                 &mut count,
             )
         };
-        if ok == 0 { 0 } else { count }
+        count.min(buffer.len())
     }
 
     pub(crate) fn write(&self, address: u64, bytes: &[u8]) -> bool {

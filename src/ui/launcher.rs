@@ -91,7 +91,7 @@ impl Trainer {
     /// locks and speed.
     fn started(&mut self, title: String) {
         let Some(game) = &self.game else { return };
-        self.quick.restore(&self.state);
+        self.quick.restore(&self.state, false);
         self.recent.launched(Recent {
             path: self.selection.clone(),
             engine: game.engine,

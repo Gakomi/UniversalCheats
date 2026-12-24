@@ -602,6 +602,115 @@ fn unreal_games_have_two_searches() {
     assert!(!has(&texts, RAM) && !has(&texts, "7FF61234ABC0"));
 }
 
+/// A pinned address turns into the path by which it is found again, with its
+/// lock, and is opened by itself in the next session.
+#[test]
+fn pinned_addresses_become_lasting_paths() {
+    use crate::state::{LockKey, MATCH, PATH, RouteState};
+    const PATHS: &str = "memory:Int:7|8520>100*ac0>[3:1/60]8>10";
+    let ctx = egui::Context::default();
+    let mut trainer = demo(EngineKind::Unreal, "Star Voyage", Scripts::Unreal);
+    trainer.install_style(&ctx);
+    let has = |texts: &[(String, egui::Rect)], text: &str| texts.iter().any(|t| t.0.contains(text));
+    let click = |trainer: &mut Trainer, title: &str| {
+        let texts = deck_frame(&ctx, trainer, None);
+        let place = texts.iter().find(|(text, _)| text.starts_with(title));
+        let place = place.unwrap_or_else(|| panic!("no {title} in {texts:?}")).1;
+        deck_frame(&ctx, trainer, Some(place.center()))
+    };
+    click(&mut trainer, "Search by Value");
+    click(&mut trainer, RAM);
+    click(&mut trainer, "☆");
+    click(&mut trainer, "🔒");
+    let row = trainer.ram.state.lock().unwrap().unity.rows[0].clone();
+    let route = |trainer: &Trainer, state: RouteState| {
+        let data = &mut trainer.ram.state.lock().unwrap().unity;
+        data.routes.insert(row.id.clone(), state);
+    };
+    route(&trainer, RouteState::Searching(40));
+    let texts = click(&mut trainer, "★ Quick (1)");
+    assert!(has(&texts, "finding a lasting path… 40%") && !has(&texts, "↻"));
+    route(&trainer, RouteState::Missing);
+    let texts = deck_frame(&ctx, &mut trainer, None);
+    assert!(has(&texts, "only until the game closes"));
+    trainer.ram.state.lock().unwrap().held.outbox.clear();
+    click(&mut trainer, "↻");
+    {
+        let held = &trainer.ram.state.lock().unwrap().held;
+        let sent = serde_json::to_value(&held.outbox).unwrap();
+        assert_eq!(
+            (&sent[0]["action"], &sent[0]["id"]),
+            (&"route".into(), &row.id.clone().into())
+        );
+    }
+
+    route(&trainer, RouteState::Found(PATHS.into()));
+    trainer.ram.state.lock().unwrap().held.outbox.clear();
+    deck_frame(&ctx, &mut trainer, None);
+    assert_eq!(trainer.quick.paths(), [PATHS]);
+    let own = LockKey::Unity(PATH.into(), PATHS.into());
+    {
+        let state = &mut *trainer.ram.state.lock().unwrap();
+        assert!(state.held.followed[PATHS].pinned && state.held.locks.contains_key(&own));
+        let old = LockKey::Unity(MATCH.into(), row.id.clone());
+        assert!(!state.held.locks.contains_key(&old));
+        let sent = serde_json::to_value(&state.held.outbox).unwrap();
+        assert_eq!(
+            (&sent[0]["action"], &sent[0]["value"]),
+            (&"pin".into(), &"false".into())
+        );
+        // The answer of the engine.
+        state.unity.routes.clear();
+        state.unity.rows.push(UnityRow {
+            id: PATHS.into(),
+            group: PATH.into(),
+            ..row.clone()
+        });
+    }
+    let texts = deck_frame(&ctx, &mut trainer, None);
+    assert!(
+        has(&texts, "7FF61234ABC0 · i32 · lasting path"),
+        "{texts:?}"
+    );
+    // The buttons fit beside the larger amounts for money as well.
+    trainer.quick.name_first("Gold");
+    let texts = deck_frame(&ctx, &mut trainer, None);
+    assert!(has(&texts, "+10,000"));
+    let unbind = texts.iter().find(|(text, _)| text == "Unbind").unwrap().1;
+    assert!(unbind.right() < 1280. / DECK_ZOOM - 8., "{unbind:?}");
+    // The result of the scan is the same value: pinned and locked.
+    let texts = click(&mut trainer, "Search by Value");
+    assert!(has(&texts, "7FF61234ABC0") && has(&texts, "Unlock All (1)"));
+    assert!(!has(&texts, "☆"));
+    click(&mut trainer, "🔓 Unlock All (1)");
+    assert!(trainer.ram.state.lock().unwrap().held.locks.is_empty());
+
+    // The game ends and starts again. Only what has a path is still there, and
+    // it is not locked before the user has seen it.
+    trainer.disconnect();
+    assert_eq!(trainer.quick.paths(), [PATHS]);
+    let texts = click(&mut trainer, "★ Quick (1)");
+    assert!(has(&texts, "Memory · i32 · lasting path"));
+    trainer.ram = ram::Ram::test();
+    trainer.session = Some(Session::test());
+    trainer.quick.restore(&trainer.state, false);
+    assert!(trainer.state.lock().unwrap().held.followed.is_empty());
+    trainer.quick.restore(&trainer.ram.state, true);
+    {
+        let state = &mut *trainer.ram.state.lock().unwrap();
+        assert!(state.held.followed[PATHS].pinned && state.held.locks.is_empty());
+        state
+            .unity
+            .routes
+            .insert(PATHS.into(), RouteState::Outdated);
+    }
+    let texts = deck_frame(&ctx, &mut trainer, None);
+    assert!(has(&texts, "The game was updated"));
+    let texts = click(&mut trainer, "Unbind");
+    assert!(has(&texts, "Saved name") && trainer.quick.paths().is_empty());
+    assert!(trainer.ram.state.lock().unwrap().held.followed.is_empty());
+}
+
 /// A name, the game, and what to click to get there.
 type Screen = (&'static str, EngineKind, Scripts, &'static [&'static str]);
 

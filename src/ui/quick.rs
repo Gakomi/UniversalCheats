@@ -14,8 +14,8 @@ use crate::{
     config::{QuickList, Unsaved},
     detector::{EngineKind, Game},
     state::{
-        ActorField, Followed, GameState, Held, LockKey, MATCH, PATH, QuickEntry, SharedState,
-        UnityRow, UnityState, toggle_lock,
+        ActorField, Followed, GameState, Held, LockKey, MATCH, MEMORY, PATH, QuickEntry,
+        RouteState, SharedState, UnityRow, UnityState, is_memory_path, toggle_lock,
     },
     translator::Translator,
 };
@@ -548,10 +548,11 @@ impl Quick {
     }
 
     /// Follows the pinned values and holds the saved locks in a session that has
-    /// just started.
-    pub(super) fn restore(&self, state: &SharedState) {
+    /// just started. `apart` is for the memory of an Unreal game.
+    pub(super) fn restore(&self, state: &SharedState, apart: bool) {
         let held = &mut state.lock().unwrap().held;
-        for entry in &self.list.entries {
+        let entries = self.list.entries.iter();
+        for entry in entries.filter(|e| is_apart(self.engine, e) == apart) {
             follow_entry(held, entry);
             if let Some(lock) = &entry.lock {
                 held.locks.insert(lock.key(), lock.clone());
@@ -559,12 +560,51 @@ impl Quick {
         }
     }
 
-    /// Notes which pinned values are locked in this session.
+    /// Whether such a session can find values as soon as the game runs.
+    pub(super) fn needs_memory(&self) -> bool {
+        let mut entries = self.list.entries.iter();
+        entries.any(|e| is_apart(self.engine, e) && is_memory_path(&e.key))
+    }
+
+    /// Pinned addresses get the path by which they are found from now on.
+    pub(super) fn adopt(&mut self, state: &SharedState) {
+        let state = &mut *state.lock().unwrap();
+        for (id, route) in &state.unity.routes {
+            let own = LockKey::Unity(MATCH.into(), id.clone());
+            let (RouteState::Found(path), Some(index)) = (route, self.position(&own)) else {
+                continue;
+            };
+            let (held, key) = (&mut state.held, path_key(path));
+            let known = self.position(&key).is_some();
+            let entry = &mut self.list.entries[index];
+            held.outbox
+                .push_back(command("pin", id, &entry.kind, "false".into()));
+            held.followed.entry(path.clone()).or_default().pinned = true;
+            if let Some(Edit::Unity { kind, value, .. }) = held.locks.remove(&own) {
+                let lock = command(PATH, path, &kind, value);
+                held.locks.insert(key.clone(), lock);
+            }
+            if let Some(typed) = self.editor.0.remove(&own) {
+                self.editor.0.insert(key.clone(), typed);
+            }
+            if known {
+                // Found by hand although it was in the list already.
+                self.list.entries.remove(index);
+            } else {
+                entry.key = key;
+            }
+            self.unsaved.mark();
+        }
+    }
+
+    /// Notes which pinned values are locked in this session. Those in memory are
+    /// not locked again by themselves: the user has to see first that the path
+    /// still leads to the right value.
     pub(super) fn remember_locks(&mut self, state: &SharedState) {
         let locks = &state.lock().unwrap().held.locks;
         for entry in &mut self.list.entries {
             let lock = locks.get(&entry.key);
-            if !entry.is_address() && entry.lock.as_ref() != lock {
+            if !entry.in_memory() && entry.lock.as_ref() != lock {
                 entry.lock = lock.cloned();
                 self.unsaved.mark();
             }
@@ -574,6 +614,7 @@ impl Quick {
     /// Keeps the list up to date with the running game.
     pub(super) fn sync(&mut self, session: Option<&Session>, state: &SharedState) {
         let Some(session) = session else { return };
+        self.adopt(state);
         self.remember_locks(state);
         let live = session.live();
         if std::mem::replace(&mut self.connected, live)
@@ -647,6 +688,14 @@ impl Quick {
         followed: &'a BTreeMap<String, Followed>,
         row: &UnityRow,
     ) -> Option<&'a String> {
+        if row.group == MATCH && row.class_name.is_empty() {
+            // Another way to the same address.
+            let mut paths = followed.keys().filter(|path| path.starts_with(MEMORY));
+            return paths.find(|path| {
+                data.row(PATH, path)
+                    .is_some_and(|now| now.instance == row.instance && now.kind == row.kind)
+            });
+        }
         let base = path_of(self.engine?, row);
         followed
             .range(base.clone()..)
@@ -679,14 +728,14 @@ impl Quick {
     /// Follows a row by its path from now on. Memory addresses have none, and
     /// their rows no class.
     fn follow(&self, data: &UnityState, held: &mut Held, row: &UnityRow) -> Option<String> {
+        if let Some(path) = self.path(data, &held.followed, row) {
+            return Some(path.clone());
+        }
         let engine = self.engine.filter(|e| match e {
             EngineKind::WolfRpg | EngineKind::GenericMemory => false,
             EngineKind::Unreal => !row.class_name.is_empty(),
             _ => true,
         })?;
-        if let Some(path) = self.path(data, &held.followed, row) {
-            return Some(path.clone());
-        }
         let base = path_of(engine, row);
         let path = std::iter::once(base.clone())
             .chain((2..).map(|n| format!("{base} [{n}]")))
@@ -754,7 +803,11 @@ impl Quick {
             if let Some(typed) = self.editor.0.remove(&own) {
                 self.editor.0.insert(path_key(&path), typed);
             }
-            self.push(QuickEntry::new(path_key(&path)));
+            let mut entry = QuickEntry::new(path_key(&path));
+            if entry.in_memory() {
+                entry.kind.clone_from(&row.kind);
+            }
+            self.push(entry);
         } else {
             let own = LockKey::Unity(row.group.clone(), row.id.clone());
             self.push(QuickEntry::new(own));
@@ -762,7 +815,7 @@ impl Quick {
         }
     }
 
-    /// Gives an entry of a WOLF RPG game its address in this session.
+    /// Gives an entry its address in this session.
     fn bind(&mut self, index: usize, row: &UnityRow, held: &mut Held) {
         let entry = &mut self.list.entries[index];
         entry.key = LockKey::Unity(MATCH.into(), row.id.clone());
@@ -772,11 +825,15 @@ impl Quick {
         self.unsaved.mark();
     }
 
-    /// Offers saved WOLF RPG entries which have no address yet.
-    pub(super) fn bind_menu(&mut self, ui: &mut Ui, row: &UnityRow, held: &mut Held) {
-        if self
-            .position(&LockKey::Unity(MATCH.into(), row.id.clone()))
-            .is_some()
+    /// Offers saved entries which have no address yet.
+    pub(super) fn bind_menu(
+        &mut self,
+        ui: &mut Ui,
+        data: &UnityState,
+        row: &UnityRow,
+        held: &mut Held,
+    ) {
+        if self.pinned(data, held, row).is_some()
             || !self.list.entries.iter().any(QuickEntry::is_unbound)
         {
             return;
@@ -797,12 +854,22 @@ impl Quick {
         .on_hover_text("Use this result for a saved entry of the Quick tab");
     }
 
-    /// The label of a pinned WOLF RPG address.
-    pub(super) fn label(&self, row: &UnityRow) -> Option<&str> {
-        let index = self.position(&LockKey::Unity(MATCH.into(), row.id.clone()))?;
+    fn pinned(&self, data: &UnityState, held: &Held, row: &UnityRow) -> Option<usize> {
+        let (action, id) = self.address(data, held, row);
+        self.position(&LockKey::Unity(action, id))
+    }
+
+    /// The label of a pinned address.
+    pub(super) fn label(&self, data: &UnityState, held: &Held, row: &UnityRow) -> Option<&str> {
+        let index = self.pinned(data, held, row)?;
         Some(&self.list.entries[index].label)
             .filter(|l| !l.is_empty())
             .map(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub(super) fn name_first(&mut self, label: &str) {
+        self.list.entries[0].label = label.into();
     }
 
     #[cfg(test)]
@@ -853,10 +920,10 @@ impl Quick {
         let mut state = state.lock().unwrap();
         let state: &mut GameState = &mut state;
         let live = session.filter(|s| s.live());
-        // Addresses of an Unreal game belong to a session of their own.
         let mut memory = ram.state.lock().unwrap();
-        let apart = |entry: &QuickEntry| engine == EngineKind::Unreal && entry.is_address();
-        self.form(ui, engine, &mut state.held, session.is_some());
+        let apart = |entry: &QuickEntry| is_apart(Some(engine), entry);
+        let far = ram.live().map(|_| &mut memory.held);
+        self.form(ui, engine, &mut state.held, far, session.is_some());
         if !self.note.is_empty() {
             widgets::banner(ui, &self.note);
         }
@@ -865,10 +932,11 @@ impl Quick {
             ui.weak("Choose ☆ next to any value to pin it here, or add one above. The list is saved for this game.");
             return;
         }
-        ui.weak(match (engine, live) {
-            (EngineKind::WolfRpg | EngineKind::GenericMemory, _) => "Addresses change at every start, so only names and types are saved. Scan for the value, then choose Bind… next to the result.",
-            (_, None) => "Saved for this game. Values appear once it is connected, and locked ones are held again.",
-            _ if self.list.entries.iter().any(apart) => "Saved for this game, including names and locks. Addresses in Process RAM change at every start: scan for the value, then choose Bind… next to the result.",
+        let mut memory_entries = self.list.entries.iter().filter(|e| e.in_memory());
+        ui.weak(match (memory_entries.next(), live) {
+            (Some(_), _) if self.list.entries.iter().any(QuickEntry::is_address) => "Saved for this game. Addresses in memory change at every start, so a lasting path to each value is searched. Without one, scan again after a restart and choose Bind… next to the result.",
+            (Some(_), _) => "Saved for this game. Values in memory are found again by their path. Check them after a restart, then lock them again.",
+            (None, None) => "Saved for this game. Values appear once it is connected, and locked ones are held again.",
             _ => "Saved for this game, including names and locks.",
         });
         if live.or(ram.live()).is_some() {
@@ -970,10 +1038,22 @@ impl Quick {
             {
                 ui.add(egui::Label::new(RichText::new(english).weak()).truncate());
             }
+            if let LockKey::Unity(_, id) = &key
+                && state.unity.routes.get(id) == Some(&RouteState::Missing)
+                && ui
+                    .small_button("↻")
+                    .on_hover_text("Search again for a path that lasts after a restart. It helps to do this at another place in the game.")
+                    .clicked()
+            {
+                let search = command("route", id, "", String::new());
+                state.held.outbox.push_back(search);
+            }
             let width = if stacked {
                 ui.available_width()
             } else {
-                ui.available_width() - editor_width(ui.max_rect().width())
+                // Values in memory have the button Unbind, too.
+                let unbind = if entry.in_memory() { 72. } else { 0. };
+                ui.available_width() - editor_width(ui.max_rect().width()) - unbind
             };
             name_label(ui, width.max(60.), &name);
             if !stacked {
@@ -1008,21 +1088,33 @@ impl Quick {
             });
         }
         if unbind {
-            if let LockKey::Unity(_, id) = &key {
-                state
-                    .held
-                    .outbox
-                    .push_back(command("pin", id, &entry.kind, "false".into()));
+            match &key {
+                LockKey::Unity(action, path) if action == PATH => {
+                    state.held.followed.remove(path);
+                }
+                LockKey::Unity(_, id) => {
+                    let unpin = command("pin", id, &entry.kind, "false".into());
+                    state.held.outbox.push_back(unpin);
+                }
+                _ => (),
             }
             state.held.locks.remove(&key);
-            entry.unbind();
+            entry.release();
             self.unsaved.mark();
         }
         removed
     }
 
     /// Adding values by hand, and sharing the list.
-    fn form(&mut self, ui: &mut Ui, engine: EngineKind, held: &mut Held, connected: bool) {
+    /// `far` is for the memory of an Unreal game.
+    fn form(
+        &mut self,
+        ui: &mut Ui,
+        engine: EngineKind,
+        held: &mut Held,
+        far: Option<&mut Held>,
+        connected: bool,
+    ) {
         let kinds = forms(engine);
         let mut add = false;
         ui.horizontal_wrapped(|ui| {
@@ -1068,7 +1160,7 @@ impl Quick {
         });
         if let Some(result) = self.share.take(ui, engine) {
             self.note = match result {
-                Ok(entries) => self.merge(engine, entries, held, connected),
+                Ok(entries) => self.merge(engine, entries, held, far, connected),
                 Err(note) => note,
             };
         }
@@ -1107,6 +1199,11 @@ impl Quick {
     }
 }
 
+/// The memory of an Unreal game belongs to a session of its own.
+fn is_apart(engine: Option<EngineKind>, entry: &QuickEntry) -> bool {
+    engine == Some(EngineKind::Unreal) && entry.in_memory()
+}
+
 fn follow_entry(held: &mut Held, entry: &QuickEntry) {
     if let LockKey::Unity(action, path) = &entry.key
         && action == PATH
@@ -1123,6 +1220,7 @@ impl Quick {
         engine: EngineKind,
         entries: Vec<QuickEntry>,
         held: &mut Held,
+        mut far: Option<&mut Held>,
         connected: bool,
     ) -> String {
         let (mut added, mut known, mut unusable) = (0, 0, 0);
@@ -1139,8 +1237,14 @@ impl Quick {
                 known += 1;
                 continue;
             }
-            entry.lock.take_if(|lock| !lockable(lock));
-            if connected {
+            let memory = is_memory_path(&entry.key);
+            entry.lock.take_if(|lock| memory || !lockable(lock));
+            if is_apart(Some(engine), &entry) {
+                // Without its session yet, `restore` follows it.
+                if let Some(far) = &mut far {
+                    follow_entry(far, &entry);
+                }
+            } else if connected {
                 follow_entry(held, &entry);
                 if let Some(lock) = &entry.lock {
                     held.locks.insert(lock.key(), lock.clone());
@@ -1184,6 +1288,15 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
                 && !entry.label.is_empty()
                 && MEMORY_KINDS.iter().any(|kind| kind.0 == entry.kind)
         }
+        (
+            LockKey::Unity(_, path),
+            EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Unreal,
+        ) if is_memory_path(&entry.key) => {
+            path.len() <= 4000
+                && path.chars().all(|c| c.is_ascii_graphic())
+                && MEMORY_KINDS.iter().any(|kind| kind.0 == entry.kind)
+                && memory_kind(path) == entry.kind
+        }
         (LockKey::Unity(..), EngineKind::WolfRpg | EngineKind::GenericMemory) => false,
         (LockKey::Unity(action, path), _) => {
             action == PATH
@@ -1198,7 +1311,13 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
     }
 }
 
-/// The current value. Returns whether to take back a WOLF RPG address.
+/// The type of a value in process memory, from its path.
+fn memory_kind(path: &str) -> &str {
+    let rest = path.strip_prefix(MEMORY).unwrap_or_default();
+    rest.split(':').next().unwrap_or_default()
+}
+
+/// The current value. Returns whether to take back an address or memory path.
 #[allow(clippy::too_many_arguments)]
 fn value(
     ui: &mut Ui,
@@ -1218,15 +1337,17 @@ fn value(
             *message = submit(session, &mut state.held.locks, edit);
         }
     } else if live.is_some() {
-        ui.weak(if unbound {
-            "Not bound yet"
-        } else {
-            "Not in the game right now"
+        let outdated = |id| state.unity.routes.get(id) == Some(&RouteState::Outdated);
+        ui.weak(match key {
+            _ if unbound => "Not bound yet",
+            LockKey::Unity(_, id) if outdated(id) => "The game was updated · scan again",
+            _ => "Not in the game right now",
         });
     }
+    let address = matches!(key, LockKey::Unity(action, _) if action == MATCH);
     live.is_some()
         && !unbound
-        && matches!(key, LockKey::Unity(action, _) if action == MATCH)
+        && (address || is_memory_path(key))
         && ui
             .small_button("Unbind")
             .on_hover_text("Keep the name and choose another address")
@@ -1315,7 +1436,24 @@ pub(super) fn describe(
             let (address, kind) = id.split_once(' ').unwrap_or_default();
             match address {
                 "" => "Saved name".into(),
-                _ => format!("{:0>8} · {}", address.to_uppercase(), kind_label(kind)),
+                _ => {
+                    let route = match state.unity.routes.get(id) {
+                        Some(RouteState::Searching(part)) => {
+                            format!(" · finding a lasting path… {part}%")
+                        }
+                        Some(RouteState::Missing) => " · only until the game closes".into(),
+                        _ => String::new(),
+                    };
+                    let address = address.to_uppercase();
+                    format!("{address:0>8} · {}{route}", kind_label(kind))
+                }
+            }
+        }
+        LockKey::Unity(_, path) if is_memory_path(key) => {
+            let kind = kind_label(memory_kind(path));
+            match state.unity.row(PATH, path) {
+                Some(row) => format!("{} · {kind} · lasting path", row.name),
+                None => format!("Memory · {kind} · lasting path"),
             }
         }
         LockKey::Unity(_, path) => path.clone(),

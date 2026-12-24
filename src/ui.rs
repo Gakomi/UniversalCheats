@@ -658,7 +658,8 @@ impl Trainer {
             self.disconnect();
         }
         self.quick.sync(self.session.as_ref(), &self.state);
-        self.ram.sync(&mut self.quick);
+        let running = self.game.as_ref().filter(|_| self.session.is_some());
+        self.ram.sync(&mut self.quick, running);
         self.quick.save_when_due(ctx);
         if let Some(speed) = self.state.lock().unwrap().held.chosen_speed.take() {
             self.recent.set_speed(&self.selection, speed);

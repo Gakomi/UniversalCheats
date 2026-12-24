@@ -216,16 +216,17 @@ fn result(
         quick.star_row(ui, data, row, held);
         ui.monospace(&row.name);
         ui.weak(quick::kind_label(&row.kind));
-        let name = quick.label(row).unwrap_or_default().to_owned();
+        let label = quick.label(data, held, row).map(str::to_owned);
+        let name = label.clone().unwrap_or_default();
         if let Some(edit) = quick.editor.show(ui, &now, &name) {
             send(held, edit);
         }
-        quick.bind_menu(ui, row, held);
+        quick.bind_menu(ui, data, row, held);
         if let Some(previous) = &row.previous {
             scan::previous_label(ui, previous);
         }
-        if let Some(label) = quick.label(row) {
-            let label = translator.display_with_original(label);
+        if let Some(label) = label {
+            let label = translator.display_with_original(&label);
             ui.add(egui::Label::new(label).truncate());
         }
     });

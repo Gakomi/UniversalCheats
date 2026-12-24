@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.3
+# UniversalCheats · v0.4.4
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -213,12 +213,14 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - `ENGINE` and `FAMILIES` name the modules of the engine and its plugins, whose
   lists, maps and structs are skipped, and whose plain objects are not searched.
   `CONTENT` names types and assets.
-- **DragonSword Awakening** (5.3.2), checked in a copy: the currencies are in
-  `DsClientLocalPlayer` +0xAC0, a `TMap` by item type of `TMap`s by item ID of
-  shared `FDItemInfo` (amount at +0x10). None of it is registered with Unreal
-  (`DClientInventoryController` has 0 properties), so Lua cannot see it. It is
-  also only a copy for the screen: the game's internal server checks its own
-  amount, refuses what that does not cover, and replaces the copy after a purchase.
+- **DragonSword Awakening** (5.3.2), checked in a copy. An internal server
+  keeps the real amounts: its player object has a `std::map` by item ID of
+  shared items (32-bit amount at +0x10). Editing one counts for purchases and
+  the screen follows after the next one. `DsClientLocalPlayer` +0xAC0 is only a
+  copy for the screen, a `TMap` by item type of `TMap`s by item ID of shared
+  `FDItemInfo` (amount at +0x10), which the server replaces after a purchase. So
+  a scan before and after spending leaves just the real one. None of this is
+  registered with Unreal, so Lua cannot see it.
 - Search by Value sends `{"cmd":"value_scan","mode":…,"value":…}` with the modes
   `exact_value`, `unknown`, `exact`, `increased`, `decreased`, `changed`,
   `unchanged` and `clear` (`Session::value_scan`). It does not share the limits
@@ -236,7 +238,8 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   forgets addresses, pins and locks when the process ends, and never ends the
   game itself. Linux needs `adopt_descendants` before the launch for it. The
   page is the one of the generic mode. In the Quick tab, entries with
-  `is_address()` belong to this state and all others to the bridge.
+  `in_memory()` belong to this state and all others to the bridge. `Ram::sync`
+  opens it by itself if one of them has a path.
 - `SETTINGS` in `unreal.rs` rewrites a temporary `UE4SS-settings.ini`. Only
   the engine tick and load map hooks stay on.
 - The mailbox round trip uses stock Lua with mock UE4SS objects. A Wine test
@@ -344,8 +347,25 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - Each `Search` retains a single numeric type. All runs i32/i64/f32/f64
   and interleaves results. Short and byte scans use two- and one-byte
   strides. Unknown snapshots share a 1 GiB budget. Pausing periodic
-  snapshots leaves the lock loop active. Quick saves labels and type tags;
-  use Bind after a restart.
+  snapshots leaves the lock loop active. A chunk whose start was released since
+  it was listed is still read behind the gap (`read_parts`).
+- **Paths in memory** (`generic_memory/route.rs`): after `pin`, `find` goes
+  backwards from the value to the data of the program file in up to ten levels
+  (a `std::map` takes two). Every level reads all writable memory once, which
+  takes about 3 to 9 s for 6 GB in total.
+  Up to five routes of similar cost are kept. A route checks the class pointer
+  of each object it passes. `UObject`s end after `PropertiesSize`, objects of
+  shared pointers begin at their counters, and entries of a `TMap` or of the
+  `std::map` of Microsoft's compiler are found by key. `TMap` and `UObject` are
+  known for 64-bit games only. Maps with text as key are not followed.
+  A route with a key near its end beats all others, which may come from an open
+  menu and lead to another item later. Otherwise most independent routes win.
+- The snapshot reports the state of each pinned address in `routes`.
+  `Quick::adopt` then replaces the entry with the action `path` and the text
+  `memory:<kind>:<stamp>|<route>|…`. `stamp` is a hash of the first 4 KB of the
+  program file, so another version of the game resolves nothing. Locks of such
+  paths are never saved: for 40 random objects of DragonSword in two later starts,
+  55 of 80 lookups were right, 2 wrong and the rest found nothing.
 
 - `detector.rs::wolf` needs an `.exe` plus `Data.wolf`, `Data/*.wolf`, a
   `Data.pak` starting with `DX`, or unpacked `BasicData/` and `MapData/`.
@@ -424,8 +444,9 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   then at growing intervals. A lock with action `path` follows it by itself.
 - While a value is pinned, every tab edits and locks it under its path
   (`Quick::address`), or it could be locked twice.
-- Both memory modes keep `pin`. Their entries lose address and lock at the end of the
-  session (`QuickEntry::unbind`) and get a new address through **Bind…**.
+- Both memory modes keep `pin`. An entry without a path in memory loses its address and
+  lock at the end of the session (`QuickEntry::unbind`) and gets a new address
+  through **Bind…**.
 
 ## Ren'Py
 
