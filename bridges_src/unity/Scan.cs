@@ -149,19 +149,19 @@ namespace UniversalCheats
     /// The parts of names which a scan looks for.
     internal sealed class ScanNames
     {
-        private readonly string owner, type, field;
+        private readonly string owner, type, member;
         public ScanNames(Command request)
         {
             owner = (request.@object ?? "").Trim();
             type = (request.@class ?? "").Trim();
-            field = (request.field ?? "").Trim();
+            member = (request.field ?? "").Trim();
         }
-        public bool Any => owner == "" && type == "" && field == "";
+        public bool Any => owner == "" && type == "" && member == "";
         private static bool Fits(string name, string part) => part == "" || (name ?? "").IndexOf(part, StringComparison.OrdinalIgnoreCase) >= 0;
         public bool Object(string name, string typeName) => Fits(name, owner) && Fits(typeName, type);
         /// The name of a value is only made if it is needed.
-        public bool Field(Func<string> name) => field == "" || Fits(name(), field);
-        public bool AnyField => field == "";
+        public bool Field(Func<string> name) => member == "" || Fits(name(), member);
+        public bool AnyField => member == "";
     }
 
     /// A list that never copies all of its items to make room.
