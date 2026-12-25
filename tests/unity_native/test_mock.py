@@ -16,7 +16,7 @@ from trainer import TOKEN, Trainer
 
 CONTROL = "static/Game.Control."
 HERO = "Hero/Game.Player."
-STRIPPED = False
+STRIPPED = MONO = False
 
 
 class Game:
@@ -73,10 +73,15 @@ def matches(t):
     return {f'{r["owner"]}/{r["className"]}.{r["name"]}' for r in t.rows("match")}
 
 
+def refused(t, text, wanted):
+    t.ask(text)
+    message(t, wanted)
+
+
 def connect(t):
     t.accept(20)
     t.wait()
-    assert set(t.state) == {"scale", "speed_available", "rows", "message", "matches", "searching"}, t.state.keys()
+    assert set(t.state) == {"scale", "speed_available", "rows", "message", "matches", "searching", "scan"}, t.state.keys()
     assert t.state["scale"] == 1 and t.state["speed_available"] and t.state["message"] == ""
     pin(t, *(CONTROL + name for name in ("action", "done", "saves", "handles")))
 
@@ -120,6 +125,7 @@ HEALTHY = {
     "bag.count": ("Int", "51"), "bag.label": ("String", "bag"),
     "items[0].count": ("Int", "61"), "items[0].label": ("String", "sword"),
     "items[1].count": ("Int", "62"), "items[1].label": ("String", "potion"),
+    "state": ("Enum", "Falling"),
     'counts["wood"]': ("Int", "71"), 'counts["stone/raw"]': ("Int", "73"),
 }
 
@@ -149,15 +155,19 @@ def test_filter(t):
     for text, wanted in (("ui.TEXT", {"Label/UnityEngine.UI.Text.m_FontSize"}), ("enemy", {"Enemy/Game.Enemy.health"})):
         t.send("class", text)
         t.wait(lambda s: set(fields(t)) == wanted, 5, f"class {text}, now {set(fields(t))}")
+    # Vectors would fill the list, so they need a name.
+    t.send("class", "Hero")
+    t.wait(lambda s: HERO + "position.z" in fields(t), 5, "a vector")
+    assert fields(t)[HERO + "position.z"]["value"] == "9.25"
     t.send("class")
-    t.wait(lambda s: len(fields(t)) > 20)
+    t.wait(lambda s: len(fields(t)) > 20 and HERO + "position.z" not in fields(t))
 
 
 def test_edits(t):
     rows = fields(t)
     new = {"health": "-7", "speed": "0.1", "score": "1e-05", "alive": "True", "gold": "-9000000000000000000", "huge": "9000000000000000000",
            "tiny": "127", "title": 'new "ß" \\ 🐉\n', "Level": "9", "ammo[2]": "34", "stats.inner.deep": "-44", "items[1].count": "63",
-           'counts["wood"]': "2147483647"}
+           "state": "Running", 'counts["wood"]': "2147483647"}
     for name, text in new.items():
         t.send("field", rows[HERO + name]["id"], rows[HERO + name]["kind"], text)
     ids = {name: rows[HERO + name]["id"] for name in new}
@@ -169,6 +179,11 @@ def test_edits(t):
         t.send("field", health, kind, text)
         message(t, wanted)
         t.send("view", "field")
+    state = rows[HERO + "state"]["id"]
+    t.send("field", state, "Enum", "Flying")
+    message(t, "This choice does not exist. Enter one of its names.")
+    t.send("field", state, "Enum", " idle ")
+    t.wait(lambda s: value(t, "field", state) == "Idle")
     t.send("field", "1:2:3.4", "Int", "1")
     message(t, "This value disappeared. Scan again.")
     assert value(t, "field", health) == "-7"
@@ -179,68 +194,164 @@ def test_edits(t):
 
 def test_scans(t):
     t.send("view", "match")
-    assert t.search("find", value="100")[0] == 2 and matches(t) == {HERO + "health", HERO + "speed"}, matches(t)
-    assert t.search("find", value="99.6")[0] == 1 and matches(t) == {HERO + "speed"}
-    assert t.search("find", value="99.5")[0] == 0
-    assert t.search("find", value="5000000001")[0] == 1
-    t.send("find", value="many")
-    message(t, "Enter a number")
-    # A number that is not known, as with a health bar.
-    everything = t.search("find", value="")[0]
-    assert everything > 25, everything
+    refused(t, "next exact 100", "Start with First Scan.")
+    assert t.scan("first exact 100")[0] == 2 and matches(t) == {HERO + "health", HERO + "speed"}, matches(t)
+    report = t.state["scan"]
+    assert (report["engine"], report["generation"], report["objects"], report["lost"]) == ("Unity Mono" if MONO else "Unity IL2CPP", 1, 1, 0), report
+    assert abs(report["time"] - time.time()) < 5 and report["done"] == report["total"] > 0 and not report["cut"], report
+    # 100, then 90, then 80: every scan compares with the one before.
     act(t, 1)
-    t.search("filter", "decreased")
-    assert matches(t) == {HERO + "health", HERO + "falling"}, matches(t)
+    assert t.scan("next decreased")[0] == 1
     row = t.rows("match", "health")[0]
     assert (row["previous"], row["value"]) == ("90", "90"), row
     act(t, 1)
     t.wait(lambda s: t.rows("match", "health")[0]["value"] == "80")
     assert t.rows("match", "health")[0]["previous"] == "90"
-    assert t.search("filter", value="80")[0] == 1
-    assert t.search("filter", "increased")[0] == 0
-    t.search("find", value="")
+    assert t.scan("next decreased_by 10")[0] == 1
+    assert t.scan("next unchanged")[0] == 1
+    assert t.scan("next exact 80")[0] == 1
+    assert t.state["scan"]["generation"] == 5
+    refused(t, "next less x", "Enter a number.")
+    assert t.scan("next increased")[0] == 0
+    # Nothing is left, and nothing comes back.
+    assert t.scan("next unknown")[0] == 0
+    t.new_scan()
+    refused(t, "next exact 80", "Start with First Scan.")
+    refused(t, "first changed", "This needs an earlier scan to compare with.")
+    assert t.scan("first exact 80")[0] == 1
+
+    assert t.scan("first exact 99.5")[0] == 0 and t.scan("first exact 101.6")[0] == 1 and matches(t) == {HERO + "speed"}
+    assert t.scan("first exact 101 tolerance=1")[0] == 1
+    assert t.scan("first exact 5000000001")[0] == 1
+    # A number that is not known, as with a health bar.
+    everything = t.scan("first unknown")[0]
+    assert everything > 28, everything
     act(t, 1)
-    t.search("filter", "changed")
+    t.scan("next changed")
     changed = matches(t)
     assert {HERO + "health", HERO + "speed", HERO + "clock", HERO + "falling", CONTROL + "done"} <= changed and HERO + "score" not in changed, changed
-    t.search("find", value="")
     act(t, 1)
-    t.search("filter", "unchanged")
+    t.scan("next increased_by 1 field=speed")
+    assert matches(t) == {HERO + "speed"}, matches(t)
+    t.scan("first unknown")
+    act(t, 1)
+    t.scan("next unchanged")
     assert HERO + "score" in matches(t) and HERO + "health" not in matches(t)
     # Changing a match, and one that is gone.
-    t.search("find", value="1234.5")
+    t.scan("first exact 1234.5")
     id = t.rows("match")[0]["id"]
     t.send("match", id, "Double", "1")
     t.wait(lambda s: value(t, "match", id) == "1")
     act(t, 2)
-    t.wait(lambda s: not t.rows("match"), 5, "dead match")
+    t.wait(lambda s: t.rows("match")[0].get("gone"), 5, "dead match")
+    assert t.rows("match")[0]["previous"] == "1234.5" and t.rows("match")[0]["name"] == "score"
     t.send("match", id, "Double", "2")
     message(t, "This value disappeared. Scan again.")
-    assert t.search("filter", "unchanged")[0] == 0
+    assert t.scan("next unknown")[0] == 0 and t.state["scan"]["lost"] == 1
+
+
+def test_types(t):
+    assert t.scan("first exact falling")[0] == 1 and matches(t) == {HERO + "state"}
+    act(t, 1)
+    assert t.scan("next changed")[0] == 1
+    row = t.rows("match")[0]
+    assert (row["kind"], row["previous"], row["value"]) == ("Enum", "Running", "Running"), row
+    assert t.scan("next exact 2")[0] == 0 and t.scan("first exact 2 kind=Enum")[0] == 1
+    assert t.scan("first exact BAG")[0] == 1 and matches(t) == {HERO + "bag.label"}
+    row = t.rows("match")[0]
+    t.send("match", row["id"], "String", "pouch")
+    t.wait(lambda s: t.rows("match")[0]["value"] == "pouch")
+    assert t.rows("match")[0]["previous"] == "bag"
+    assert t.scan("next changed")[0] == 1 and t.scan("next exact pouch")[0] == 1
+    assert t.scan("first unknown kind=Text")[0] == 4, matches(t)
+    assert t.scan("first exact false")[0] == 1 and matches(t) == {HERO + "alive"}
+    assert t.scan("first exact 9.25")[0] == 1 and matches(t) == {HERO + "position.z"}
+    assert t.scan("first greater 7.25 kind=Decimal field=position")[0] == 2
+    # Neither smaller nor larger than anything, but still there.
+    t.scan("first unknown kind=Float field=speed")
+    act(t, 12)
+    t.wait(lambda s: t.rows("match")[0]["value"] == "NaN")
+    assert t.scan("next changed")[0] == 1 and t.scan("next unchanged")[0] == 1 and t.scan("next exact nan")[0] == 1
+    assert t.scan("next greater 0")[0] == 0
+    act(t, 2)
+
+
+def test_names(t):
+    # Names as they are shown, in any case.
+    assert t.scan("first unknown class=enemy")[0] == 2 and matches(t) == {"Enemy/Game.Enemy.health"}
+    assert t.scan("first unknown object=label")[0] == 1 and matches(t) == {"Label/UnityEngine.UI.Text.m_FontSize"}
+    assert t.scan("first unknown field=ITEMS[1]")[0] == 1 and matches(t) == {HERO + "items[1].count"}
+    assert t.scan("first exact 24")[0] == 0, "engine classes only if they are looked for"
+    t.scan("first unknown kind=Int")
+    assert t.scan("next unknown class=player field=items")[0] == 2
+    assert t.scan("next unknown object=enemy")[0] == 0, "a next scan never looks for more"
+
+
+def test_objects(t):
+    assert t.scan("first exact 100 scope=object")[0] > 20
+    # Only the hits are shown, and the enemies are gone.
+    assert matches(t) == {HERO + "health", HERO + "speed"} and t.state["scan"]["objects"] == 1, matches(t)
+    count = t.state["matches"]
+    assert t.scan("next exact 62 scope=object")[0] == count and matches(t) == {HERO + "items[1].count"}, matches(t)
+    assert t.scan("next exact 1234.5 scope=object field=score")[0] == count
+    assert t.scan("next exact 62")[0] == 1
+    # From single values to whole objects.
+    assert t.scan("first unknown kind=Int")[0] > 10 and t.state["scan"]["objects"] == 4, t.state["scan"]
+    count = t.scan("next exact 82 scope=object")[0]
+    assert count == 1 and matches(t) == {"Enemy/Game.Enemy.health"} and t.state["scan"]["objects"] == 1
+    assert t.scan("first exact 987654 scope=object")[0] == 0 and t.state["scan"]["objects"] == 0
 
 
 def test_limits(t):
     act(t, 8)
-    assert t.search("find", value="777")[0] == 50000 and len(t.rows("match")) == 500
-    assert t.state["message"] == "Too many matches. Change the value in game and scan again."
-    assert t.search("find", value="")[0] == 500000 and len(t.rows("match")) == 500
-    assert t.state["message"] == "Only the first 500000 values were recorded, so the right one may be missing."
+    assert t.scan("first exact 777")[0] == 200000 and len(t.rows("match")) == 500 and t.state["scan"]["cut"]
+    assert t.scan("first exact 777 limit=1000")[0] == 1000
+    assert t.scan("next unknown")[0] == 1000 and not t.state["scan"]["cut"]
+    assert t.scan("first exact 777 scope=object limit=3000")[0] == 3000
+    assert t.scan("first exact 776 scope=object limit=3000")[0] == 0 and t.state["scan"]["cut"]
+    assert t.scan("first unknown limit=9999999")[0] == 500000 and len(t.rows("match")) == 500
+    # Stopped, the candidates of the last scan are still there.
+    report = t.state["scan"]
+    t.ask("next exact 777", "stop")
+    t.wait()
+    assert not t.state["searching"]
+    assert t.state["matches"] == 500000 and t.state["scan"] == report, t.state["scan"]
+    t.ask("next unknown", "next unknown")
+    message(t, "The previous scan is still running.")
+    t.wait(lambda s: s["scan"]["generation"] == 2, 20, "the first of two")
+    t.new_scan()
+    t.ask("first unknown limit=500000", "stop")
+    t.wait()
+    assert not t.state["searching"]
+    assert t.state["matches"] == 0 and t.state["scan"]["generation"] == 0, t.state["scan"]
+    # Another scene while a first scan runs: it starts over.
+    done = int(value(t, "path", CONTROL + "done"))
+    t.send("path", CONTROL + "action", "Int", "3")
+    t.ask("first unknown limit=500000")
+    expect(t, CONTROL + "done", str(done + 1))
+    t.wait(lambda s: s["scan"]["generation"] == 1, 30, "a scan of the new scene")
+    assert t.scan("next unknown")[0] == 500000 and t.state["scan"]["lost"] == 0, t.state["scan"]
     # The game frees the memory while a scan runs.
-    t.send("filter", "unchanged")
+    t.ask("next unchanged")
     act(t, 9)
     t.wait(lambda s: not s["searching"], 20)
     time.sleep(0.5)
-    assert t.search("filter", "unchanged")[0] < 100
-    t.search("find", value="")
-    t.send("clear")
-    t.wait(lambda s: s["matches"] == 0 and not t.rows("match"))
+    assert t.scan("next unchanged")[0] < 100
+    t.scan("first unknown")
+    t.new_scan()
+    # Another scene afterwards: its objects are others.
+    t.scan("first exact 100")
+    act(t, 3)
+    t.wait(lambda s: all(r.get("gone") for r in t.rows("match")), 5, "gone")
+    assert t.scan("next exact 100")[0] == 0 and t.state["scan"]["lost"] == 2
+    assert t.scan("first exact 100")[0] == 2
 
 
 def test_locks(t):
     pin(t, HERO + "falling", HERO + "clock")
-    t.search("find", value="")
+    t.scan("first unknown")
     act(t, 1)
-    t.search("filter", "decreased")
+    t.scan("next decreased")
     row = t.rows("match", "falling")[0]
     t.send("match", row["id"], "Int", "5", op="lock")
     time.sleep(0.3)
@@ -250,12 +361,20 @@ def test_locks(t):
         t.wait()
         assert value(t, "path", HERO + "falling") in ("5", "4"), value(t, "path", HERO + "falling")
     # It stays locked when the results are replaced.
-    t.search("find", value="123456")
+    t.scan("first exact 123456")
     assert value(t, "path", HERO + "falling") in ("5", "4") and value(t, "match", row["id"]) in ("5", "4")
     t.send("match", row["id"], "Float", "5", op="lock")
     message(t, "Value changed type")
     t.send("match", row["id"], op="unlock")
     t.wait(lambda s: value(t, "path", HERO + "falling") not in ("5", "4", None))
+    # The name of an enum's number
+    pin(t, HERO + "state")
+    t.send("path", HERO + "state", "Enum", "Idle", op="lock")
+    expect(t, HERO + "state", "Idle")
+    act(t, 1)
+    time.sleep(0.4)
+    expect(t, HERO + "state", "Idle")
+    t.send("path", HERO + "state", op="unlock")
     t.send("match", "1:2:3.4", "Int", "5", op="lock")
     message(t, "This value disappeared. Scan again.")
 
@@ -273,7 +392,7 @@ def test_paths(t):
     for path in ("nothing", ".x", "Player."):
         t.send("track", path)
         message(t, "Enter a path such as PlayerStats.hp")
-        t.send("clear")
+        t.ask("new")
         message(t, "")
     # The game puts another object in the place of the bag.
     t.send("path", HERO + "bag.count", "Int", "55")
@@ -365,23 +484,28 @@ def test_flood(t):
 
 
 def test_reconnect(t):
-    t.search("find", value="")
+    t.scan("first unknown")
+    run = t.state["scan"]["run"]
     t.close()
     start = time.time()
     connect(t)
     assert time.time() - start < 6
     assert not [r for r in t.rows("path") if not r["id"].startswith(CONTROL)] and not t.rows("match")
+    # Candidates belong to a connection.
+    scan = t.state["scan"]
+    assert scan["run"] and scan["run"] != run and scan["generation"] == 0 and t.state["matches"] == 0, scan
+    refused(t, "next unchanged", "Start with First Scan.")
     # Nothing of the previous connection is left in the game.
     time.sleep(0.5)
     t.wait()
-    t.send("clear")
+    t.ask("new")
     t.wait(lambda s: int(value(t, "path", CONTROL + "handles")) < 60, 10, "handles left " + value(t, "path", CONTROL + "handles"))
 
 
 def main():
-    global STRIPPED
+    global STRIPPED, MONO
     folder, mode = pathlib.Path(sys.argv[1]).resolve(), sys.argv[2]
-    STRIPPED = mode == "stripped"
+    STRIPPED, MONO = mode == "stripped", mode == "mono"
     (folder / "prefs.xml").write_text(
         '<?xml version="1.0" encoding="utf-8" standalone="yes" ?>\n<map>\n    <int name="coins" value="12" />\n'
         '    <float name="volume" value="0.5" />\n    <string name="name">An&#233;%20%26%20Co</string>\n'

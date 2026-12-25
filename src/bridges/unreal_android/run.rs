@@ -4,21 +4,21 @@ use super::{
     calls::Calls,
     memory::Hook,
     objects::Object,
-    values::{self, Extent, GONE, Leaf, Slot},
+    values::{self, Extent, GONE, Game, Leaf, Slot},
     world::{RANKS, Runtime},
 };
 use crate::{
     bridges::generic_memory::remote::Remote,
-    state::{
-        Access, Compare, MATCH, Method, Opened, PATH, Part, Target, UnityRow, UnityState, World,
-    },
+    scan::{Goal, Names, Report, Request, Sample, Scope, Step},
+    state::{Access, MATCH, Method, Opened, PATH, Part, UnityRow, UnityState, World},
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map::Entry},
+    ops::Range,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::io::DuplexStream;
 use tokio_util::codec::{Framed, LinesCodec};
@@ -33,7 +33,9 @@ const LOOK: Duration = Duration::from_millis(1200);
 const RETRY: Duration = Duration::from_millis(1500);
 const MAX_OBJECTS: usize = 128;
 const MAX_ROWS: usize = 4096;
-const MAX_FOUND: usize = 200_000;
+/// Values that a search records, unless the trainer asks for another number.
+const RECORDED: usize = 200_000;
+const MOST: usize = 500_000;
 const SHOWN: usize = 2000;
 const MAX_PARTS: usize = 400;
 /// References are followed this far from the objects of the player.
@@ -59,35 +61,17 @@ pub(super) struct Command {
     #[serde(default)]
     value: String,
     #[serde(default)]
-    mode: String,
-    #[serde(default)]
     speed: f32,
 }
 
-/// What a scan keeps.
-#[derive(Clone, Copy)]
-enum Goal {
-    Any,
-    Exact(Target, f64),
-    Change(Compare),
-}
-
-impl Goal {
-    fn exact(text: &str) -> Result<Self, String> {
-        let target = Target::parse(text).ok_or("Enter a number.")?;
-        Ok(Self::Exact(target, text.parse().unwrap_or(f64::NAN)))
-    }
-
-    fn keeps(self, leaf: Leaf, now: f64, last: f64) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Exact(..) if matches!(leaf, Leaf::Bool(_)) => false,
-            // Matches what a game displays: 100 finds 99.6.
-            Self::Exact(target, _) if leaf.fraction() => target.matches(now),
-            Self::Exact(_, number) => now == number,
-            Self::Change(compare) => now.partial_cmp(&last).is_some_and(|o| compare.accepts(o)),
-        }
-    }
+/// A value that a search has found. Its object is looked up again for every use.
+#[derive(Clone)]
+struct Candidate {
+    slot: Slot,
+    /// What it was at the last scan.
+    last: Sample,
+    /// Whether it matched. Others belong to an object of which another value did.
+    hit: bool,
 }
 
 enum Batch {
@@ -96,15 +80,24 @@ enum Batch {
     /// Everything else, which is sorted now.
     Rest,
     Objects(Vec<Object>),
-    Slots(Vec<Slot>),
+    /// Some of the candidates.
+    Found(Range<usize>),
 }
 
+/// A running scan. The candidates of the one before stay until it is done.
 struct Job {
     queue: VecDeque<Batch>,
-    kept: Vec<Slot>,
+    kept: Vec<Candidate>,
+    request: Request,
     goal: Goal,
+    names: Names,
+    limit: usize,
     seen: HashSet<u64>,
-    first: bool,
+    /// Numbers of the objects that stay.
+    owners: HashSet<i64>,
+    lost: usize,
+    done: usize,
+    total: usize,
 }
 
 /// A pinned value: `[Object/]Class.Property`. " [2]" at the end means the second
@@ -161,9 +154,11 @@ pub(super) struct Engine {
     tracks: BTreeMap<String, Track>,
     locks: BTreeMap<Key, Lock>,
     standing: Vec<u8>,
-    found: Vec<Slot>,
-    /// The results which the trainer knows, by ID.
+    found: Vec<Candidate>,
+    /// The results which the trainer knows, by ID and in their order.
     shown: HashMap<String, usize>,
+    rows: Vec<usize>,
+    report: Report,
     job: Option<Job>,
     speed: Option<f32>,
     /// The object whose time was changed, and its own factor.
@@ -188,6 +183,12 @@ impl Engine {
             standing: Vec::new(),
             found: Vec::new(),
             shown: HashMap::new(),
+            rows: Vec::new(),
+            report: Report {
+                engine: "Unreal Engine".into(),
+                run: format!("{:x}", since_1970().as_nanos()),
+                ..Default::default()
+            },
             job: None,
             speed: None,
             original: None,
@@ -263,7 +264,10 @@ impl Engine {
         let key = (action.to_owned(), id.to_owned());
         let slot = match action {
             PATH => self.tracks.get(id).and_then(|track| track.slot.as_ref()),
-            MATCH => self.shown.get(id).and_then(|i| self.found.get(*i)),
+            MATCH => {
+                let found = self.shown.get(id).and_then(|i| self.found.get(*i));
+                found.map(|candidate| &candidate.slot)
+            }
             _ => self.slots.get(&key),
         };
         let held = || self.locks.get(&key).and_then(|lock| lock.slot.as_ref());
@@ -324,25 +328,6 @@ impl Engine {
             }
             self.speed = Some(command.speed).filter(|speed| *speed != 1.);
             return self.set_scale(command.speed);
-        }
-        if command.cmd == "value_scan" {
-            self.message.clear();
-            return match command.mode.as_str() {
-                "clear" => {
-                    self.job = None;
-                    self.keep(Vec::new());
-                    Ok(())
-                }
-                "unknown" => {
-                    self.search(Goal::Any);
-                    Ok(())
-                }
-                "exact_value" => {
-                    self.search(Goal::exact(&command.value)?);
-                    Ok(())
-                }
-                mode => self.narrow(mode, &command.value),
-            };
         }
         let Command {
             op,
@@ -459,51 +444,78 @@ impl Engine {
         Ok(())
     }
 
-    fn keep(&mut self, found: Vec<Slot>) {
-        self.shown = found
-            .iter()
-            .take(SHOWN)
-            .enumerate()
-            .map(|(i, s)| (s.id(), i))
-            .collect();
+    /// Replaces the candidates.
+    fn keep(&mut self, found: Vec<Candidate>) {
+        let hits = found.iter().enumerate().filter(|(_, c)| c.hit);
+        self.rows = hits.take(SHOWN).map(|(i, _)| i).collect();
+        let ids = self.rows.iter().map(|i| (found[*i].slot.id(), *i));
+        self.shown = ids.collect();
+        let owners: HashSet<i64> = found.iter().map(|c| c.slot.owner.number).collect();
+        self.report.objects = owners.len();
         self.found = found;
     }
 
-    fn search(&mut self, goal: Goal) {
-        self.game.refresh(false);
-        let near = self.game.globals();
+    /// Forgets the candidates and everything about them.
+    fn forget(&mut self) {
+        self.job = None;
         self.keep(Vec::new());
-        self.job = Some(Job {
-            queue: [Batch::Near(near, 0), Batch::Rest].into(),
-            kept: Vec::new(),
-            goal,
-            seen: HashSet::new(),
-            first: true,
-        });
+        self.report = Report {
+            engine: std::mem::take(&mut self.report.engine),
+            run: std::mem::take(&mut self.report.run),
+            ..Default::default()
+        };
     }
 
-    fn narrow(&mut self, mode: &str, text: &str) -> Result<(), String> {
-        if self.job.is_some() {
-            return Err("The previous scan is still running.".into());
+    pub fn search(&mut self, request: Request) -> Result<(), String> {
+        self.message.clear();
+        match request.step {
+            Step::New => {
+                self.forget();
+                return Ok(());
+            }
+            Step::Stop => {
+                // A first scan that did not end is nothing to go on with.
+                if self.report.generation == 0 {
+                    self.forget();
+                }
+                self.job = None;
+                return Ok(());
+            }
+            Step::Next if self.job.is_some() => {
+                return Err("The previous scan is still running.".into());
+            }
+            Step::Next if self.report.generation == 0 => {
+                return Err("Start with First Scan.".into());
+            }
+            Step::First | Step::Next => (),
         }
-        let known = Compare::ALL.iter().find(|(_, name)| *name == mode);
-        let goal = match known.ok_or("Invalid command.")?.0 {
-            Compare::Exact => Goal::exact(text)?,
-            compare => Goal::Change(compare),
+        let goal = Goal::new(&request)?;
+        let (queue, total) = if request.step == Step::First {
+            self.forget();
+            self.game.refresh(false);
+            let near = Batch::Near(self.game.globals(), 0);
+            ([near, Batch::Rest].into(), self.game.objects.len())
+        } else {
+            let all = self.found.len();
+            let parts = (0..all).step_by(VALUES);
+            let parts = parts.map(|start| Batch::Found(start..all.min(start + VALUES)));
+            (parts.collect(), all)
         };
-        let mut queue = VecDeque::new();
-        let mut rest = std::mem::take(&mut self.found);
-        while !rest.is_empty() {
-            let later = rest.split_off(rest.len().min(VALUES));
-            queue.push_back(Batch::Slots(std::mem::replace(&mut rest, later)));
-        }
-        self.shown.clear();
         self.job = Some(Job {
             queue,
             kept: Vec::new(),
             goal,
+            names: Names::new(&request),
+            limit: match request.limit {
+                0 => RECORDED,
+                limit => limit.min(MOST),
+            },
+            request,
             seen: HashSet::new(),
-            first: false,
+            owners: HashSet::new(),
+            lost: 0,
+            done: 0,
+            total,
         });
         Ok(())
     }
@@ -517,19 +529,31 @@ impl Engine {
         let Some(mut job) = self.job.take() else {
             return false;
         };
-        let any = matches!(job.goal, Goal::Any);
-        if job.kept.len() >= MAX_FOUND {
+        let first = job.request.step == Step::First;
+        let cut = first && job.kept.len() >= job.limit;
+        if cut {
             job.queue.clear();
-            self.message = if any {
-                "Only the first 200000 values were recorded, so the right one may be missing."
-            } else {
-                "Stopped after 200000 matches. Change the value in game and scan again."
-            }
-            .into();
+            job.kept.truncate(job.limit);
         }
         match job.queue.pop_front() {
             None => {
+                if job.request.scope == Scope::Object {
+                    let owners = &job.owners;
+                    job.kept.retain(|c| owners.contains(&c.slot.owner.number));
+                }
                 self.keep(job.kept);
+                let Request { scope, mode, .. } = job.request;
+                self.report = Report {
+                    generation: self.report.generation + 1,
+                    time: since_1970().as_secs(),
+                    scope,
+                    mode,
+                    lost: job.lost,
+                    cut,
+                    done: 0,
+                    total: 0,
+                    ..std::mem::take(&mut self.report)
+                };
                 return true;
             }
             Some(Batch::Near(objects, step)) => {
@@ -563,23 +587,25 @@ impl Engine {
                         ranked[rank].push(object);
                     }
                 }
+                job.total = job.done + ranked.iter().map(Vec::len).sum::<usize>();
                 for list in ranked {
                     job.queue
                         .extend(list.chunks(BATCH).map(|part| Batch::Objects(part.to_vec())));
                 }
             }
             Some(Batch::Objects(objects)) => self.inspect(&mut job, &objects),
-            Some(Batch::Slots(mut slots)) => {
-                let bytes = values::read(&self.game.game(), &slots.iter().collect::<Vec<_>>());
-                for (slot, bytes) in slots.iter_mut().zip(bytes) {
-                    let Some(now) = bytes.and_then(|bytes| slot.leaf.number(&bytes)) else {
-                        continue;
-                    };
-                    if job.goal.keeps(slot.leaf, now, slot.last) {
-                        slot.last = now;
-                        job.kept.push(slot.clone());
-                    }
-                }
+            Some(Batch::Found(range)) => {
+                let part = &self.found[range];
+                job.done += part.len();
+                let slots: Vec<_> = part.iter().map(|c| &c.slot).collect();
+                let bytes = values::read(&self.game.game(), &slots);
+                let known = part.iter().zip(bytes).filter_map(|(old, bytes)| {
+                    let read = bytes.map(|bytes| (old.slot.clone(), Some(&old.last), bytes));
+                    job.lost += usize::from(read.is_none());
+                    read
+                });
+                let known = known.collect();
+                judge(&mut self.game.game(), &mut job, known);
             }
         }
         self.job = Some(job);
@@ -587,25 +613,44 @@ impl Engine {
     }
 
     fn inspect(&mut self, job: &mut Job, objects: &[Object]) {
+        job.done += objects.len();
         let new = objects
             .iter()
             .filter(|o| job.seen.insert(o.address))
             .copied();
         let new: Vec<Object> = new.collect();
-        let owners: Vec<_> = new.iter().map(|o| self.game.owner(o)).collect();
-        let (goal, any) = (job.goal, matches!(job.goal, Goal::Any));
+        let owners = new.iter().map(|o| self.game.owner(o));
+        let owners: Vec<_> = owners
+            .filter(|owner| job.names.object(&owner.name, &owner.class))
+            .collect();
+        let named = !job.names.any();
+        let extent = if named { Extent::Named } else { Extent::Search };
+        let whole = job.request.scope == Scope::Object;
+        let room = job.limit.saturating_sub(job.kept.len());
+        let mut read = Vec::new();
         let (plans, mut game) = self.game.parts();
-        debug_assert!(job.first);
-        plans.walk(&mut game, &owners, Extent::Search, None, |slot, bytes| {
+        plans.walk(&mut game, &owners, extent, None, |slot, bytes| {
+            let leaf = slot.leaf;
             // Positions and timers of the engine change all the time.
-            if let Some(number) = slot.leaf.number(bytes)
-                && !(any && slot.item.engine)
-                && goal.keeps(slot.leaf, number, number)
-            {
-                job.kept.push(slot);
+            let noise = job.goal.any() && slot.item.engine && !named;
+            // The values of an object which stays are all kept, but no texts
+            // unless they are looked for.
+            let covered = job.goal.covers(leaf.kind()) || whole && !leaf.is_text();
+            let fits = |sample| job.goal.keeps(leaf.kind(), &sample, None, || None);
+            // Most values end here.
+            let wrong = !whole
+                && !matches!(leaf, Leaf::Enum(..))
+                && leaf.sample(bytes).is_some_and(|sample| !fits(sample));
+            if covered && !noise && !wrong && !matches!(leaf.kind(), "Object" | "Reference") {
+                read.push((slot, None, bytes.to_vec()));
             }
-            job.kept.len() < MAX_FOUND
+            read.len() < room
         });
+        judge(&mut game, job, read);
+        if whole {
+            let owners = &job.owners;
+            job.kept.retain(|c| owners.contains(&c.slot.owner.number));
+        }
     }
 
     /// Looks for the pinned values that are not found yet. Returns whether there
@@ -840,7 +885,8 @@ impl Engine {
             }
         }
         if self.view == MATCH {
-            for slot in self.found.iter().take(SHOWN) {
+            for i in &self.rows {
+                let slot = &self.found[*i].slot;
                 add(MATCH, slot.id(), slot);
             }
         }
@@ -859,8 +905,14 @@ impl Engine {
             .collect();
         let mut texts = values::show(&mut game, &known).into_iter();
         let mut rows = Vec::new();
-        for ((group, id, slot), _) in wanted.into_iter().zip(&bytes).filter(|(_, b)| b.is_some()) {
-            let previous = (group == MATCH).then(|| slot.leaf.text(slot.last));
+        for ((group, id, slot), bytes) in wanted.into_iter().zip(&bytes) {
+            let found = self.shown.get(&id).filter(|_| group == MATCH);
+            let gone = bytes.is_none();
+            if gone && found.is_none() {
+                continue;
+            }
+            let previous = found.map(|i| slot.leaf.text(&mut game, &self.found[*i].last));
+            let value = if gone { None } else { texts.next() };
             rows.push(UnityRow {
                 id,
                 owner: slot.owner.name.to_string(),
@@ -868,8 +920,9 @@ impl Engine {
                 instance: slot.owner.number,
                 name: slot.name(),
                 kind: slot.leaf.kind().into(),
-                value: texts.next().unwrap_or_default(),
+                value: value.unwrap_or_default(),
                 previous,
+                gone,
                 group,
             });
         }
@@ -882,6 +935,11 @@ impl Engine {
             message: self.message.clone(),
             matches: self.found.len(),
             searching: self.searching(),
+            scan: Some(Report {
+                done: self.job.as_ref().map_or(0, |job| job.done),
+                total: self.job.as_ref().map_or(0, |job| job.total),
+                ..self.report.clone()
+            }),
             world: Some(self.world()),
             ..Default::default()
         };
@@ -889,6 +947,46 @@ impl Engine {
         let message = serde_json::json!({"type": "unreal", "unreal": state});
         (message.to_string(), count)
     }
+}
+
+/// Compares values with what the scan looks for.
+fn judge(game: &mut Game, job: &mut Job, read: Vec<(Slot, Option<&Sample>, Vec<u8>)>) {
+    let texts = read.iter().filter(|(slot, ..)| slot.leaf.is_text());
+    let texts: Vec<_> = texts
+        .map(|(slot, _, bytes)| (slot.leaf, &bytes[..]))
+        .collect();
+    let mut texts = values::show(game, &texts).into_iter();
+    let whole = job.request.scope == Scope::Object;
+    for (slot, last, bytes) in &read {
+        let leaf = slot.leaf;
+        let now = if leaf.is_text() {
+            texts.next().map(|text| Sample::Text(text.into()))
+        } else {
+            leaf.sample(bytes)
+        };
+        let Some(now) = now else { continue };
+        let hit = job.names.object(&slot.owner.name, &slot.owner.class)
+            && job.goal.keeps(leaf.kind(), &now, *last, || match &now {
+                Sample::Whole(value) => leaf.choice(game, *value),
+                _ => None,
+            })
+            && job.names.field(|| slot.name());
+        if hit {
+            job.owners.insert(slot.owner.number);
+        }
+        if hit || whole {
+            job.kept.push(Candidate {
+                slot: slot.clone(),
+                last: now,
+                hit,
+            });
+        }
+    }
+}
+
+fn since_1970() -> Duration {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.unwrap_or_default()
 }
 
 fn scale(text: &str) -> Result<f32, String> {
@@ -942,6 +1040,16 @@ pub(in crate::bridges) async fn run(process: Remote, stream: DuplexStream) {
                         return;
                     };
                     if let Ok(command) = serde_json::from_str::<Command>(&line) {
+                        if command.cmd == "scan" {
+                            let request = serde_json::from_str(&line);
+                            let request = request.map_err(|_| "Invalid command.".to_owned());
+                            if let Err(problem) = request.and_then(|r| engine.search(r)) {
+                                engine.message = problem;
+                            }
+                            due = true;
+                            next = lines.next().now_or_never();
+                            continue;
+                        }
                         // Locks do not need an answer right away. Edits do.
                         due |= command.op.is_none();
                         if matches!(command.action.as_str(), "track" | PATH) {
@@ -1026,17 +1134,4 @@ fn paths_are_read() {
     );
     assert_eq!(track("Health"), None);
     assert_eq!(track("BP_Hero_C.Health [0]"), None);
-}
-
-#[test]
-fn scans_keep_what_a_game_displays() {
-    use super::types::Number::{F32, I32};
-    let exact = Goal::exact("100").unwrap();
-    assert!(exact.keeps(Leaf::Number(F32), 99.6, 0.));
-    assert!(!exact.keeps(Leaf::Number(F32), 99.4, 0.));
-    assert!(exact.keeps(Leaf::Number(I32), 100., 0.));
-    assert!(!Goal::exact("1").unwrap().keeps(Leaf::Bool(1), 1., 0.));
-    assert!(Goal::exact("").is_err());
-    assert!(Goal::Change(Compare::Increased).keeps(Leaf::Number(I32), 2., 1.));
-    assert!(!Goal::Change(Compare::Unchanged).keeps(Leaf::Number(I32), 2., 1.));
 }

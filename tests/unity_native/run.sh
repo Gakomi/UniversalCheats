@@ -29,7 +29,10 @@ for bits in 64 32; do
     # Without checks, as the bridge looks through all of its data.
     g++ "-m$bits" "${common[@]}" -shared -o "$out/UnityPlayer.so" $tests/mock_player.cpp &
     g++ "-m$bits" "${common[@]}" "${check[@]}" -DMAIN -o "$out/player" $tests/mock_player.cpp -ldl &
+    # The rules of a scan alone.
+    g++ "-m$bits" "${common[@]}" "${check[@]}" -o "$out/rules" $tests/test_scan.cpp $source/{scan,runtime,text,platform}.cpp -ldl &
     for job in $(jobs -p); do wait "$job"; done
+    "$out/rules" tests/scan_rules.txt
     for mode in il2cpp stripped mono hidden; do
         echo "$bits-bit $mode"
         python3 $tests/test_mock.py "$out" "$mode"

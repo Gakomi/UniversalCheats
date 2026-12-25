@@ -86,12 +86,29 @@ class Trainer:
     def rows(self, group, name=None):
         return [r for r in self.state["rows"] if r["group"] == group and (name is None or r["name"] == name)]
 
-    def search(self, action, kind="", value="", timeout=120):
+    def ask(self, *texts):
+        """Sends scans such as "first exact 100 class=Hero" at once, see src/scan.rs."""
+        requests = []
+        for text in texts:
+            request = {"cmd": "scan", "scope": "field", "mode": "exact", "value": "", "tolerance": "", "kind": "", "object": "",
+                       "class": "", "field": "", "limit": 0}
+            for i, word in enumerate(text.split(" ")):
+                name, found, value = word.partition("=")
+                request[name if found else ("step", "mode", "value")[i]] = value if found else word
+            requests.append({**request, "limit": int(request["limit"])})
+        self.raw(*requests)
+
+    def new_scan(self):
+        self.ask("new")
+        self.wait(lambda s: s["scan"]["generation"] == 0 and not s["searching"], 10, "new scan")
+        assert self.state["matches"] == 0
+
+    def scan(self, text, timeout=120):
         """Runs a scan and returns (matches, seconds)."""
-        # A scan can end within a frame. It clears this message in any case.
-        self.send("lookup", "no such key")
-        self.wait(lambda s: s["message"], 10)
+        if text.startswith("first"):
+            self.new_scan()
+        generation = self.state["scan"]["generation"] + 1
         start = time.time()
-        self.send(action, kind=kind, value=value)
-        self.wait(lambda s: s["message"] != "PlayerPrefs key not found" and not s["searching"], timeout, action)
+        self.ask(text)
+        self.wait(lambda s: s["scan"]["generation"] == generation and not s["searching"], timeout, text)
         return self.state["matches"], time.time() - start

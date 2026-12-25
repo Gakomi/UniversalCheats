@@ -5,7 +5,11 @@ use super::{
     run::{Command, Engine},
     world::Runtime,
 };
-use crate::state::{Access, UnityState};
+use crate::{
+    scan::{Mode, Request, Step},
+    state::{Access, UnityState},
+};
+use serde_json::Value as Json;
 use std::{
     collections::HashMap,
     io,
@@ -708,6 +712,7 @@ impl Mock {
             ("Rooms", Set(Int.into())),
             ("Friend", Object("Character")),
             ("Rival", Weak),
+            ("Spawn", Struct("Vector")),
         ];
         self.class(
             "Class",
@@ -1288,51 +1293,241 @@ fn locks_and_pins_find_their_values_again() {
     assert_eq!(price(&mut engine), None);
 }
 
+/// Scans to the end and returns the rows of the results, as object.name.
+fn scan(engine: &mut Engine, step: &str, mode: &str, value: &str, more: Json) -> Vec<String> {
+    let mut request = serde_json::json!({"step": step, "mode": mode, "value": value});
+    let all = request.as_object_mut().unwrap();
+    all.extend(more.as_object().cloned().unwrap_or_default());
+    engine
+        .search(serde_json::from_value(request).unwrap())
+        .unwrap();
+    while engine.searching() {
+        engine.work();
+    }
+    let rows = look(engine).rows.into_iter();
+    rows.filter(|row| row.group == "match" && !row.gone)
+        .map(|row| format!("{}.{}", row.owner, row.name))
+        .collect()
+}
+
 #[test]
 fn values_are_searched_and_narrowed() {
+    let none = || Json::Null;
     for (version, layout) in VERSIONS {
         let mock = Mock::new(layout);
         let mut engine = mock.engine();
         send(&mut engine, "view", "match", "").unwrap();
-        let mut scan = |mode: &str, value: &str| {
-            let command = serde_json::json!({"cmd": "value_scan", "mode": mode, "value": value});
-            engine
-                .apply(serde_json::from_value::<Command>(command).unwrap())
-                .unwrap();
-            while engine.searching() {
-                engine.work();
-            }
-            let rows = look(&mut engine)
-                .rows
-                .into_iter()
-                .filter(|row| row.group == "match");
-            rows.map(|row| format!("{}.{}", row.owner, row.name))
-                .collect::<Vec<_>>()
+        let gold = |hero: &str, value: i32| {
+            mock.put(mock.value(hero, "Hero.Gold"), &value.to_le_bytes());
         };
-        // The hero of the player comes first.
-        assert_eq!(
-            scan("exact_value", "4250"),
-            ["Hero_0.Gold", "Hero_1.Gold"],
-            "{version}"
-        );
-        mock.put(mock.value("Hero_0", "Hero.Gold"), &4_300i32.to_le_bytes());
-        assert_eq!(scan("increased", ""), ["Hero_0.Gold"]);
-        assert_eq!(scan("exact", "900").len(), 0);
-        assert_eq!(scan("clear", "").len(), 0);
-        let all = scan("unknown", "");
+        let report = |engine: &mut Engine| look(engine).scan.unwrap();
+        let first = Request::default();
+        let next = Request {
+            step: Step::Next,
+            value: "1".into(),
+            ..Default::default()
+        };
+        assert!(engine.search(next.clone()).is_err() && engine.search(first).is_err());
+        assert_eq!(report(&mut engine).generation, 0);
+
+        // 100, 85, 70 and a new scan. The hero of the player comes first.
+        gold("Hero_0", 100);
+        gold("Hero_1", 100);
+        let found = scan(&mut engine, "first", "exact", "100", none());
+        assert_eq!(found, ["Hero_0.Gold", "Hero_1.Gold"], "{version}");
+        let run = report(&mut engine).run;
+        gold("Hero_0", 85);
+        let found = scan(&mut engine, "next", "exact", "85", none());
+        assert_eq!(found, ["Hero_0.Gold"]);
+        // Values which were dropped do not come back.
+        gold("Hero_0", 70);
+        gold("Hero_1", 70);
+        assert_eq!(look(&mut engine).rows[0].previous.as_deref(), Some("85"));
+        let found = scan(&mut engine, "next", "exact", "70", none());
+        assert_eq!(found, ["Hero_0.Gold"]);
+        let state = report(&mut engine);
+        assert_eq!((state.generation, state.objects, state.lost), (3, 1, 0));
+        assert!(state.run == run && state.time > 1_700_000_000);
+        assert!(scan(&mut engine, "new", "exact", "", none()).is_empty());
+        assert_eq!(report(&mut engine).generation, 0);
+        assert!(engine.search(next).is_err());
+
+        // Every other mode, one after the other.
+        let all = scan(&mut engine, "first", "unknown", "", none());
         for name in [
             "Hero_0.Health",
             "Hero_1.Shop[\"Sword\"].Coins",
+            "Hero_0.Spawn.X",
             "Stamina_0.Points",
         ] {
             assert!(all.iter().any(|found| found == name), "{version}: {name}");
         }
-        mock.put(
-            mock.value("Stamina_0", "Stamina.Points"),
-            &3i32.to_le_bytes(),
-        );
-        assert_eq!(scan("decreased", ""), ["Stamina_0.Points"]);
+        assert!(!all.iter().any(|found| found.contains("Location")));
+        let gold_of = |found: &[String]| found.iter().any(|f| f == "Hero_0.Gold");
+        for (value, mode, by, kept) in [
+            (90, "changed", "", true),
+            (90, "unchanged", "", true),
+            (95, "increased", "", true),
+            (90, "decreased", "", true),
+            (105, "increased_by", "15", true),
+            (100, "decreased_by", "5", true),
+            (100, "greater", "99", true),
+            (100, "less", "101", true),
+            (100, "unknown", "", true),
+            (100, "changed", "", false),
+        ] {
+            gold("Hero_0", value);
+            let found = scan(&mut engine, "next", mode, by, none());
+            assert_eq!(gold_of(&found), kept, "{version} {mode} {found:?}");
+        }
+        assert_eq!(report(&mut engine).generation, 11);
     }
+}
+
+#[test]
+fn scans_take_names_types_and_objects() {
+    use serde_json::json;
+    let mock = Mock::new(NEW);
+    let mut engine = mock.engine();
+    send(&mut engine, "view", "match", "").unwrap();
+    let scan = |engine: &mut Engine, step: &str, mode: &str, value: &str, more: Json| {
+        scan(engine, step, mode, value, more)
+    };
+    let first = |engine: &mut Engine, value: &str, kind: &str| {
+        scan(engine, "first", "exact", value, json!({"kind": kind}))
+    };
+    let heroes = |name: &str| ["Hero_0", "Hero_1"].map(|hero| format!("{hero}.{name}"));
+    // Every type
+    assert_eq!(first(&mut engine, "role_walking", ""), heroes("Mode"));
+    assert_eq!(first(&mut engine, "2", "Enum"), heroes("Mode"));
+    assert_eq!(first(&mut engine, "knight", ""), heroes("Title"));
+    assert_eq!(first(&mut engine, "Reid", "Name"), heroes("Nick"));
+    assert_eq!(first(&mut engine, "A long way", "Text"), heroes("Note"));
+    assert_eq!(first(&mut engine, "86.5", "Float"), heroes("Health"));
+    assert_eq!(first(&mut engine, "0.25", "Double"), heroes("Luck"));
+    let flags = first(&mut engine, "true", "");
+    assert!(flags.contains(&heroes("Alive")[0]) && !flags.contains(&heroes("Gold")[0]));
+    let spawn = mock.value("Hero_0", "Hero.Spawn");
+    mock.put(spawn + 8, &1234.5f64.to_le_bytes());
+    assert_eq!(first(&mut engine, "1234.5", ""), ["Hero_0.Spawn.Y"]);
+    // The tolerance is what was asked for.
+    let near = |by: &str| json!({"tolerance": by, "kind": "Float", "field": "health"});
+    assert!(scan(&mut engine, "first", "exact", "87", near("0")).is_empty());
+    assert_eq!(
+        scan(&mut engine, "first", "exact", "88", near("1.5")),
+        heroes("Health")
+    );
+    // Names, also of what belongs to the engine.
+    let place = json!({"object": "hero_1", "class": "HERO", "field": "location"});
+    assert_eq!(
+        scan(&mut engine, "first", "unknown", "", place),
+        ["X", "Y", "Z"].map(|part| format!("Hero_1.Location.{part}"))
+    );
+    let found = scan(
+        &mut engine,
+        "next",
+        "unknown",
+        "",
+        json!({"field": "location.z"}),
+    );
+    assert_eq!(found, ["Hero_1.Location.Z"]);
+    // Nothing is looked for outside of the candidates.
+    assert!(
+        scan(
+            &mut engine,
+            "next",
+            "unknown",
+            "",
+            json!({"object": "hero_0"})
+        )
+        .is_empty()
+    );
+
+    // An object stays with everything it has as long as one value matches.
+    let object = |field: &str| json!({"scope": "object", "class": "hero", "field": field});
+    let whole = |name: &str| object(name);
+    assert_eq!(
+        scan(&mut engine, "first", "unknown", "", whole("gold")),
+        heroes("Gold")
+    );
+    let state = look(&mut engine);
+    assert_eq!(state.scan.as_ref().unwrap().objects, 2);
+    assert!(state.matches > 20);
+    mock.put(mock.value("Hero_1", "Hero.Gold"), &5i32.to_le_bytes());
+    assert_eq!(
+        scan(&mut engine, "next", "less", "10", whole("gold")),
+        ["Hero_1.Gold"]
+    );
+    // Another value of the same object, which no scan has asked for yet.
+    mock.put(mock.value("Hero_1", "Hero.Health"), &20f32.to_le_bytes());
+    let found = scan(&mut engine, "next", "decreased", "", whole("health"));
+    assert_eq!(found, ["Hero_1.Health"]);
+    assert_eq!(look(&mut engine).scan.unwrap().objects, 1);
+    // Single values from here on, as the user asked for.
+    let found = scan(
+        &mut engine,
+        "next",
+        "exact",
+        "20",
+        json!({"scope": "field"}),
+    );
+    assert_eq!(found, ["Hero_1.Health"]);
+    assert_eq!(look(&mut engine).matches, 1);
+
+    // The first scan ends at its limit and says so.
+    scan(&mut engine, "first", "unknown", "", json!({"limit": 10}));
+    let state = look(&mut engine);
+    assert!(state.matches == 10 && state.scan.unwrap().cut);
+}
+
+#[test]
+fn scans_survive_what_the_game_does() {
+    let mut mock = Mock::new(LATE);
+    let mut engine = mock.engine();
+    send(&mut engine, "view", "match", "").unwrap();
+    let request = |step, mode| Request {
+        step,
+        mode,
+        ..Default::default()
+    };
+    scan(&mut engine, "first", "exact", "4250", Json::Null);
+    // The object is gone, and something else is in its place.
+    mock.destroy("Hero_0");
+    let state = look(&mut engine);
+    let rows: Vec<_> = state
+        .rows
+        .iter()
+        .map(|row| (&*row.owner, row.gone))
+        .collect();
+    assert_eq!(rows, [("Hero_0", true), ("Hero_1", false)]);
+    assert_eq!(state.rows[0].previous.as_deref(), Some("4250"));
+    assert!(send(&mut engine, "match", &state.rows[0].id, "1").is_err());
+    let found = scan(&mut engine, "next", "unchanged", "", Json::Null);
+    assert_eq!(found, ["Hero_1.Gold"]);
+    assert_eq!(look(&mut engine).scan.unwrap().lost, 1);
+
+    // A scan that is stopped changes nothing.
+    mock.put(mock.value("Hero_1", "Hero.Gold"), &1i32.to_le_bytes());
+    engine.search(request(Step::Next, Mode::Changed)).unwrap();
+    engine.work();
+    assert!(engine.search(request(Step::Next, Mode::Changed)).is_err());
+    engine.search(request(Step::Stop, Mode::Exact)).unwrap();
+    let state = look(&mut engine);
+    assert!(!state.searching && state.matches == 1);
+    assert_eq!(state.rows[0].previous.as_deref(), Some("4250"));
+    let found = scan(&mut engine, "next", "changed", "", Json::Null);
+    assert_eq!(found, ["Hero_1.Gold"]);
+    // Nor is an unfinished first scan something to go on with.
+    engine.search(request(Step::First, Mode::Unknown)).unwrap();
+    engine.work();
+    engine.search(request(Step::Stop, Mode::Exact)).unwrap();
+    let state = look(&mut engine);
+    assert_eq!((state.matches, state.scan.unwrap().generation), (0, 0));
+
+    // An empty result ends the search, but it is still one.
+    assert!(scan(&mut engine, "first", "exact", "123456", Json::Null).is_empty());
+    assert!(scan(&mut engine, "next", "unknown", "", Json::Null).is_empty());
+    assert_eq!(look(&mut engine).scan.unwrap().generation, 2);
 }
 
 #[test]

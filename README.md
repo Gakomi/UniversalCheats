@@ -59,7 +59,7 @@ Choose **Launch & Connect**. If the game needs a mod loader (Unity and Unreal), 
 
 1. The game shows 720 gold. Enter `720` and choose **First Scan**. If the game shows no number, as with a health bar, choose **Unknown Initial Value** instead.
 2. Return to the game and spend or earn some gold.
-3. Choose a **Next Scan**: **Exact Value** with the new number, or **↑ Increased** or **↓ Decreased** if you only know the direction.
+3. Choose a **Next Scan**: **Exact Value** with the new number, or **Increased** or **Decreased** if you only know the direction. In Unity and Unreal games, pick it from the list and press **Next Scan**.
 4. Repeat steps 2 and 3 until few results are left.
 5. Type a new number beside the result and press Enter or **Set**.
 
@@ -77,8 +77,11 @@ In **Unreal** games, choose what to search next to **First Scan**. Start with **
 ### Linux and Windows
 
 - Press **`PageUp`** to show or hide the overlay. To use **`Home`** or another key, open **Settings → Keyboard toggle**.
+- On Linux the overlay opens above the game without taking the focus from it, also above a full screen game. The game stays visible and active, but gets no keys while the overlay is open. Clicks beside the overlay still reach the game.
+- **Keep Pinned Values Visible** shows the values of the [★ Quick tab](#-quick-tab) in a corner while the overlay is closed. The game keeps the keyboard and the mouse.
 - The **Opacity** slider in the top bar lets you see the game behind the overlay.
 - **Overlay Mode** keeps the window above the game.
+- The game still loses the focus on Windows, in games that use Wayland directly, and on Linux if you open the overlay with a controller, because the game would react to the buttons as well. A game that minimizes itself then is brought back on Linux.
 
 ### Steam Deck (Gaming Mode)
 
@@ -212,7 +215,7 @@ Select the game root or `Project/Binaries/Win64/Project-Win64-Shipping.exe`. Sel
 - **Speed & TimeScale** controls `WorldSettings.TimeDilation`. Advanced one-time edits support 0.05× to 10×.
 - **Globals** lists the game instance, game mode, game state, player state, player controller, controlled pawn and the game's own subsystems, then the managers and components these objects refer to. It is read again every few seconds and after a level change. **Object & Property Inspector** scans all player controllers, player states and pawns. Enter a short class name and choose **Find class** to add another class. Network and input settings that every actor has are left out. Scans are limited to 128 objects and 4,096 values.
 - **Lists, maps, sets and structs:** Integer, float and boolean values can be edited and locked, also inside arrays, maps, sets and structs. Names show the place, such as `CurrencyArray[0].Amount`, `CurrencyMap["Gold"]` or `UnlockedItems{2}`. In these two tabs, the first 256 entries of an array and 1,024 of a map or set are read, up to 4,096 entries per object. A lock on an array entry stays at its position, even if the game sorts the array. If the entry disappears, the lock waits. Lists and structs that belong to the engine itself are skipped.
-- **Search by Value** goes through every object of the game and reads long arrays, maps and sets completely. See below.
+- **Search by Value** goes through every object of the game and reads long arrays, maps and sets completely. See below and [Unity and Unreal](#unity-and-unreal).
 - **☆** pins a property to the [★ Quick tab](#-quick-tab). Disconnecting leaves property edits in place; games may save those changes.
 
 ### Two ways to search an Unreal game
@@ -227,7 +230,7 @@ Choose the **Mode** next to **First Scan**:
 | After a restart | Pinned values and locks return by themselves | Pinned values return by themselves if a [lasting path](#lasting-paths) was found. Otherwise scan again and choose **Bind…** |
 | Needs | The bridge (UE4SS) | A game started with **Launch & Connect** or `--wrap`. Works even if the bridge does not connect |
 
-- A property scan starts with the player's objects and what they refer to, then goes through all others. The game stands still for a moment at the start, about half a second with 290,000 objects, and then runs less smoothly. Most scans take a few seconds, but a large open-world game with big data tables took about 40. It keeps up to 200,000 matches and shows the first 2,000.
+- A property scan starts with the player's objects and what they refer to, then goes through all others. The game stands still for a moment at the start, about half a second with 290,000 objects, and then runs less smoothly. Most scans take a few seconds, but a large open-world game with big data tables took about 40. It keeps up to 200,000 matches, or up to 500,000 under **Options**, and shows the first 2,000. A **Next Scan** only reads these again and is much faster.
 - If a property scan finds nothing, the game has probably not registered the value with Unreal. No property scan can reach it then. Process RAM can. The address changes with every start and sometimes while you play, but a pinned value is usually found again by its [lasting path](#lasting-paths).
 - Process RAM works like the [Generic / Memory Trainer](#generic--memory-trainer-desktop) and starts with the type **All (i32 + i64 + f32 + f64)**. Prefer an exact number: **Unknown Initial Value** can record 1 GB at most, which large games exceed. Then choose a single type such as **i32**.
 - Both searches keep their own results, and you can switch between them at any time. Locks of both stay active.
@@ -244,12 +247,12 @@ Select an offline game. An existing **BepInEx 5 (Mono)** or **BepInEx 6 (IL2CPP)
 - **Speed & TimeScale** controls `Time.timeScale`. Advanced one-time edits also allow 0× (pause).
 - **PlayerPrefs:** Scan saved keys or look up an exact key. **Set saves edits to disk immediately.** Back up preferences first.
 - **Class & Object Inspector:** Search active components by class, object, field or value. Large games show the first 4,096 fields; use **Find in game** with part of a class or object name to list others. Engine and interface classes appear only this way. The list is updated when you press **Rescan** and a few seconds after a scene change. The inspector supports mutable integer, float, boolean and string fields.
-- **Search by Value:** Find a number in any active component. See [Search by Value](#search-by-value).
+- **Search by Value:** Find a value in any active component, also in its arrays, lists and nested objects, or in a static field. See [Unity and Unreal](#unity-and-unreal).
 - **☆** pins a field or preference to the [★ Quick tab](#-quick-tab).
 
-The temporary plugin is `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. IL2CPP games also get `BepInEx/patchers/UniversalCheatsUnityPatcher.dll`, which turns off a faulty BepInEx hook that crashes some Unity 6 games. During a session the BepInEx console window is turned off in `BepInEx/config/BepInEx.cfg`; your own file is put back afterwards. The plugin keeps trying to connect while the game loads. It has been tested with a mock Mono runtime and one Unity 6 IL2CPP game under Proton. Other games may differ.
+The temporary plugin is `BepInEx/plugins/UniversalCheatsUnityBridge.dll`. IL2CPP games also get `BepInEx/patchers/UniversalCheatsUnityPatcher.dll`, which turns off a faulty BepInEx hook that crashes some Unity 6 games. During a session the BepInEx console window is turned off in `BepInEx/config/BepInEx.cfg`; your own file is put back afterwards. The plugin keeps trying to connect while the game loads. It has been tested with a mock Mono runtime, one Unity 6 IL2CPP game under Proton and Wine, and one Unity 2020 Mono game for Linux. Other games may differ.
 
-In exclusive full screen a game minimizes itself when the overlay opens. The trainer therefore starts Unity games with `-popupwindow` (Windows games also with `-window-mode borderless`), and the plugin switches exclusive full screen to a borderless window of the same size. The mode saved by Unity is put back when the game closes normally. To choose yourself, put `-popupwindow` or `-window-mode` with your value in the launch options; the plugin still replaces exclusive full screen.
+In exclusive full screen a game minimizes itself when it loses the focus. The trainer therefore starts Unity games with `-popupwindow` (Windows games also with `-window-mode borderless`), and the plugin switches exclusive full screen to a borderless window of the same size. The mode saved by Unity is put back when the game closes normally. To choose yourself, put `-popupwindow` or `-window-mode` with your value in the launch options; the plugin still replaces exclusive full screen.
 
 ## Godot 3 and 4 (desktop)
 
@@ -337,7 +340,33 @@ Each result shows its current value and its **Previous** value, the one at the l
 
 To change many results together, use the [bulk actions](#bulk-actions-and-quick-amounts) above the list.
 
-Generic searches match the exact bytes for each selected type. Other modes match displayed precision: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Godot, WOLF RPG and generic games the first 500 results are shown, in Unreal the first 2,000 properties. Unity and Godot keep up to 50,000 exact matches, Unreal 200,000. An unknown search records up to 500,000 values in Unity and 200,000 in Unreal and Godot. In Unity, values inside lists, or in objects that are not active components, are not found. Unknown searches in Unreal skip properties of the engine itself. Some games show a copy of the real value, so an edit may have no effect.
+Generic searches match the exact bytes for each selected type. Other modes match displayed precision: `100` also finds 99.6, and `25.5` finds 25.52. In Unity, Godot, WOLF RPG and generic games the first 500 results are shown, in Unreal the first 2,000 properties. Godot keeps up to 50,000 exact matches and 200,000 values of an unknown search. Some games show a copy of the real value, so an edit may have no effect.
+
+### Unity and Unreal
+
+Here the search knows the names and types of the values. It works the same on desktop and Android, except for **Process RAM** in Unreal games.
+
+1. Enter a value, or choose **Unknown Initial Value** from the list, and press **First Scan**.
+2. Change the value in the game, choose how it changed and press **Next Scan**. This only reads the results again, never the whole game, and can be repeated as often as you like.
+3. **New Scan** forgets the results. **Next Scan** stays off until you have made a first one.
+
+For example, for a health of 100: **First Scan** for `100`, get hit, **Next Scan** with **Decreased**, get hit again, **Next Scan** with **Exact Value** `70`.
+
+| Comparison | Keeps values that are |
+| --- | --- |
+| **Exact Value**, **Greater Than**, **Less Than** | equal to, above or below what you enter |
+| **Increased**, **Decreased**, **Changed**, **Unchanged** | different from the last scan in this way, or the same |
+| **Increased By**, **Decreased By** | changed by exactly the number you enter |
+| **Any Value (Names Only)** | in the results so far, if they match the names below |
+
+- **Names:** Enter a part of the name of an object, class or field to only search there. This also works in a **Next Scan**, which then drops all other results. Upper and lower case do not matter.
+- **Fields or Objects:** With **Fields** (**Properties** in Unreal) every value is a result of its own. With **Objects**, an object stays with all its values as long as one of them matches. So you can look for an object with a health of 100 first, and then for the one among them with 30 gold.
+- **Types:** Whole and decimal numbers of every size, Bool (`true` or `false`), enums by name, or by number with the type Enum, and text. Text is only searched if you enter some or choose its type. Vectors are found by their parts, such as `spawnPoint.x` or `RelativeLocation.X`. Enter a name for them, and for values of the engine itself.
+- **Options:** With a **tolerance** of 0.5, decimal numbers may differ by up to 0.5. Without one, `100` also finds 99.6, and any difference counts as a change. The first scan records up to 200,000 values, which you can raise to 500,000 or lower.
+- **Gone** means that the game has destroyed the object, for example after a change of the scene or level. The next scan drops it. Results never move to another object.
+- A game that was patched on Android with an older version has to be patched again for this search.
+
+Not found: in Unity, objects that no active component or static field leads to, the position of a `Transform`, which Unity keeps outside of C#, and on desktop the entries of dictionaries; in Unreal, everything that the game has not registered with the engine. Enums that Unreal stores as a plain byte show their number on desktop.
 
 ## ★ Quick tab
 
@@ -436,7 +465,7 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
 - **Direct Wine/Proton & native launch:** Standalone / non-Steam games (or Steam games with the checkbox unchecked) can be launched directly with runner selection and custom launch options (including `SPEEDHACK_SPEED=...` presets on SpeedHack-enabled Proton builds).
 - **Reversible temporary bridges:** Script-based modes restore original game files when the game exits or you disconnect. Generic and WOLF memory searches add no game files.
 - **Toggleable overlay & controller support:**
-  - Automatically hides the trainer window when the game connects so the game keeps fullscreen focus.
+  - Automatically hides the trainer window when the game connects, and on Linux opens it again without taking the focus from the game.
   - Toggle the overlay with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers. These are defaults; see [Custom overlay shortcuts](#custom-overlay-shortcuts).
   - On Android, a draggable bubble opens the trainer above the running game. See [Floating Overlay Bubble](#floating-overlay-bubble).
   - Navigate the UI with a controller (D-pad Up/Down to cycle controls, Left/Right to adjust values, A/Start to activate, B to cancel, Y for backspace, X for the built-in on-screen keyboard, triggers for Arrow Up/Down, bumpers to scroll).
@@ -444,7 +473,7 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
 - **Recent Games:** Relaunch one of your last 8 games with one click, at its preferred speed. See [Recent Games](#recent-games).
 - **Bulk actions:** Lock, set or multiply every value of a filtered list. See [Bulk actions](#bulk-actions-and-quick-amounts).
 - **Value Lock (`🔒`):** Hold editable values in place in all seven modes. See [Value Lock](#value-lock-).
-- **Search by Value:** Exact, increased, decreased, changed and unchanged scans in all seven modes, also without a starting number. See [Search by Value](#search-by-value).
+- **Search by Value:** Exact, increased, decreased, changed and unchanged scans in all seven modes, also without a starting number. Unity and Unreal add more comparisons, types and a search by name. See [Search by Value](#search-by-value).
 - **Search, CJK fonts & offline translation:**
   - Per-tab case-insensitive search by name, translation or value (including `#42` exact ID match, `=500` exact value match and **Hide Empty / Unnamed**).
   - Automatic system/bundled CJK font rendering (GNU Unifont fallback).

@@ -2,6 +2,7 @@
 // on 127.0.0.1:18492. See README.md.
 #include "engine.h"
 #include "platform.h"
+#include "scan.h"
 #include "text.h"
 #include "trainer.h"
 #include "walk.h"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <ctime>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -24,7 +26,7 @@
 
 namespace {
 
-constexpr size_t MAX_FIELDS = 4096, MAX_FOUND = 50000, MAX_UNKNOWN = 500000, SHOWN = 500;
+constexpr size_t MAX_FIELDS = 4096, RECORDED = 200000, MOST_RECORDED = 500000, SHOWN = 500;
 // A snapshot has to stay below the 8 MB which the trainer accepts.
 constexpr size_t MAX_SNAPSHOT = 6000000, MAX_PREF = 16384;
 constexpr int64_t SECOND = 1000;
@@ -37,6 +39,7 @@ trainer::Link& shared = trainer::link();
 struct Row {
     Slot slot;
     std::string id, head; // Written when first shown
+    std::string previous; // Of a search result
 };
 using Rows = std::vector<Row>;
 
@@ -59,42 +62,26 @@ struct Lock {
     Row row;
 };
 
-struct Goal {
-    enum Mode { ANY, EXACT, INCREASED, DECREASED, CHANGED, UNCHANGED } mode = ANY;
-    double number = 0, tolerance = 0;
-    int64_t whole = 0;
-    bool has_whole = false;
+/// The candidates of a search. A text has its place in "texts" as its value.
+struct Found {
+    std::deque<Slot> slots;
+    std::deque<std::string> texts;
 
-    // A number matches what a game displays: 100 finds 99.6 and 25.5 finds 25.52.
-    bool exact(const std::string& typed) {
-        const std::string text = trimmed(typed);
-        mode = EXACT;
-        if (!parse(text, number)) return false;
-        has_whole = parse(text, whole);
-        if (!has_whole && number == std::trunc(number) && std::fabs(number) < 9e18) {
-            whole = int64_t(number);
-            has_whole = true;
-        }
-        const size_t dot = text.find('.');
-        tolerance = 0.5 * std::pow(10, dot == std::string::npos ? 0 : -double(std::min<size_t>(text.size() - dot - 1, 15)));
-        return true;
+    void drop() {
+        trash.add(std::move(slots));
+        trash.add(std::move(texts));
+        slots.clear();
+        texts.clear();
     }
+};
 
-    /// "last" becomes the value of this moment.
-    bool matches(const char* at, Kind kind, int64_t& last) const {
-        const int64_t before = last;
-        if (!sample(at, kind, last)) return false;
-        const bool decimal = kind == Kind::Float || kind == Kind::Double;
-        if (mode == EXACT) return decimal ? std::fabs(real(last) - number) <= tolerance : kind != Kind::Bool && has_whole && last == whole;
-        const int order = decimal ? (real(last) > real(before)) - (real(last) < real(before)) : (last > before) - (last < before);
-        switch (mode) {
-            case INCREASED: return order > 0;
-            case DECREASED: return order < 0;
-            case CHANGED: return order != 0;
-            case UNCHANGED: return order == 0;
-            default: return true;
-        }
-    }
+/// How a scan went, as in src/scan.rs of the trainer.
+struct Report {
+    uint32_t generation = 0;
+    int64_t time = 0;
+    std::string scope = "field", mode = "exact";
+    size_t objects = 0, lost = 0, done = 0, total = 0;
+    bool cut = false;
 };
 
 struct State {
@@ -106,8 +93,11 @@ struct State {
     std::map<std::string, Lock> locks;
     std::map<std::string, Track> tracks;
     std::shared_ptr<Rows> fields = std::make_shared<Rows>(), shown = std::make_shared<Rows>();
-    std::deque<Slot> found;
-    size_t matches = 0;
+    Found found;
+    Report report;
+    // Another one for every connection. Candidates do not outlive it.
+    std::string run;
+    Command first; // The running first scan, to start it over
     std::unique_ptr<Job> search, scan, bind;
     bool stale = true, has_scenes = true;
     int64_t scene = 0;
@@ -160,68 +150,201 @@ void discover_prefs() {
 
 // --- Jobs ---------------------------------------------------------------------
 
-void show_found() {
+void finish_scan(Found&& found, const Command& command, size_t objects, size_t lost, bool cut) {
+    size_t done = 0, total = 0;
+    if (state.search) state.search->progress(done, total);
+    state.found.drop();
+    state.found = std::move(found);
     auto rows = std::make_shared<Rows>();
-    for (size_t i = 0; i < state.found.size() && i < SHOWN; i++) rows->push_back({state.found[i], {}, {}});
+    const auto& slots = state.found.slots;
+    for (size_t i = 0; i < slots.size() && rows->size() < SHOWN; i++) {
+        const Slot& slot = slots[i];
+        if (!slot.hit) continue;
+        std::string last;
+        if (slot.kind() == Kind::String) last = state.found.texts[size_t(slot.last)];
+        else if (slot.kind() != Kind::Enum) last = show(slot.kind(), slot.last);
+        else if (const std::string* name = slot.member->choices->name(slot.last)) last = *name;
+        else last = std::to_string(slot.last);
+        rows->push_back({slot, {}, {}, std::move(last)});
+    }
     state.shown = std::move(rows);
-    state.matches = state.found.size();
+    state.report = {state.report.generation + 1, int64_t(::time(nullptr)), command.scope, command.mode, objects, lost, total, total, cut};
 }
 
-class Find : public Walk {
-public:
-    explicit Find(const Goal& goal) : goal(goal), limit(goal.mode == Goal::ANY ? MAX_UNKNOWN : MAX_FOUND) {}
-    ~Find() override { trash.add(std::move(kept)); }
+void new_scan() {
+    state.search = nullptr;
+    state.found.drop();
+    state.shown = std::make_shared<Rows>();
+    state.report = {};
+}
 
-    bool value(const Ref& node, const char* object, uint32_t offset, const Member& member) override {
-        int64_t now = 0;
-        if (!goal.matches(object + offset, member.kind, now)) return true;
-        kept.push_back({node, offset, member.kind, now});
-        return kept.size() < limit;
+uint32_t order_of(const Slot& slot) { return root_of(slot.node.get())->root->order; }
+
+/// Looks through the game.
+class First : public Walk {
+public:
+    First(const Command& command, const Goal& goal) : command(command), goal(goal), whole(command.scope == "object") {
+        names.set(command);
+        engine = !names.any();
+        // Whatever belongs to an object without a match can then be dropped soon.
+        by_root = whole;
+        if (command.limit > 0) limit = std::min(size_t(command.limit), MOST_RECORDED);
+    }
+    ~First() override { found.drop(); }
+
+    void begin(Ref&& root) override {
+        if (!contains(root->root->type, names.type)) return;
+        if (!names.object.empty() && !contains(engine::root(root.get()).owner, names.object)) return;
+        Walk::begin(std::move(root));
     }
 
-    void finish() override {
-        const std::string number = std::to_string(limit);
-        if (kept.size() == limit)
-            state.message = goal.mode == Goal::ANY ? "Only the first " + number + " values were recorded, so the right one may be missing."
-                                                   : "Too many matches. Change the value in game and scan again.";
-        else if (cut) state.message = "This game has too many objects. Some were not searched.";
-        state.found = std::move(kept);
-        kept.clear();
-        show_found();
-    }
-
-private:
-    Goal goal;
-    size_t limit;
-    std::deque<Slot> kept;
-};
-
-class Narrow : public Job {
-public:
-    explicit Narrow(const Goal& goal) : goal(goal), left(std::move(state.found)) { state.found.clear(); }
-    ~Narrow() override {
-        trash.add(std::move(left));
-        trash.add(std::move(kept));
+    void turn() override {
+        if (!hit) excess = kept;
+        kept = found.slots.size();
+        hit = false;
     }
 
     bool step() override {
-        if (left.empty()) return false;
-        Slot slot = std::move(left.front());
-        left.pop_front();
-        const char* at = slot.at();
-        if (at && goal.matches(at, slot.kind, slot.last)) kept.push_back(std::move(slot));
+        auto& slots = found.slots;
+        if (excess < slots.size()) {
+            for (int i = 0; i < 16 && excess < slots.size(); i++) slots.pop_back();
+            kept = slots.size();
+            return true;
+        }
+        excess = NONE;
+        if (over) return false;
+        if (Walk::step()) return true;
+        over = true;
+        if (whole) turn();
         return true;
     }
 
-    void finish() override {
-        state.found = std::move(kept);
-        kept.clear();
-        show_found();
+    bool value(const Ref& node, const char* object, uint32_t offset, const Member& member) override {
+        const bool text = member.kind == Kind::String;
+        if (!goal.covers(member.kind) && (text || !whole)) return true;
+        std::string words;
+        int64_t now = 0;
+        if (text ? !text_at(object + offset, words) : !sample(object + offset, member.number, now)) return true;
+        bool fits = text ? goal.keeps(words, nullptr) : goal.keeps(member.kind, now, nullptr, member.choices);
+        if (!fits && !whole) return true;
+        Slot slot{node, &member, offset, false, now};
+        fits = fits && (names.field.empty() || contains(slot.name(), names.field));
+        if (!fits && !whole) return true;
+        slot.hit = fits;
+        if (fits) matched(order_of(slot));
+        if (text) {
+            slot.last = int64_t(found.texts.size());
+            found.texts.push_back(std::move(words));
+        }
+        found.slots.push_back(std::move(slot));
+        full = found.slots.size() >= limit;
+        return !full;
     }
 
+    void finish() override { finish_scan(std::move(found), command, objects, 0, full || cut); }
+
 private:
-    Goal goal;
-    std::deque<Slot> left, kept;
+    void matched(uint32_t order) {
+        hit = true;
+        if (order >= counted.size()) counted.resize(size_t(order) + 1);
+        objects += !counted[order];
+        counted[order] = true;
+    }
+
+    static constexpr size_t NONE = size_t(-1);
+    const Command command;
+    const Goal goal;
+    Names names;
+    const bool whole;
+    size_t limit = RECORDED, objects = 0;
+    std::vector<bool> counted;
+    Found found;
+    // With whole objects: the values before the current one, whether anything in
+    // it matched, and how many are left once others were dropped.
+    size_t kept = 0, excess = NONE;
+    bool hit = false, over = false, full = false;
+};
+
+/// Reads the candidates again and nothing else. They stay until it is done.
+class Next : public Job {
+public:
+    Next(const Command& command, const Goal& goal)
+        : command(command), goal(goal), whole(command.scope == "object"), old(state.found) { names.set(command); }
+    ~Next() override { found.drop(); }
+
+    bool step() override {
+        if (index < old.slots.size()) {
+            read(old.slots[index++]);
+            return true;
+        }
+        // An object stays with all of its values, or not at all.
+        auto& slots = found.slots;
+        if (!whole) return false;
+        if (checked < slots.size()) {
+            Slot& slot = slots[checked];
+            if (known[order_of(slot)] & HIT) {
+                if (left != checked) slots[left] = std::move(slot);
+                left++;
+            }
+            checked++;
+            return true;
+        }
+        if (slots.size() == left) return false;
+        slots.pop_back();
+        checked = slots.size();
+        return true;
+    }
+
+    void progress(size_t& done, size_t& total) const override {
+        done = index;
+        total = old.slots.size();
+    }
+
+    void finish() override { finish_scan(std::move(found), command, objects, lost, false); }
+
+private:
+    enum : uint8_t { ASKED = 1, NAMED = 2, HIT = 4 };
+
+    void read(const Slot& slot) {
+        const char* at = slot.at();
+        const bool text = slot.kind() == Kind::String;
+        std::string words;
+        int64_t now = 0;
+        if (!at || (text ? !text_at(at, words) : !sample(at, slot.member->number, now))) {
+            lost++;
+            return;
+        }
+        const uint32_t order = order_of(slot);
+        if (order >= known.size()) known.resize(size_t(order) + 1);
+        if (!(known[order] & ASKED)) {
+            const Root& root = *root_of(slot.node.get())->root;
+            const bool named = contains(root.type, names.type)
+                && (names.object.empty() || contains(engine::root(slot.node.get()).owner, names.object));
+            known[order] = uint8_t(ASKED | (named ? NAMED : 0));
+        }
+        const bool fits = known[order] & NAMED
+            && (text ? goal.keeps(words, &old.texts[size_t(slot.last)]) : goal.keeps(slot.kind(), now, &slot.last, slot.member->choices))
+            && (names.field.empty() || contains(slot.name(), names.field));
+        if (!fits && !whole) return;
+        if (fits && !(known[order] & HIT)) {
+            known[order] |= HIT;
+            objects++;
+        }
+        if (text) {
+            now = int64_t(found.texts.size());
+            found.texts.push_back(std::move(words));
+        }
+        found.slots.push_back({slot.node, slot.member, slot.offset, fits, now});
+    }
+
+    const Command command;
+    const Goal goal;
+    Names names;
+    const bool whole;
+    const Found& old;
+    Found found;
+    size_t index = 0, checked = 0, left = 0, objects = 0, lost = 0;
+    std::vector<uint8_t> known; // For every root
 };
 
 /// Fields for the inspector. Those of the objects themselves come first, then
@@ -241,13 +364,14 @@ public:
     }
 
     bool value(const Ref& node, const char*, uint32_t offset, const Member& member) override {
+        if (filter.empty() && member.vector) return true;
         // Leave room for static fields, which come after all components.
         if (filter.empty() && node->handle && !node->parent && rows->size() >= MAX_FIELDS * 3 / 4) return left_out = true;
         if (rows->size() == MAX_FIELDS) {
             left_out = true;
             return false;
         }
-        rows->push_back({{node, offset, member.kind, 0}, {}, {}});
+        rows->push_back({{node, &member, offset}, {}, {}, {}});
         return true;
     }
 
@@ -278,7 +402,7 @@ bool is_type(const std::string& full, std::string_view text) {
 void place(Track& track, const std::string& path, Slot&& slot) {
     track.name = slot.name();
     track.loose = !intact(slot.node.get());
-    track.row = {std::move(slot), path, {}};
+    track.row = {std::move(slot), path, {}, {}};
 }
 
 // Looks for "Class.name" in an object. Both the class and the name can contain dots.
@@ -361,14 +485,19 @@ bool present(const Track& track) {
 using Result = const char*;
 constexpr Result GONE = "This value disappeared. Scan again.";
 
-Result find_slot(const std::string& group, const std::string& id, Slot& slot) {
+constexpr Result NO_CHOICE = "This choice does not exist. Enter one of its names.";
+
+Result find_slot(const std::string& group, const std::string& id, Slot& slot, std::string* previous = nullptr) {
     if (group == "path") {
         const auto track = state.tracks.find(id);
         if (track != state.tracks.end() && present(track->second)) slot = track->second.row.slot;
     }
     const auto& rows = group == "field" ? state.fields : group == "match" ? state.shown : std::make_shared<Rows>();
     for (const auto& row : *rows)
-        if (!slot && row.id == id) slot = row.slot;
+        if (!slot && row.id == id) {
+            slot = row.slot;
+            if (previous) *previous = row.previous;
+        }
     const auto held = state.locks.find(group + "\n" + id);
     if (!slot && held != state.locks.end()) slot = held->second.row.slot;
     return slot.at() ? nullptr : GONE;
@@ -428,7 +557,7 @@ Result set_lock(const Command& command) {
         state.locks.erase(key);
         return nullptr;
     }
-    Lock lock{command.action, command.id, {}, {{}, command.id, {}}};
+    Lock lock{command.action, command.id, {}, {{}, command.id, {}, {}}};
     if (!parse(command.kind, command.value, lock.value)) return "Invalid value";
     if (command.action == "scale") {
         if (lock.value.kind != Kind::Float) return "Invalid value";
@@ -444,20 +573,37 @@ Result set_lock(const Command& command) {
         // Keep the object, so that the lock outlives another scan.
         const auto held = state.locks.find(key);
         if (held != state.locks.end() && held->second.row.slot.at()) lock.row = held->second.row;
-        else if (Result error = find_slot(command.action, command.id, lock.row.slot)) return error;
-        if (!lock.row.slot.fits(lock.value)) return "Value changed type";
+        else if (Result error = find_slot(command.action, command.id, lock.row.slot, &lock.row.previous)) return error;
+        if (!lock.row.slot.fits(lock.value))
+            return lock.value.kind == Kind::Enum && lock.row.slot.kind() == Kind::Enum ? NO_CHOICE : "Value changed type";
     }
     state.locks[key] = std::move(lock);
     return nullptr;
 }
 
-void start_search(std::unique_ptr<Job> job) { state.search = std::move(job); }
-
-void forget_found() {
-    state.search = nullptr;
-    trash.add(std::move(state.found));
-    state.found.clear();
-    show_found();
+Result scan(const Command& command) {
+    if (command.step == "new") {
+        new_scan();
+        return nullptr;
+    }
+    if (command.step == "stop") {
+        // A first scan that did not end is nothing to go on with.
+        if (!state.report.generation) new_scan();
+        state.search = nullptr;
+        return nullptr;
+    }
+    Goal goal;
+    if (Result error = goal.set(command)) return error;
+    if (command.step == "next") {
+        if (state.search) return "The previous scan is still running.";
+        if (!state.report.generation) return "Start with First Scan.";
+        state.search = std::make_unique<Next>(command, goal);
+        return nullptr;
+    }
+    new_scan();
+    state.first = command;
+    state.search = std::make_unique<First>(command, goal);
+    return nullptr;
 }
 
 Result apply(const Command& command) {
@@ -469,32 +615,13 @@ Result apply(const Command& command) {
         state.speed = speed == 1 ? 0 : speed;
         return nullptr;
     }
+    if (command.cmd == "scan") return scan(command);
     if (command.type != "unity") return nullptr;
     if (action == "scan" || action == "class") {
         if (action == "scan") discover_prefs();
         else state.filter = trimmed(command.id);
         state.scan = nullptr;
         state.stale = true;
-        return nullptr;
-    }
-    if (action == "find") {
-        Goal goal;
-        if (!command.value.empty() && !goal.exact(command.value)) return "Enter a number";
-        forget_found();
-        start_search(std::make_unique<Find>(goal));
-        return nullptr;
-    }
-    if (action == "filter") {
-        if (state.search) return "The previous scan is still running";
-        Goal goal;
-        goal.mode = command.kind == "increased" ? Goal::INCREASED : command.kind == "decreased" ? Goal::DECREASED
-            : command.kind == "changed" ? Goal::CHANGED : command.kind == "unchanged" ? Goal::UNCHANGED : Goal::EXACT;
-        if (goal.mode == Goal::EXACT && !goal.exact(command.value)) return "Enter a number";
-        start_search(std::make_unique<Narrow>(goal));
-        return nullptr;
-    }
-    if (action == "clear") {
-        forget_found();
         return nullptr;
     }
     if (action == "lookup") {
@@ -524,6 +651,7 @@ Result apply(const Command& command) {
         Slot slot;
         if (Result error = find_slot(action, command.id, slot)) return error;
         if (slot.write(value)) return nullptr;
+        if (value.kind == Kind::Enum && slot.kind() == Kind::Enum) return NO_CHOICE;
     }
     return "Value disappeared or changed type. Refresh the inspector.";
 }
@@ -605,7 +733,7 @@ public:
         } else if (part == 1 && next(all || state.view == "field", fields->size())) {
             field("field", (*fields)[index++]);
         } else if (part == 2 && next(all || state.view == "match", shown->size())) {
-            field("match", (*shown)[index++]);
+            field("match", (*shown)[index++], true);
         }
         return part < 3;
     }
@@ -616,8 +744,16 @@ public:
         std::string out = R"({"type":"unity","unity":{"scale":)" + show(double(std::isfinite(scale) ? scale : 1), true);
         out += std::string(R"(,"speed_available":)") + (speed ? "true" : "false") + R"(,"message":)";
         quote(out, state.message);
-        out += ",\"matches\":" + std::to_string(state.matches) + ",\"searching\":" + (state.search ? "true" : "false") + ",\"rows\":[";
-        return out + rows + "]}}\n";
+        out += ",\"matches\":" + std::to_string(state.found.slots.size()) + ",\"searching\":" + (state.search ? "true" : "false");
+        const Report& scan = state.report;
+        size_t done = scan.done, total = scan.total;
+        if (state.search) state.search->progress(done, total);
+        out += std::string(R"(,"scan":{"engine":"Unity )") + (api.mono ? "Mono" : "IL2CPP") + R"(","run":")" + state.run
+            + R"(","scope":")" + scan.scope + R"(","mode":")" + scan.mode + R"(","cut":)" + (scan.cut ? "true" : "false");
+        const std::pair<const char*, int64_t> numbers[] = {{"generation", scan.generation}, {"time", scan.time}, {"objects", scan.objects},
+                                                           {"lost", scan.lost}, {"done", done}, {"total", total}};
+        for (const auto& [name, number] : numbers) out += std::string(",\"") + name + "\":" + std::to_string(number);
+        return out + "},\"rows\":[" + rows + "]}}\n";
     }
 
 private:
@@ -634,7 +770,7 @@ private:
         return sent.insert(std::string(group) + "\n" + id).second;
     }
 
-    void add(const std::string& head, const std::string& value, const std::string* previous) {
+    void add(const std::string& head, const std::string& value, const std::string* previous, bool gone = false) {
         if (!rows.empty()) rows += ',';
         rows += head;
         quote(rows, value);
@@ -642,6 +778,7 @@ private:
             rows += ",\"previous\":";
             quote(rows, *previous);
         }
+        if (gone) rows += ",\"gone\":true";
         rows += '}';
     }
 
@@ -664,18 +801,18 @@ private:
         add(head(id, group, Root{}, key, value.kind), show(value), nullptr);
     }
 
-    void field(const char* group, Row& row) {
+    // A result stays in its list when the object is gone.
+    void field(const char* group, Row& row, bool result = false) {
         Value value;
-        if (!row.slot.read(value)) return;
+        const bool gone = !row.slot.read(value);
+        if (gone && !result) return;
         if (row.head.empty()) {
             const Root& root = engine::root(row.slot.node.get());
             if (row.id.empty()) row.id = row.slot.id();
-            row.head = head(row.id, group, root, row.slot.name(), row.slot.kind);
+            row.head = head(row.id, group, root, row.slot.name(), row.slot.kind());
         }
         if (!first(group, row.id)) return;
-        const bool match = strcmp(group, "match") == 0;
-        const std::string previous = match ? show(row.slot.kind, row.slot.last) : "";
-        add(row.head, show(value), match ? &previous : nullptr);
+        add(row.head, gone ? "" : show(value), strcmp(group, "match") == 0 ? &row.previous : nullptr, gone);
     }
 
     std::shared_ptr<Rows> fields, shown;
@@ -692,7 +829,7 @@ void release() {
     if (state.speed) engine::set_time_scale(1);
     else if (state.scaled && engine::time_scale(now) && now == state.applied) engine::set_time_scale(state.original);
     snapshot = nullptr;
-    trash.add(std::move(state.found));
+    state.found.drop();
     const bool prepared = state.prepared;
     state = {};
     state.prepared = prepared;
@@ -710,6 +847,8 @@ bool settling(int64_t now) {
             state.scene = key;
             state.scan = nullptr;
             state.bind = nullptr;
+            // The new scene has other objects.
+            if (state.search && !state.report.generation) scan(Command(state.first));
             state.stale = true;
             bind_soon();
         }
@@ -731,8 +870,8 @@ void advance(int64_t now, int64_t until) {
     if (state.search) {
         if (!work(*state.search, until)) return;
         // A job is done before its results replace the old ones.
-        const auto done = std::move(state.search);
-        done->finish();
+        state.search->finish();
+        state.search = nullptr;
         state.next_snapshot = 0;
     } else if (state.scan || (state.stale && (state.view.empty() || state.view == "field"))) {
         // Fields are listed on request and after a scene change, never on a timer.
@@ -780,6 +919,9 @@ void frame() {
     if (!state.bind_delay) {
         // The trainer names the open list right after the first snapshot.
         state.quiet_until = now + SECOND / 2;
+        char run[20];
+        snprintf(run, sizeof run, "%llx", static_cast<unsigned long long>(platform::microseconds()) ^ uint64_t(::time(nullptr)) << 20);
+        state.run = run;
         bind_soon();
         discover_prefs();
     }

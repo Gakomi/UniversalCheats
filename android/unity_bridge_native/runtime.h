@@ -90,6 +90,7 @@ struct Api {
     Object* (*mono_type_get_object)(void* domain, const Type*);
     String* (*mono_string_new_utf16)(void* domain, const char16_t*, int length);
     void (*wbarrier_generic_store)(void** at, void* value);
+    void (*mono_field_static_get_value)(void* vtable, Field*, void* value);
 };
 extern Api api;
 
@@ -124,7 +125,7 @@ char* static_data(Class*);
 // --- Values -------------------------------------------------------------------
 
 enum class Kind : uint8_t {
-    None, Bool, SByte, Byte, Short, UShort, Int, UInt, Long, ULong, Float, Double, String,
+    None, Bool, SByte, Byte, Short, UShort, Int, UInt, Long, ULong, Float, Double, Enum, String,
     Ref, // Another object
 };
 
@@ -132,15 +133,31 @@ struct Value {
     Kind kind = Kind::None;
     int64_t whole = 0; // Also flags
     double real = 0;
-    std::string text;
+    std::string text; // Also the name of an enum's number
 };
 const char* name_of(Kind);
 bool parse(const std::string& kind, const std::string& text, Value&);
 std::string show(const Value&);
-/// A number or flag as 64 bits, for comparing. False for NaN, infinity and text.
+/// A number or flag as 64 bits, for comparing. False for text.
 bool sample(const char* at, Kind, int64_t& bits);
 double real(int64_t bits);
 std::string show(Kind, int64_t bits);
+
+/// The names of an enum. Only read when they are needed.
+struct Choices {
+    Class* type = nullptr;
+    Kind number = Kind::Int; // Its type
+    bool loaded = false;
+    std::vector<std::pair<int64_t, std::string>> list;
+
+    /// Null for a number without one.
+    const std::string* name(int64_t);
+    /// Accepts a name or its number.
+    bool find(const std::string& text, int64_t&);
+
+private:
+    void load();
+};
 
 // --- Classes ------------------------------------------------------------------
 
@@ -150,6 +167,9 @@ struct Member {
     Kind kind;
     bool engine; // Declared by a class of the engine
     Class* declaring;
+    Kind number = kind; // How it is stored, if it is an enum
+    Choices* choices = nullptr;
+    bool vector = false; // Part of a vector of the engine
 };
 
 /// What the bridge reads of a class.
@@ -244,21 +264,28 @@ std::string identity(Node*);
 /// One value in the game.
 struct Slot {
     Ref node;
+    const Member* member = nullptr; // Classes are never forgotten
     uint32_t offset = 0;
-    Kind kind = Kind::None;
-    int64_t last = 0; // The value at the last scan
+    // Of a search result: whether it matched, or only belongs to an object where
+    // something else did, and the value at the last scan. Texts have a number.
+    bool hit = false;
+    int64_t last = 0;
 
     explicit operator bool() const { return bool(node); }
+    Kind kind() const { return member->kind; }
     /// Where the value is right now, or null.
     char* at() const;
     bool read(Value&) const;
-    bool write(const Value&) const;
-    /// Unsigned 64-bit numbers are sent as Long.
-    bool fits(const Value&) const;
+    bool write(Value) const;
+    /// Unsigned 64-bit numbers are sent as Long. Finds the number of an enum.
+    bool fits(Value&) const;
     /// Such as inventory.items[3].count
     std::string name() const;
     std::string id() const;
 };
+
+/// False if there is none, or if it is so long that it is data of the game.
+bool text_at(const char* at, std::string& text);
 
 /// Finds a value by a name as returned by Slot::name, starting at an object.
 bool follow(const Ref& node, std::string_view name, Slot& found);

@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod above;
 #[path = "android/mod.rs"]
 mod android_native;
 #[cfg(any(target_os = "android", test))]
@@ -20,6 +22,7 @@ pub mod installer;
 mod launchers;
 #[cfg(not(target_os = "android"))]
 mod overlay;
+mod scan;
 mod state;
 #[cfg(not(target_os = "android"))]
 mod steam;
@@ -147,6 +150,8 @@ pub fn run(
         options,
         Box::new(move |cc| {
             trainer.install_style(&cc.egui_ctx);
+            #[cfg(target_os = "linux")]
+            trainer.attach(cc);
             #[cfg(target_os = "android")]
             let trainer = android_native::bubble::App::new(trainer);
             Ok(Box::new(trainer))

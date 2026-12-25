@@ -6,6 +6,7 @@
 // happen in the game, see "act".
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,7 @@ struct Field {
     Type* type;
     int flags;
     size_t offset;
+    int64_t constant = 0;
 };
 struct Object;
 struct Method {
@@ -123,6 +125,18 @@ size_t field(Class* type, const char* name, Class* of, int flags = 0) {
     }
     type->fields.push_back({name, &of->type, flags & 0xffff, offset});
     return offset;
+}
+
+void constant(Class* type, const char* name, int64_t value) {
+    field(type, name, type, STATIC | LITERAL);
+    type->fields.back().constant = value;
+}
+
+/// Constants can be read without starting a class. Nothing else is asked for.
+void read_constant(const Field* field, void* value) {
+    if (!(field->flags & LITERAL)) abort();
+    const int code = field->type->type->fields[0].type->code;
+    memcpy(value, &field->constant, code == 0x04 || code == 0x05 ? 1 : 4);
 }
 
 void method(Class* type, const char* name, std::vector<Class*> parameters, std::function<Object*(void*, void**)> call) {
@@ -378,7 +392,7 @@ void build_engine() {
 
 namespace control { size_t action, done, saves, handles; }
 namespace creature { size_t health; }
-namespace player { size_t speed, score, gold, huge, tiny, title, clock, falling, ammo, stats, items, counts, bag, level, parts; }
+namespace player { size_t speed, score, gold, huge, tiny, title, clock, falling, ammo, stats, items, counts, bag, level, parts, state, position; }
 namespace stats { size_t hp, mana, deep; }
 namespace thing { size_t count, label; }
 namespace list { size_t items, size; }
@@ -405,6 +419,8 @@ void fill(Object* object) {
     at<int8_t>(object, player::tiny) = -5;
     at<void*>(object, player::title) = text(u"H\u00e9ro \"\U0001f600\"");
     at<int>(object, player::level) = 3;
+    at<int8_t>(object, player::state) = -1;
+    for (size_t i = 0; i < 3; i++) at<float>(object, player::position + i * 4) = 7.25f + float(i);
     auto* ammo = create_array(int_type, 3);
     for (int i = 0; i < 3; i++) item<int>(ammo, size_t(i)) = 31 + i;
     at<void*>(object, player::ammo) = ammo;
@@ -448,7 +464,7 @@ void build_game() {
     entry_type = add(corlib, "", "Entry", object_type, VALUE);
     entry_type->outer = dictionary_type;
     Class* vector = add(engine, "UnityEngine", "Vector3", object_type, VALUE);
-    field(vector, "x", float_type);
+    for (const char* name : {"x", "y", "z"}) field(vector, name, float_type);
     text_type = add(engine, "UnityEngine.UI", "Text", behaviour);
     field(text_type, "m_FontSize", int_type);
 
@@ -490,10 +506,13 @@ void build_game() {
     player::level = field(player_type, "<Level>k__BackingField", int_type);
     field(player_type, "fixed", int_type, READ_ONLY);
     Class* state = add(game, "Game", "State", object_type, VALUE);
-    field(state, "value__", int_type);
+    field(state, "value__", sbyte_type);
     state->is_enum = true;
-    field(player_type, "state", state);
-    field(player_type, "position", vector);
+    constant(state, "Falling", -1);
+    constant(state, "Idle", 0);
+    constant(state, "Running", 2);
+    player::state = field(player_type, "state", state);
+    player::position = field(player_type, "position", vector);
     player::ammo = field(player_type, "ammo", array_of(int_type));
     player::stats = field(player_type, "stats", stats_type, PACKED);
     player::bag = field(player_type, "bag", thing_type);
@@ -534,6 +553,7 @@ void act(int action) {
         case 1: // The hero is hit
             at<int>(hero, creature::health) += -10;
             at<float>(hero, player::speed) += 1;
+            at<int8_t>(hero, player::state) = 2;
             break;
         case 2: replace_hero(); break;
         case 3: // Another scene
@@ -577,6 +597,7 @@ void act(int action) {
             break;
         }
         case 10: destroy(hero); hero = nullptr; break; // Gone, for now
+        case 12: at<float>(hero, player::speed) = NAN; break;
         case 11: hero = spawn(player_type, "Hero"); fill(hero); break;
     }
 }
@@ -716,6 +737,7 @@ EXPORT int mono_image_get_table_rows(const Image* image, int) { return int(image
 EXPORT Class* mono_class_get(const Image* image, uint32_t token) { return image->classes.at(token - 0x02000001); }
 EXPORT void* mono_unity_class_try_get_vtable(void*, Class* type) { return type->started ? type : nullptr; }
 EXPORT void* mono_class_vtable(void*, Class* type) { return type; }
+EXPORT void mono_field_static_get_value(void*, Field* field, void* value) { read_constant(field, value); }
 EXPORT char* mono_vtable_get_static_field_data(void* table) { return static_cast<Class*>(table)->statics.data(); }
 EXPORT char* mono_array_addr_with_size(const Array* array, int size, uintptr_t index) {
     return reinterpret_cast<char*>(reinterpret_cast<uintptr_t>(array) + sizeof(Array) + uintptr_t(size) * index);
@@ -735,7 +757,7 @@ EXPORT void* const* il2cpp_domain_get_assemblies(void*, size_t* count) { *count 
 EXPORT size_t il2cpp_image_get_class_count(const Image* image) { return image->classes.size(); }
 EXPORT Class* il2cpp_image_get_class(const Image* image, size_t index) { return image->classes.at(index); }
 EXPORT char* il2cpp_class_get_static_field_data(Class* type) { return type->started ? type->statics.data() : nullptr; }
-EXPORT void il2cpp_field_static_get_value(Field*, void*) { abort(); } // Only for versions without the function above
+EXPORT void il2cpp_field_static_get_value(Field* field, void* value) { read_constant(field, value); }
 EXPORT int il2cpp_array_object_header_size() { return sizeof(Array); }
 EXPORT uint32_t il2cpp_method_get_param_count(const Method* method) { return uint32_t(method->parameters.size()); }
 EXPORT const Type* il2cpp_method_get_param(const Method* method, uint32_t index) { return method->parameters.at(index); }

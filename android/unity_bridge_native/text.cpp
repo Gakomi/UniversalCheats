@@ -246,6 +246,13 @@ bool parse(const std::string& line, Command& command) {
         else if (key == "value") command.value = value;
         else if (key == "field") command.field = value;
         else if (key == "index") command.index = value;
+        else if (key == "step") command.step = value;
+        else if (key == "scope") command.scope = value;
+        else if (key == "mode") command.mode = value;
+        else if (key == "tolerance") command.tolerance = value;
+        else if (key == "object") command.object = value;
+        else if (key == "class") command.type_name = value;
+        else if (key == "limit") parse(value, command.limit);
         else if (key == "speed" && !parse(value, command.speed)) return false;
     } while (in.take(','));
     return in.take('}');

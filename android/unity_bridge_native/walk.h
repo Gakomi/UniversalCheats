@@ -28,12 +28,14 @@ class Trash {
 public:
     void add(std::deque<Slot>&& list);
     void add(std::deque<Ref>&& list);
-    bool empty() const { return slots.empty() && nodes.empty(); }
+    void add(std::deque<std::string>&& list);
+    bool empty() const { return slots.empty() && nodes.empty() && texts.empty(); }
     void step();
 
 private:
     std::deque<std::deque<Slot>> slots;
     std::deque<std::deque<Ref>> nodes;
+    std::deque<std::deque<std::string>> texts;
 };
 extern Trash& trash;
 
@@ -44,6 +46,8 @@ public:
     /// A short piece of work. False once everything is done.
     virtual bool step() = 0;
     virtual void finish() = 0;
+    /// How much of it is done, in objects or values.
+    virtual void progress(size_t& done, size_t& total) const { done = total = 0; }
 };
 
 /// Visits active components, static fields of the game's classes and what they
@@ -52,6 +56,7 @@ class Walk : public Job {
 public:
     ~Walk() override;
     bool step() override;
+    void progress(size_t& done, size_t& total) const override;
 
 protected:
     /// Include classes of the engine.
@@ -60,9 +65,14 @@ protected:
     uint32_t elements = 4096;
     /// Visit what is inside an object only after all other objects. Slower.
     bool ordered = false;
+    /// Visit everything inside one component or class before the next one. Names
+    /// are then not always the shortest.
+    bool by_root = false;
 
     /// An object where names begin. Followed by the values in it by default.
     virtual void begin(Ref&& root) { queue.push_back(std::move(root)); }
+    /// With "by_root": the values that follow belong to the next one.
+    virtual void turn() {}
     /// A value of the object at this address. False ends the walk.
     virtual bool value(const Ref&, const char* object, uint32_t offset, const Member&) = 0;
     bool stopped = false;
@@ -80,6 +90,9 @@ private:
     size_t index = 0, count = 0;
     uint32_t order = 0;
     std::deque<Ref> queue;
+    std::deque<Ref> inside; // Of the root whose turn it is
+    bool turned = false;
+    size_t visited = 0;
     Seen seen;
     // The object being visited, and the array element to continue with.
     Ref current;

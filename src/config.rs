@@ -24,6 +24,9 @@ pub struct AppSettings {
     pub speed_key: Option<ToggleKey>,
     pub speed_pad: PadCombo,
     pub fast_percent: u16,
+    /// Keep the pinned values above the game while the trainer is hidden.
+    #[cfg(not(target_os = "android"))]
+    pub watch: bool,
     /// Show the bubble above a running game, if Android allows it.
     #[cfg(target_os = "android")]
     pub bubble: bool,
@@ -37,6 +40,8 @@ impl Default for AppSettings {
             speed_key: None,
             speed_pad: PadCombo::Disabled,
             fast_percent: 300,
+            #[cfg(not(target_os = "android"))]
+            watch: false,
             #[cfg(target_os = "android")]
             bubble: true,
         }
@@ -809,6 +814,7 @@ fn settings_round_trip_and_fall_back() {
                 speed_key: Some(ToggleKey::F6),
                 speed_pad: PadCombo::Sticks,
                 fast_percent: 155,
+                watch: true,
             };
             settings.write(&path).unwrap();
             assert_eq!(AppSettings::read(&path), settings);

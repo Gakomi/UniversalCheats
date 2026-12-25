@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use super::scan_tests::Scans;
 use super::{injector::Installation, *};
 use crate::detector::{Game, detect};
 use std::{fs, path::PathBuf};
@@ -59,7 +61,7 @@ fn lock_until(
 }
 
 #[cfg(target_os = "linux")]
-fn unity_edit(action: &str, id: &str, kind: &str, value: &str) -> Edit {
+pub(super) fn unity_edit(action: &str, id: &str, kind: &str, value: &str) -> Edit {
     Edit::Unity {
         action: action.into(),
         id: id.into(),
@@ -92,112 +94,71 @@ fn search_and_pin(
     value: &str,
     locked: &str,
 ) -> Edit {
-    use crate::state::UnityState;
-    use std::time::{Duration, Instant};
     let send = |action: &str, id: &str, kind: &str, value: &str| {
         session.send(unity_edit(action, id, kind, value)).unwrap()
     };
-    // Unreal has a command of its own for this.
-    let unreal = path.starts_with("Mock");
-    let find = |value: &str| match (unreal, value) {
-        (true, "") => session.value_scan("unknown", "").unwrap(),
-        (true, _) => session.value_scan("exact_value", value).unwrap(),
-        _ => send("find", "", "", value),
-    };
-    let filter = |mode: &str, value: &str| {
-        if unreal {
-            session.value_scan(mode, value).unwrap();
-        } else {
-            send("filter", "", mode, value);
-        }
-    };
-    let wait = |what: &str, done: &dyn Fn(&UnityState) -> bool| {
-        let start = Instant::now();
-        while !done(&state.lock().unwrap().unity) {
-            if start.elapsed() > Duration::from_secs(8) {
-                let data = &state.lock().unwrap().unity;
-                let rows = &data.rows[..data.rows.len().min(5)];
-                let rows = serde_json::to_string(rows).unwrap();
-                panic!(
-                    "{what}: {} matches, {:?}, {rows}",
-                    data.matches, data.message
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
+    let scans = Scans { session, state };
     let name = path.rsplit('.').next().unwrap();
-    let hits = |data: &UnityState, value: &str, previous: &str| {
-        !data.searching
-            && data.matches == 1
-            && data.rows.iter().any(|r| {
-                r.group == "match"
-                    && r.name == name
-                    && r.value == value
-                    && r.previous.as_deref() == Some(previous)
-            })
+    let hit = |value: &str, previous: &str| {
+        scans.wait(value, |d| {
+            d.matches == 1
+                && d.rows.iter().any(|r| {
+                    r.group == "match"
+                        && r.name == name
+                        && r.value == value
+                        && r.previous.as_deref() == Some(previous)
+                })
+        });
     };
-    let nothing = |data: &UnityState| !data.searching && data.matches == 0;
+    let run = |text: &str, value: &str| {
+        scans.run(text);
+        hit(value, value);
+    };
     send("view", "match", "", "");
-    find(value);
-    wait("first scan", &|d| hits(d, value, value));
-    filter("exact", "41");
-    wait("filter without a match", &nothing);
-    find(value);
-    wait("second scan", &|d| hits(d, value, value));
-    let row = state.lock().unwrap().unity.rows[0].clone();
-    let edit = |new: &str| send("match", &row.id, &row.kind, new);
-    edit("50");
-    wait("edited match", &|d| hits(d, "50", value));
+    run(&format!("first exact {value}"), value);
+    assert!(scans.run("next exact 41").is_empty());
+    run(&format!("first exact {value}"), value);
+    let row = scans.rows().remove(0);
+    let edit = |new: &str, last: &str| {
+        send("match", &row.id, &row.kind, new);
+        hit(new, last);
+    };
+    edit("50", value);
     // Every scan moves the baseline to the current value.
-    filter("exact", "50");
-    wait("exact filter", &|d| hits(d, "50", "50"));
-    edit("60");
-    wait("a higher value", &|d| hits(d, "60", "50"));
-    filter("increased", "");
-    wait("increased", &|d| hits(d, "60", "60"));
-    edit("55");
-    wait("a lower value", &|d| hits(d, "55", "60"));
-    filter("decreased", "");
-    wait("decreased", &|d| hits(d, "55", "55"));
-    filter("unchanged", "");
-    std::thread::sleep(Duration::from_millis(700));
-    wait("unchanged", &|d| hits(d, "55", "55"));
-    filter("increased", "");
-    wait("the wrong direction", &nothing);
+    run("next exact 50", "50");
+    edit("60", "50");
+    run("next increased", "60");
+    edit("55", "60");
+    run("next decreased", "55");
+    run("next unchanged", "55");
+    assert!(scans.run("next increased").is_empty());
     // Without a number, the change alone identifies the value.
-    find("");
-    wait("unknown value", &|d| !d.searching && d.matches > 1);
+    assert!(scans.run("first unknown").len() > 1);
     send("track", path, "match", &row.id);
     send("path", path, &row.kind, "65");
-    wait("an edit by path", &|d| {
+    scans.wait("an edit by path", |d| {
         let mut rows = d.rows.iter().filter(|r| r.group == "path");
         rows.any(|r| r.id == path && r.value == "65")
     });
-    filter("changed", "");
-    wait("changed", &|d| hits(d, "65", "65"));
-    if unreal {
-        filter("clear", "");
-    } else {
-        send("clear", "", "", "");
-    }
+    run("next changed", "65");
+    scans.new_scan();
     send("view", "none", "", "");
-    let pinned = |d: &UnityState, value: &str| {
+    let pinned = |d: &crate::state::UnityState, value: &str| {
         d.matches == 0
             && d.rows.len() == 1
             && (&*d.rows[0].group, &*d.rows[0].id, &*d.rows[0].value) == ("path", path, value)
             && d.rows[0].name == name
     };
-    wait("pinned row", &|d| pinned(d, "65"));
+    scans.wait("pinned row", |d| pinned(d, "65"));
     send("untrack", path, "", "");
-    wait("no pins", &|d| d.rows.is_empty());
+    scans.wait("no pins", |d| d.rows.is_empty());
     // As in the next session: only the path is known.
     send("track", path, "", "");
     send("track", &format!("{path}x"), "", "");
     send("track", &format!("{path} [2]"), "", "");
-    wait("a value found by its path", &|d| pinned(d, "65"));
+    scans.wait("a value found by its path", |d| pinned(d, "65"));
     send("untrack", path, "", "");
-    wait("no pins", &|d| d.rows.is_empty());
+    scans.wait("no pins", |d| d.rows.is_empty());
     // A saved lock can arrive before the path is followed.
     unity_edit("path", path, &row.kind, locked)
 }
@@ -389,7 +350,7 @@ fn send_when_live(session: &Session, action: &str, id: &str) {
 /// Returns the game, its options, the folder of the mod and the file the mock
 /// writes when it ends well.
 #[cfg(target_os = "linux")]
-fn unreal_mock(
+pub(super) fn unreal_mock(
     root: &std::path::Path,
     extra: &[&str],
 ) -> (crate::detector::Game, LaunchOptions, PathBuf, PathBuf) {
@@ -492,8 +453,13 @@ fn unreal_mock_containers() {
         assert!(data.rows.iter().all(|r| r.class_name != "EngineSubsystem"));
     }
     send("view", "match", "", "");
-    session.value_scan("exact_value", "720").unwrap();
-    let took = wait("a scan", &|d| !d.searching && d.matches > 0);
+    let scans = Scans {
+        session: &session,
+        state: &state,
+    };
+    let start = Instant::now();
+    scans.run("first exact 720");
+    let took = start.elapsed();
     let mut everything = [&PATHS[..], &FAR].concat();
     everything.sort();
     assert_eq!(
@@ -509,10 +475,7 @@ fn unreal_mock_containers() {
         send("match", &row.id, &row.kind, "33");
     }
     wait("edits far down", &|d| paths(d, "match", "720") == expected);
-    session.value_scan("exact", "33").unwrap();
-    wait("a filter by number", &|d| {
-        !d.searching && d.matches == FAR.len() && paths(d, "match", "33").len() == FAR.len()
-    });
+    assert_eq!(scans.run("next exact 33").len(), FAR.len());
     for path in FAR {
         send("track", path, "", "");
     }
@@ -524,25 +487,14 @@ fn unreal_mock_containers() {
     }
 
     // Far more matches than a list can hold.
-    session.value_scan("exact_value", "1.5").unwrap();
-    let rows = |d: &UnityState| d.rows.iter().filter(|r| r.group == "match").count();
-    let many = |d: &UnityState| !d.searching && d.matches == 200_000 && rows(d) == 2_000;
-    wait("a common number", &|d| {
-        many(d) && d.message.starts_with("Stopped after 200000")
-    });
-    session.value_scan("unchanged", "").unwrap();
-    wait("many unchanged values", &|d| {
-        many(d) && d.message.is_empty()
-    });
-    session.value_scan("sideways", "").unwrap();
-    wait("an unknown mode", &|d| {
-        d.message == "Invalid command" && many(d)
-    });
+    assert_eq!(scans.run("first exact 1.5").len(), 2_000);
+    assert!(scans.report().cut);
+    assert_eq!(scans.run("next unchanged").len(), 2_000);
+    assert!(!scans.report().cut);
+    assert_eq!(state.lock().unwrap().unity.matches, 200_000);
 
-    session.value_scan("exact_value", "720").unwrap();
-    wait("a new scan", &|d| {
-        !d.searching && paths(d, "match", "720") == expected
-    });
+    scans.run("first exact 720");
+    wait("a new scan", &|d| paths(d, "match", "720") == expected);
     let rows = state.lock().unwrap().unity.rows.clone();
     let map = rows
         .iter()
@@ -557,11 +509,11 @@ fn unreal_mock_containers() {
         send("match", &row.id, &row.kind, "721");
     }
     wait("edits", &|d| paths(d, "match", "721") == expected);
-    session.value_scan("increased", "").unwrap();
-    wait("a filter", &|d| {
-        !d.searching && d.matches == PATHS.len() && d.rows[0].previous.as_deref() == Some("721")
+    assert_eq!(scans.run("next increased").len(), PATHS.len());
+    wait("the new values", &|d| {
+        d.rows[0].previous.as_deref() == Some("721")
     });
-    session.value_scan("clear", "").unwrap();
+    scans.new_scan();
     send("view", "none", "", "");
     wait("no rows", &|d| d.rows.is_empty());
 
@@ -671,15 +623,9 @@ fn unreal_mock_round_trip() {
     assert!(restored.exists());
 }
 
+/// A game folder whose executable is the program in `tests/unity`.
 #[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires dotnet build bridges_src/unity and dotnet build tests/unity"]
-fn unity_mock_round_trip() {
-    use crate::state::SharedState;
-    use std::time::{Duration, Instant};
-    let _lock = PORT_LOCK.lock().unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+pub(super) fn unity_mock(root: &std::path::Path) -> crate::detector::Game {
     for folder in ["BepInEx/core", "BepInEx/plugins", "Test_Data/Managed"] {
         fs::create_dir_all(root.join(folder)).unwrap();
     }
@@ -701,6 +647,19 @@ fn unity_mock_round_trip() {
             .canonicalize()
             .unwrap(),
     );
+    game
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires dotnet build bridges_src/unity and dotnet build tests/unity"]
+fn unity_mock_round_trip() {
+    use crate::state::SharedState;
+    use std::time::{Duration, Instant};
+    let _lock = PORT_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let game = unity_mock(root);
     let state = SharedState::default();
     let mut session = launch_and_connect(&game, state.clone(), &Default::default()).unwrap();
     let start = Instant::now();
@@ -730,7 +689,7 @@ fn unity_mock_round_trip() {
                 send("lookup", "name", "", "");
                 lookup = true;
             }
-            if data.rows.len() == 7 {
+            if data.rows.len() >= 7 {
                 let expected = [
                     ("hp", "57"),
                     ("active", "False"),
@@ -744,7 +703,7 @@ fn unity_mock_round_trip() {
                     assert!(snapshot.labels().any(|label| label.contains("勇者")));
                     session.set_speed(2.).unwrap();
                     for (name, value) in expected {
-                        let row = data.rows.iter().find(|r| r.name == name).unwrap();
+                        let row = data.rows.iter().find(|r| r.name == name).expect(name);
                         send(&row.group, &row.id, &row.kind, value);
                     }
                     sent = true;
@@ -1167,17 +1126,17 @@ fn real_game_smoke() {
     let send = |action: &str, id: &str, kind: &str, value: &str| {
         session.send(unity_edit(action, id, kind, value)).unwrap()
     };
-    // Unreal has its own command for a search.
+    // Unity and Unreal have a command of their own for a search.
     let search = |action: &str, kind: &str, value: &str| {
-        if game.engine != crate::detector::EngineKind::Unreal {
+        if matches!(game.engine, crate::detector::EngineKind::Godot { .. }) {
             return send(action, "", kind, value);
         }
-        let mode = match (action, value) {
-            ("find", "") => "unknown",
-            ("find", _) => "exact_value",
-            _ => kind,
+        let text = match (action, value) {
+            ("find", "") => "first unknown".into(),
+            ("find", _) => format!("first exact {value}"),
+            _ => format!("next {kind} value={value}"),
         };
-        session.value_scan(mode, value).unwrap()
+        session.scan(&crate::scan::request(&text)).unwrap()
     };
     let show = |data: &crate::state::UnityState| {
         eprintln!(
@@ -1651,12 +1610,38 @@ fn patched_unity_app_round_trip() {
     let locked = |d: &UnityState| d.row(PATH, &path).is_some_and(|r| r.value == "1234");
     wait("locked", 20, &locked);
     send("view", "match", "", "");
-    send("find", "", "", "1234");
-    wait("exact scan", 60, &|d| !d.searching && d.matches > 0);
-    send("filter", "", "unchanged", "");
-    wait("next scan", 60, &|d| !d.searching && d.matches > 0);
-    send("find", "", "", "");
-    wait("unknown value", 90, &|d| !d.searching && d.matches > 1);
+    // It falls from 100 to 85 and 70. The lock keeps the game from changing it.
+    let scans = scan_tests::Scans {
+        session: &session,
+        state: &state,
+    };
+    let hold = |value: &str| {
+        let edit = unity_edit(PATH, &path, &row.kind, value);
+        state.lock().unwrap().held.locks.insert(edit.key(), edit);
+        let set = |d: &UnityState| d.row(PATH, &path).is_some_and(|r| r.value == value);
+        wait(value, 20, &set);
+    };
+    let found = |scan: &str, values: &str| {
+        let start = Instant::now();
+        let results = scans.run(scan);
+        eprintln!("{scan}: {} shown, {:.1?}", results.len(), start.elapsed());
+        let wanted = format!("{}.{} {values}", row.owner, row.name);
+        assert!(results.contains(&wanted), "no {wanted} in {results:?}");
+    };
+    let named = format!("field={}", row.name.split(['.', '[']).next().unwrap());
+    hold("100");
+    found(&format!("first exact 100 {named}"), "100 > 100");
+    hold("85");
+    found("next decreased_by 15", "85 > 85");
+    hold("70");
+    found("next decreased", "70 > 70");
+    found("next exact 70", "70 > 70");
+    scans.new_scan();
+    scans.refuse("next exact 70", "First Scan");
+    hold("1234");
+    if let Ok(commands) = std::env::var("UNIVERSALCHEATS_SCANS") {
+        scans.follow(&commands);
+    }
     // Both come back by themselves in the next run of the game.
     adb(&["shell", "am", "force-stop", package]);
     let start = Instant::now();

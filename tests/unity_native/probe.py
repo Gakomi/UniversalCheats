@@ -48,8 +48,8 @@ def fields(t):
     return rows
 
 
-def numbers(t, exclude=("Bool", "String")):
-    return [r for r in t.rows("match") if r["kind"] not in exclude and abs(float(r["value"])) < 1e6]
+def numbers(t, exclude=("Bool", "Enum", "String")):
+    return [r for r in t.rows("match") if r["kind"] not in exclude and not r.get("gone") and abs(float(r["value"])) < 1e6]
 
 
 def edit(t):
@@ -69,10 +69,10 @@ def edit(t):
 
 def lock(t):
     """Locks numbers that the game changes all the time."""
-    t.search("find", value="")
+    t.scan("first unknown")
     for _ in range(3):
         time.sleep(0.4)
-        t.search("filter", "changed")
+        t.scan("next changed")
     rows = numbers(t)[:10]
     print("changing:", len(numbers(t)))
     show(rows, 5)
@@ -127,16 +127,17 @@ def main():
         if turn == 1:
             show(rows, 25)
         t.send("view", "match")
-        for value in ("", "100", "1"):
-            matches, seconds = t.search("find", value=value)
-            print(f"find {value or 'unknown'}: {matches} in {seconds:.2f} s, {t.state['message']}", flush=True)
+        for scan in ("first unknown", "first exact 100", "first unknown kind=Enum", "first unknown kind=Text", "first exact 100 scope=object",
+                     "first unknown object=static", "first exact 1"):
+            matches, seconds = t.scan(scan)
+            print(f"{scan}: {matches} in {seconds:.2f} s, {t.state['scan']}", flush=True)
             if turn == 1 or turn == 4:
                 show(t.rows("match"), 12)
-            matches, seconds = t.search("filter", "unchanged")
-            print(f"  unchanged: {matches} in {seconds:.2f} s", flush=True)
+            matches, seconds = t.scan("next unchanged")
+            print(f"  unchanged: {matches} in {seconds:.2f} s, {t.state['scan']['lost']} lost", flush=True)
         edit(t)
         lock(t)
-        t.send("clear")
+        t.new_scan()
         pins(t, rows)
         t.raw({"cmd": "set_speed", "speed": 2})
         t.wait(lambda s: s["scale"] == 2, 10, "speed")

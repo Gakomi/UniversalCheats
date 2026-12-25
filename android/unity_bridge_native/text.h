@@ -21,9 +21,12 @@ bool parse(const std::string& text, int64_t& value);
 
 struct Command {
     std::string op, cmd, type, action, id, kind, value;
-    // Only in edits of characters.
+    // Only in edits of characters, and the first one in scans.
     std::string field, index;
     double speed = 0;
+    // Only in scans, see src/scan.rs.
+    std::string step, scope, mode, tolerance, object, type_name;
+    int64_t limit = 0;
 };
 bool parse(const std::string& line, Command& command);
 

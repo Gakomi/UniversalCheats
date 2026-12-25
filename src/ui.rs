@@ -22,6 +22,7 @@ mod ram;
 mod renpy;
 mod rpgmaker;
 mod scan;
+mod search;
 mod share;
 #[cfg(test)]
 mod tests;
@@ -271,6 +272,12 @@ impl Trainer {
         theme::install(ctx, alpha_from_pct(self.opacity_pct));
     }
 
+    /// Lets the overlay open above a game without taking the focus from it.
+    #[cfg(target_os = "linux")]
+    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
+        self.overlay.attach(cc);
+    }
+
     #[cfg(target_os = "linux")]
     pub fn wait_for_wrapper(&mut self) -> bool {
         // Native Wayland cannot hide a mapped surface. Delay creating it
@@ -417,7 +424,7 @@ impl Trainer {
 impl eframe::App for Trainer {
     #[cfg(not(target_os = "android"))]
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.overlay.is_overlay() {
+        if self.overlay.is_overlay() || self.overlay.is_hidden() {
             Color32::TRANSPARENT.to_normalized_gamma_f32()
         } else {
             theme::tint(theme::SPACE, alpha_from_pct(self.opacity_pct)).to_normalized_gamma_f32()
@@ -505,6 +512,37 @@ impl Trainer {
         self.toast.say(said);
         self.quick
             .sync_keys(&mut self.overlay, self.session.is_some());
+    }
+
+    /// Shows messages, and above the game also the pinned values. Returns true
+    /// if the window has no space for anything else.
+    #[cfg(not(target_os = "android"))]
+    fn above_game(&mut self, ctx: &egui::Context) -> bool {
+        if !self.overlay.is_hidden() {
+            self.toast.show(ctx);
+            return false;
+        }
+        let session = self.session.as_ref().filter(|s| s.live());
+        let pinned = match session.filter(|_| self.overlay.shows_values()) {
+            Some(session) => self
+                .quick
+                .watched(session, &self.state, &self.ram, &self.translator),
+            None => Vec::new(),
+        };
+        // The text stays for the trainer if there is no place above the game.
+        let message = self.overlay.can_watch().then(|| self.toast.current(ctx));
+        let passive = toast::Passive {
+            pinned: &pinned,
+            message: message.flatten(),
+        };
+        #[cfg(target_os = "linux")]
+        if self.overlay.watch(ctx, passive.size(ctx)) {
+            passive.show(ctx);
+            return true;
+        }
+        #[cfg(not(target_os = "linux"))]
+        passive.window(ctx);
+        false
     }
 
     /// Keeps the pinned values up to date with the running game.
@@ -742,9 +780,11 @@ impl Trainer {
         #[cfg(not(target_os = "android"))]
         self.handle_value_keys();
         #[cfg(not(target_os = "android"))]
-        self.toast.show(ctx, self.overlay.is_hidden());
-        #[cfg(not(target_os = "android"))]
         self.poll_download(ctx);
+        #[cfg(not(target_os = "android"))]
+        if self.above_game(ctx) {
+            return;
+        }
         #[cfg(target_os = "android")]
         let above_game = false;
         #[cfg(not(target_os = "android"))]

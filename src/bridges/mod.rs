@@ -145,5 +145,7 @@ pub fn process_memory(_: &Game, _: SharedState) -> io::Result<Session> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod scan_tests;
 #[cfg(test)]
 mod tests;

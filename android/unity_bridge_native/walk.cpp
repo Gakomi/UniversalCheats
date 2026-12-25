@@ -37,6 +37,7 @@ Trash& trash = *new Trash;
 
 void Trash::add(std::deque<Slot>&& list) { if (!list.empty()) slots.push_back(std::move(list)); }
 void Trash::add(std::deque<Ref>&& list) { if (!list.empty()) nodes.push_back(std::move(list)); }
+void Trash::add(std::deque<std::string>&& list) { if (!list.empty()) texts.push_back(std::move(list)); }
 
 template <typename T> static void shrink(std::deque<std::deque<T>>& lists) {
     if (lists.empty()) return;
@@ -48,6 +49,7 @@ template <typename T> static void shrink(std::deque<std::deque<T>>& lists) {
 void Trash::step() {
     shrink(slots);
     shrink(nodes);
+    shrink(texts);
 }
 
 // --- Static fields ------------------------------------------------------------
@@ -131,6 +133,12 @@ constexpr size_t MAX_OBJECTS = 4000000;
 Walk::~Walk() {
     if (list) api.gchandle_free(list);
     trash.add(std::move(queue));
+    trash.add(std::move(inside));
+}
+
+void Walk::progress(size_t& done, size_t& total) const {
+    done = stage == COMPONENTS ? index : count + visited;
+    total = count + std::max(seen.size(), visited);
 }
 
 void Walk::component(size_t index) {
@@ -183,9 +191,16 @@ bool Walk::step() {
     }
     if (!current) {
         cut = seen.size() > MAX_OBJECTS;
-        if (queue.empty() || cut) return false;
-        current = std::move(queue.front());
-        queue.pop_front();
+        if (by_root && !turned && inside.empty() && !queue.empty()) {
+            turn();
+            return turned = true;
+        }
+        turned = false;
+        auto& next = inside.empty() ? queue : inside;
+        if (next.empty() || cut) return false;
+        current = std::move(next.front());
+        next.pop_front();
+        visited++;
         element = 0;
     }
     if (char* at = address(current.get())) {
@@ -227,7 +242,7 @@ void Walk::refer(const Ref& from, const char* object, uint32_t offset) {
     if (info->unity && !is_loaded(target)) return;
     if (info->refs || ordered) {
         hold(node.get());
-        queue.push_back(std::move(node));
+        (by_root ? inside : queue).push_back(std::move(node));
         return;
     }
     // Most objects end here. A handle is only needed if a value was kept.

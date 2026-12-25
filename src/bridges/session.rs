@@ -372,13 +372,19 @@ impl Session {
         }
         self.enqueue(speed_command(speed))
     }
-    /// Searches inside an Unreal game. `mode` is `exact_value` or `unknown` for a
-    /// first scan, the name of a `Compare` for the next one, or `clear`.
-    pub fn value_scan(&self, mode: &str, value: &str) -> Result<(), String> {
-        let value = serde_json::Value::from(value);
-        self.enqueue(format!(
-            r#"{{"cmd":"value_scan","mode":"{mode}","value":{value}}}"#
-        ))
+    /// Searches inside a Unity or Unreal game.
+    pub fn scan(&self, request: &crate::scan::Request) -> Result<(), String> {
+        #[derive(serde::Serialize)]
+        struct Command<'a> {
+            cmd: &'a str,
+            #[serde(flatten)]
+            request: &'a crate::scan::Request,
+        }
+        let command = Command {
+            cmd: "scan",
+            request,
+        };
+        self.enqueue(serde_json::to_string(&command).map_err(|e| e.to_string())?)
     }
     fn enqueue(&self, edit: String) -> Result<(), String> {
         self.status

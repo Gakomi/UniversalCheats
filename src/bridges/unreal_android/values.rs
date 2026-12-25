@@ -6,6 +6,7 @@ use super::{
     objects::{Object, Objects},
     types::{Number, Property, Struct, Type, Types},
 };
+use crate::scan::Sample;
 use std::{collections::HashMap, fmt::Write, sync::Arc};
 
 /// A value that is not made of other ones.
@@ -76,42 +77,51 @@ impl Leaf {
         }
     }
 
-    /// Whether it is a number with a fraction.
-    pub fn fraction(self) -> bool {
-        matches!(self, Self::Number(number) if number.float())
+    /// Whether a search reads it with `show`, as its letters are elsewhere.
+    pub fn is_text(self) -> bool {
+        matches!(self, Self::Name | Self::Str | Self::Text)
     }
 
-    /// The text of what `number` gave.
-    pub fn text(self, number: f64) -> String {
-        match self {
-            Self::Bool(_) => (number != 0.).to_string(),
-            Self::Number(Number::F32) => (number as f32).to_string(),
-            Self::Number(Number::F64) => number.to_string(),
-            _ => (number as i64).to_string(),
+    /// The text of what `sample` gave, or `show` for a text.
+    pub fn text(self, game: &mut Game, sample: &Sample) -> String {
+        match (self, sample) {
+            (_, Sample::Text(text)) => text.to_string(),
+            (Self::Bool(_), Sample::Whole(n)) => (*n != 0).to_string(),
+            (_, Sample::Whole(n)) => self.choice(game, *n).unwrap_or_else(|| n.to_string()),
+            (Self::Number(Number::F32), Sample::Real(n)) => (*n as f32).to_string(),
+            (_, Sample::Real(n)) => n.to_string(),
         }
     }
 
-    /// What a search for numbers compares. Flags count as 0 and 1.
-    pub fn number(self, bytes: &[u8]) -> Option<f64> {
+    /// The name of an enum's value.
+    pub fn choice(self, game: &mut Game, value: i128) -> Option<String> {
+        let Self::Enum(of, _) = self else { return None };
+        let of = game.types.enumeration(of)?;
+        let known = of.values.iter().find(|(_, v)| i128::from(*v) == value);
+        known.map(|(name, _)| name.to_string())
+    }
+
+    /// What a search compares, unless it is a text or refers to something.
+    pub fn sample(self, bytes: &[u8]) -> Option<Sample> {
         let part = |n: usize| {
             let mut all = [0; 8];
             all[..n].copy_from_slice(&bytes[..n]);
             u64::from_le_bytes(all)
         };
-        Some(match self {
-            Self::Bool(mask) => f64::from(bytes[0] & mask != 0),
+        Some(Sample::Whole(match self {
+            Self::Bool(mask) => i128::from(bytes[0] & mask != 0),
             Self::Enum(_, number) | Self::Number(number) => match number {
-                Number::I8 => f64::from(bytes[0] as i8),
-                Number::I16 => f64::from(part(2) as i16),
-                Number::I32 => f64::from(part(4) as i32),
-                Number::I64 => part(8) as i64 as f64,
-                Number::U8 | Number::U16 | Number::U32 | Number::U64 => part(number.size()) as f64,
-                Number::F32 => f32::from_bits(part(4) as u32).into(),
-                Number::F64 => f64::from_bits(part(8)),
+                Number::I8 => (bytes[0] as i8).into(),
+                Number::I16 => (part(2) as i16).into(),
+                Number::I32 => (part(4) as i32).into(),
+                // The trainer shows both as signed numbers.
+                Number::I64 | Number::U64 => (part(8) as i64).into(),
+                Number::U8 | Number::U16 | Number::U32 => part(number.size()).into(),
+                Number::F32 => return Some(Sample::Real(f32::from_bits(part(4) as u32).into())),
+                Number::F64 => return Some(Sample::Real(f64::from_bits(part(8)))),
             },
             _ => return None,
-        })
-        .filter(|n| n.is_finite())
+        }))
     }
 }
 
@@ -207,8 +217,6 @@ pub(super) struct Slot {
     up: Option<Arc<Entry>>,
     pub item: Arc<Item>,
     pub leaf: Leaf,
-    /// What a search has seen.
-    pub last: f64,
 }
 
 /// Blueprint structs add a number and an ID to the names of their fields.
@@ -334,6 +342,22 @@ const FAMILIES: [&str; 39] = [
     "WebBrowser",
 ];
 
+/// Structs of the engine whose parts mean something: places, sizes and angles.
+const VECTORS: [&str; 12] = [
+    "Vector",
+    "Vector2D",
+    "Vector4",
+    "Rotator",
+    "IntPoint",
+    "IntVector",
+    "Vector3f",
+    "Vector2f",
+    "Vector4f",
+    "Vector3d",
+    "Vector4d",
+    "Rotator3f",
+];
+
 /// Whether a package belongs to the engine or one of its plugins.
 pub(super) fn from_engine(package: &str) -> bool {
     let Some(module) = package.strip_prefix("/Script/") else {
@@ -393,7 +417,7 @@ impl Plans {
         let mut items = Vec::new();
         let chain: Vec<_> = types.chain(of).cloned().collect();
         for part in &chain {
-            add(memory, types, part, 0, "", false, DEPTH, &mut items);
+            add(memory, types, part, 0, "", None, DEPTH, &mut items);
         }
         let plan = Arc::new(items);
         self.plans.insert(of, plan.clone());
@@ -408,12 +432,18 @@ fn add(
     part: &Struct,
     base: u32,
     prefix: &str,
-    inside: bool,
+    // Whether the class or struct around this one is of the engine.
+    inside: Option<bool>,
     left: usize,
     items: &mut Vec<Arc<Item>>,
 ) {
-    let engine = from_engine(&part.package);
-    let common = !inside
+    let vector = &*part.package == "/Script/CoreUObject" && VECTORS.contains(&&*part.name);
+    // The position of something in the game belongs to the game.
+    let engine = match inside {
+        Some(outer) if vector => outer,
+        _ => from_engine(&part.package),
+    };
+    let common = inside.is_none()
         && &*part.package == "/Script/Engine"
         && ["Actor", "ActorComponent"].contains(&&*part.name);
     for property in &part.properties {
@@ -428,7 +458,17 @@ fn add(
                     let inner: Vec<_> = types.chain(of).cloned().collect();
                     for part in &inner {
                         let prefix = format!("{name}.");
-                        add(memory, types, part, offset, &prefix, true, left - 1, items);
+                        let inside = Some(engine);
+                        add(
+                            memory,
+                            types,
+                            part,
+                            offset,
+                            &prefix,
+                            inside,
+                            left - 1,
+                            items,
+                        );
                     }
                 }
                 continue;
@@ -446,7 +486,7 @@ fn add(
                 offset: offset + byte,
                 shape,
                 engine,
-                nested: inside,
+                nested: inside.is_some(),
                 common,
             }));
         }
@@ -460,7 +500,7 @@ pub(super) fn parameter(memory: &Memory, types: &Types, property: &Property) -> 
         ..Default::default()
     };
     let mut items = Vec::new();
-    add(memory, types, &part, 0, "", false, DEPTH, &mut items);
+    add(memory, types, &part, 0, "", None, DEPTH, &mut items);
     items
 }
 
@@ -506,6 +546,8 @@ pub(super) enum Extent {
     Game,
     /// The same, with whole lists, for a search.
     Search,
+    /// Also everything of the engine, for a search with names.
+    Named,
     /// Everything of an object.
     All,
 }
@@ -685,7 +727,7 @@ impl Plans {
     ) -> bool {
         let word = game.memory.pointer_size();
         let at = base + item.offset as usize;
-        if extent != Extent::All {
+        if matches!(extent, Extent::Game | Extent::Search) {
             // Engine switches would bury the values of the game. Of its lists and
             // structs nothing is of interest.
             let own = !item.engine
@@ -705,7 +747,6 @@ impl Plans {
                 up: up.clone(),
                 item: item.clone(),
                 leaf,
-                last: leaf.number(bytes).unwrap_or(f64::NAN),
             };
             return visit(slot, bytes);
         }
@@ -715,7 +756,7 @@ impl Plans {
         let head = game.memory.bytes(head);
         let (address, count, room) = (head.pointer(0), head.i32(word), head.i32(word + 4));
         let most = match extent {
-            Extent::Search => LONGEST,
+            Extent::Search | Extent::Named => LONGEST,
             Extent::Game => 256,
             Extent::All => 1024,
         };
@@ -1027,13 +1068,10 @@ pub(super) fn show(game: &mut Game, values: &[(Leaf, &[u8])]) -> Vec<String> {
                     Number::F32 => f32::from_bits(data.u32(0)).to_string(),
                     Number::F64 => f64::from_bits(data.u64(0)).to_string(),
                 },
-                Leaf::Enum(of, number) => {
-                    let value = leaf.number(bytes).unwrap_or_default() as i64;
-                    debug_assert!(!number.float());
-                    let of = game.types.enumeration(*of);
-                    let name = of.and_then(|of| of.values.iter().find(|(_, v)| *v == value));
-                    name.map_or_else(|| value.to_string(), |(name, _)| name.to_string())
-                }
+                Leaf::Enum(..) => match leaf.sample(bytes) {
+                    Some(value) => leaf.text(game, &value),
+                    None => String::new(),
+                },
                 Leaf::Name => game.names.full(data.u32(0), data.u32(4)).to_string(),
                 Leaf::Str => own.unwrap_or_default(),
                 Leaf::Text => displays.next().flatten().unwrap_or_default(),

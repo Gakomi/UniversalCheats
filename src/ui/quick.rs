@@ -986,6 +986,44 @@ impl Quick {
             .collect()
     }
 
+    /// The pinned values that the game has right now, for its player.
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn watched(
+        &self,
+        session: &Session,
+        state: &SharedState,
+        ram: &Ram,
+        translator: &Translator,
+    ) -> Vec<super::toast::Pinned> {
+        let near = state.lock().unwrap();
+        let far = ram.state.lock().unwrap();
+        let entries = self.list.entries.iter().filter_map(|entry| {
+            let apart = is_apart(self.engine, entry);
+            let live = if apart { ram.live() } else { Some(session) };
+            let state: &GameState = if apart { &far } else { &near };
+            let now = live.and_then(|_| state.current(&entry.key))?;
+            const MOST: usize = 32;
+            let name = if entry.label.is_empty() {
+                // The end of a path tells more than its start.
+                let name = describe(state, self.engine, &entry.key, translator);
+                match name.char_indices().rev().nth(MOST - 1) {
+                    Some((start, _)) if start > 0 => format!("…{}", &name[start..]),
+                    _ => name,
+                }
+            } else {
+                entry.label.clone()
+            };
+            let mut value = text(&now);
+            if let Some((end, _)) = value.char_indices().nth(MOST) {
+                value.replace_range(end.., "…");
+            }
+            let locked = state.held.locks.contains_key(&entry.key);
+            Some((name, value, locked))
+        });
+        // More would hide the game.
+        entries.take(12).collect()
+    }
+
     /// The labels given by the user, for translation.
     pub(super) fn names(&self) -> Vec<String> {
         self.list.entries.iter().map(|e| e.label.clone()).collect()

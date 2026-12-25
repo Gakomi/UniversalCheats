@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.7
+# UniversalCheats · v0.4.8
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -25,7 +25,8 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - `src/ui.rs` holds `Trainer`, the header, speed bar, tab bar and render loop.
   `src/ui/` has one module per page or task: `launcher.rs` (home screen, recent
   games), `quick.rs`, `scan.rs`, `rpgmaker.rs`, `renpy.rs`, `unity.rs` (also
-  Unreal and Godot), `world.rs` (world inspector of Unreal on Android),
+  Unreal and Godot), `search.rs` (Search by Value for Unity and Unreal),
+  `world.rs` (world inspector of Unreal on Android),
   `wolfrpg.rs` (also generic), `native.rs` (Android apps), `phone.rs` (Unreal games
   on a phone at this computer),
   `bulk.rs` (whole lists), `ram.rs` (Process RAM for Unreal) and `share.rs`
@@ -223,13 +224,14 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `FDItemInfo` (amount at +0x10), which the server replaces after a purchase. So
   a scan before and after spending leaves just the real one. None of this is
   registered with Unreal, so Lua cannot see it.
-- Search by Value sends `{"cmd":"value_scan","mode":…,"value":…}` with the modes
-  `exact_value`, `unknown`, `exact`, `increased`, `decreased`, `changed`,
-  `unchanged` and `clear` (`Session::value_scan`). It does not share the limits
+- Search by Value (see [Value search](#value-search)) does not share the limits
   of the snapshot (128 objects, 4,096 values): it starts with `globals()` and
   follows references of the game's classes for three steps, then visits every
   other object once (`seen`), those of `LATE` last. It goes on with a long list
-  or map in a later frame. It records up to 200,000 matches and sends 2,000 of them.
+  or map in a later frame. It sends 2,000 results.
+- A candidate is an object and an item of its layout. `alive` compares name, class and
+  address before every read, as another object may have got the place in memory.
+  An enum is read by its property alone, since that makes UE4SS list its names.
 - A scan works 16 ms in every frame through a second loop until it is done.
   On a level with 773 actors and 3,237 components it took 0.6 s instead of
   7.8 s, when it had 4 ms every 40 ms. In the open world of DragonSword, with
@@ -299,8 +301,14 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   remain subject to game logic. For advanced edits the plugin restores the initial time scale
   if the game still uses the last trainer setting.
 - `src/ui/unity.rs` contains time controls, PlayerPrefs, class/object search,
-  and value search. Only names enter translation. Real
-  Mono games and Windows DLL locking remain unverified.
+  and the results of a value search. Only names enter translation. Windows DLL
+  locking remains unverified.
+- `Memory.cs` knows what a class holds (`Layout`, `Member`) and finds a value again
+  (`Slot`): a component or static class, then fields and list positions. Objects are
+  held by weak handles. `Scan.cs` has the rules of a scan. Nothing here runs code of
+  the game: static fields are only read once the game has set them up itself.
+- Verified with Fallen (Unity 6 IL2CPP, Wine) and Graveyard Keeper (Unity 2020 Mono,
+  Linux), with its menu, a new game and 164,000 recorded values.
 - IL2CPP strips engine methods a game never calls, such as
   `PlayerPrefs.HasKey`, and the restored version can fail. Guard such calls.
 
@@ -405,15 +413,37 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 
 ## Value search
 
-- `src/ui/scan.rs` draws the controls for every engine. `Compare` in `state.rs`
-  lists the kinds of a next scan. Every scan moves the baseline to the values
-  of that moment, also for results found by an exact number.
+- **Unity and Unreal** (`src/ui/search.rs`, `src/scan.rs`): the bridge keeps the
+  candidates, so a next scan only reads those again and never lists objects anew.
+  `Session::scan` sends `{"cmd":"scan","step":…,"scope":…,"mode":…,"value":…,
+  "tolerance":…,"kind":…,"object":…,"class":…,"field":…,"limit":…}`. `step` is
+  `first`, `next`, `new` or `stop`. The state answers with `scan` (`Report`: engine,
+  `run`, generation, time, scope, mode, progress, lost), `matches`, `searching` and
+  the rows of group `match` with `previous` and `gone`. Without `scan` in the state
+  the bridge is an older one in a patched game, and the UI says so.
+- The four bridges (C#, C++, Lua, Rust for Unreal on Android) follow the rules of
+  `Goal` and `Names` in `src/scan.rs`. Change them everywhere, and add a line to
+  `tests/scan_rules.txt`, which all four run.
+  - The baseline is always the last scan, whatever its mode was.
+  - `unknown` in a next scan keeps any value, so that only the names decide.
+  - Texts are searched if one is entered or their type is chosen. A number finds
+    enums only with the type Enum, their names always do.
+  - Without a tolerance a number matches as displayed (half a digit), and any
+    difference counts as a change. NaN only equals NaN and is never more or less.
+  - Scope `object`: an object stays with all recorded values while one matches.
+    Only the ones that match are shown.
+- A scan replaces the candidates when it is done. `stop` keeps the old ones in a next
+  scan and forgets all in a first one. After a change of the scene a first scan
+  starts again, and a next one goes on and counts destroyed objects as `lost`.
+  Everything ends with the connection, and `run` differs in every session.
+- A first scan records 200,000 values, or as many as the trainer says up to 500,000.
+  Properties of the engine itself and vectors need a name filter.
+- **All others** (`src/ui/scan.rs`): `Compare` in `state.rs` lists the kinds of a next
+  scan. Every scan moves the baseline here as well.
 - RPG Maker and Ren'Py are searched in the trainer. `GameState::scan` holds the
   previous value per `LockKey` and survives `replace`.
-- All others search inside the game, as millions of candidates do not fit in a
-  snapshot. They keep the previous values too and send them as `previous` with
-  the first 500 results (group `match`), next to `matches` and `searching`.
-  Unreal uses `value_scan` and 2,000 results instead of what follows.
+- Godot, Cocos2d-x and both memory modes search inside the game, as millions of
+  candidates do not fit in a snapshot. They send the first 500 results.
   `find` with an empty value starts without a number; `filter` carries the kind
   of comparison in `kind` and a number in `value`; `clear` drops the results.
   Work is sliced to 3 to 4 ms per step.
@@ -468,8 +498,11 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   the number pad as well, because egui does not tell them apart. Pressed keys
   and controller shortcuts reach `Quick::press` through `Overlay::pressed`, also
   in the loop of `wait_for_wrapper`. Overlay and speed shortcuts win.
-- `ui/toast.rs` shows the result inside the window, or in a small viewport above
-  the game that takes neither the focus nor clicks. Gamescope would show that
+- `ui/toast.rs` shows the result inside the window, or above the game without taking
+  the focus or clicks, together with the pinned values if `watch` is on
+  (**Keep Pinned Values Visible**).
+  On X11 that is the window of the trainer itself, made small (`above.rs`), elsewhere
+  a viewport. Gamescope would show that
   viewport instead of the game, and `wait_for_wrapper` has no window yet. The
   text then goes to stderr, and to the trainer if it is opened within 10 s.
 - Try hotkeys and the toast with a window manager: `kwin_wayland --virtual
@@ -508,6 +541,19 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `universal_cheats --wrap %command%` starts hidden for Steam launch options.
   Linux defers window creation until the first toggle. The configured key
   and controller preset toggle the overlay, subject to compositor restrictions.
+- **Above a game on X11 and XWayland** (`above.rs`): a game may minimize itself as soon
+  as any window takes the focus. Unity does so in borderless mode as well, if the
+  developer turned "Visible In Background" off (Fallen, Unity 6). So the window opens
+  with `override_redirect` above the active window, is never activated, and gets the
+  keys through `XGrabKeyboard` on the connection of winit. A click only reaches the
+  game outside of the window. It closes when another window becomes active.
+  - Opened by a controller, the window takes the focus after all, as the game reads the
+    buttons too and would act on them otherwise. If the game minimizes itself, it
+    comes back and the trainer opens again above it without the focus.
+  - A game that is not active, has no X11 window (Wine's Wayland driver) or runs in
+    Gamescope gets the normal window. So does Windows, where it takes the focus.
+  - Check changes with a real game in a hidden `kwin_wayland --virtual --xwayland`:
+    `_NET_ACTIVE_WINDOW`, `WM_STATE` and the input focus must stay the same.
 - Steam Deck Gaming Mode (`GAMESCOPE` in `lib.rs`): Steam's UI names the app to
   show, and covers the screen when that app has no window. Gamescope shows the
   most recently mapped window with that app's `STEAM_GAME` ID. It ignores
@@ -665,6 +711,7 @@ cargo test --locked
 cargo build --release --locked
 # Optional Unreal round trips (Linux, Lua 5.4):
 cargo test --locked unreal_mock -- --ignored --test-threads=1
+cargo test --locked unreal_scans -- --ignored
 # Optional official archive and UE4SS loading tests (network, Wine, MinGW):
 cargo test --locked official_ -- --ignored --test-threads=1
 # Optional JavaScript mock game (Node.js 22+ on Linux):
@@ -696,6 +743,7 @@ cargo clippy --locked --target aarch64-linux-android --lib -- -D warnings
 # Optional Unity protocol and lifecycle test (Linux, .NET SDK 8, mock engine):
 dotnet build tests/unity
 cargo test --locked unity_mock_round_trip -- --ignored
+cargo test --locked unity_scans -- --ignored
 # Optional Godot round trip (Linux display, exported by tests/godot/export.sh):
 UNIVERSALCHEATS_GODOT=/path/to/Test.x86_64 cargo test --locked godot_round_trip -- --ignored
 # Optional WOLF RPG Editor game (Linux display, Wine or Proton; use a copy):
@@ -707,6 +755,11 @@ cargo test --locked wine_memory -- --ignored --test-threads=1
 cargo test --locked real_library -- --ignored --nocapture
 # Optional real Unity or Unreal game (use a copy; it is closed by force):
 UNIVERSALCHEATS_GAME=/path/to/game.exe cargo test --locked real_game_smoke -- --ignored --nocapture
+# Scans in such a copy. Without UNIVERSALCHEATS_PROTON a Windows game runs in Wine
+# with the default prefix. With it, set STEAM_COMPAT_DATA_PATH to a copied one:
+UNIVERSALCHEATS_GAME=/path/to/game.exe UNIVERSALCHEATS_PROTON=/path/to/proton \
+  UNIVERSALCHEATS_SCANS="first exact 100; set gold 85; next decreased_by 15; new" \
+  cargo test --locked scans_in_a_real_game -- --ignored --nocapture
 # Optional RGSS bridge test (any Ruby from 1.8, once per version 1, 2 and 3):
 ruby tests/mock-rgss.rb 3
 ```

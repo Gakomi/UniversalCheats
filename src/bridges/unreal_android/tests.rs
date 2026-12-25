@@ -396,7 +396,16 @@ fn drive() {
             "status" => println!("  {}", session.status()),
             "speed" => session.set_speed(word(1).parse().unwrap()).unwrap(),
             "scan" => {
-                session.value_scan(word(1), word(2)).unwrap();
+                // Step, mode, value and other settings, such as class=Hero
+                let mut request = serde_json::json!({
+                    "step": word(1), "mode": if word(2).is_empty() { "exact" } else { word(2) }, "value": if word(3).contains('=') { "" } else { word(3) },
+                });
+                for (name, value) in words.iter().filter_map(|w| w.split_once('=')) {
+                    request[name] = value.into();
+                }
+                session
+                    .scan(&serde_json::from_value(request).unwrap())
+                    .unwrap();
                 let start = Instant::now();
                 std::thread::sleep(Duration::from_millis(300));
                 while state.lock().unwrap().unity.searching {

@@ -32,9 +32,6 @@ impl Number {
             Self::I64 | Self::U64 | Self::F64 => 8,
         }
     }
-    pub fn float(self) -> bool {
-        matches!(self, Self::F32 | Self::F64)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

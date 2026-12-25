@@ -1291,6 +1291,7 @@ fn row(slot: Slot, now: [u8; 8]) -> Option<UnityRow> {
         kind: slot.kind.name().into(),
         value: slot.kind.show(&now)?,
         previous: None,
+        gone: false,
     })
 }
 

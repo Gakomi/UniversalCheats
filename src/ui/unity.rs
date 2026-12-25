@@ -2,7 +2,7 @@ use super::{
     bulk::{Action, Bulk},
     lock_button,
     quick::{self, Quick, command, valid},
-    ram, scan, submit, theme, widgets,
+    ram, scan, search, submit, theme, widgets,
 };
 use crate::{
     bridges::Session,
@@ -29,6 +29,7 @@ pub(super) struct Inspector {
     lookup: String,
     class: String,
     bulk: Bulk,
+    finder: search::Panel,
     world: super::world::Page,
     /// The rows this connection was asked to send.
     view: Option<&'static str>,
@@ -204,15 +205,18 @@ impl Inspector {
                     send(held, command("class", self.class.trim(), "", String::new()));
                 }
             });
+        } else if self.tab == SEARCH && !godot {
+            let mode = |ui: &mut Ui| {
+                if let Some(ram) = ram.as_deref_mut() {
+                    ram::mode(ui, ram);
+                }
+            };
+            scanned = self.finder.show(ui, unreal, session, data, mode).err();
         } else if self.tab == SEARCH {
             let rows = data.rows.iter().filter(|row| row.group == MATCH).count();
             let progress = scan::Progress {
                 results: data.matches,
-                shown: if unreal {
-                    scan::shown_of(scan::SHOWN_UNREAL, data.matches, rows)
-                } else {
-                    scan::shown(data.matches, rows)
-                },
+                shown: scan::shown(data.matches, rows),
                 searching: data.searching,
             };
             let valid = |text: &str| Target::parse(text).is_some();
@@ -221,12 +225,8 @@ impl Inspector {
                     ram::mode(ui, ram);
                 }
             };
-            match bar.show(ui, &progress, valid, mode) {
-                Some(command) if unreal => {
-                    scanned = Some(command.value_scan(session).err().unwrap_or_default());
-                }
-                Some(command) => send(held, command.edit("")),
-                None => (),
+            if let Some(command) = bar.show(ui, &progress, valid, mode) {
+                send(held, command.edit(""));
             }
         } else if self.tab == 1 {
             ui.weak("PlayerPrefs edits are saved to disk. Back up your game preferences first.");
@@ -285,7 +285,7 @@ impl Inspector {
             format!("{} of {total} values match the filter above", rows.len())
         };
         if let Some(action) = self.bulk.show(ui, &label, rows.len()) {
-            let edits = rows.iter().map(|(row, _)| {
+            let edits = rows.iter().filter(|(row, _)| !row.gone).map(|(row, _)| {
                 // Following too many objects by name would slow the game down.
                 if action == Action::Lock && rows.len() <= FOLLOWED {
                     return quick.lock_edit(data, held, row);
@@ -300,13 +300,57 @@ impl Inspector {
         if changed {
             scroll = scroll.vertical_scroll_offset(0.);
         }
-        scroll.show_rows(ui, 60., rows.len(), |ui, range| {
+        let columns = search::Columns::of(ui).filter(|_| self.tab == SEARCH && !godot);
+        if let Some(columns) = columns.as_ref().filter(|_| !rows.is_empty()) {
+            columns.header(ui, unreal);
+        }
+        let height = if columns.is_some() { 32. } else { 60. };
+        scroll.show_rows(ui, height, rows.len(), |ui, range| {
             for i in range {
                 let (row, label) = &rows[i];
                 ui.push_id((&row.group, &row.id), |ui| {
                     let (action, id) = quick.address(data, held, row);
                     let now = command(&action, &id, &row.kind, row.value.clone());
-                    theme::row(ui, i, held.locks.contains_key(&now.key()), 60.);
+                    theme::row(ui, i, held.locks.contains_key(&now.key()), height);
+                    let gone = |ui: &mut Ui| {
+                        ui.weak("Gone").on_hover_text(
+                            "The game has destroyed this object. The next scan drops it.",
+                        );
+                    };
+                    if let Some(columns) = &columns {
+                        let [name, class, owner] = [&row.name, &row.class_name, &row.owner]
+                            .map(|text| translator.display_with_original(text));
+                        let owner = format!("{owner} #{}", row.instance);
+                        let previous = row.previous.as_deref().unwrap_or_default();
+                        let mut edit = None;
+                        // Both parts of the row need it, one after the other.
+                        let quick = std::cell::RefCell::new(&mut *quick);
+                        columns.row(
+                            ui,
+                            [&owner, &class, &name, &row.kind, previous],
+                            |ui| {
+                                if !row.gone {
+                                    let quick = &mut quick.borrow_mut();
+                                    if valid(&row.kind, &row.value) {
+                                        quick.lock_row(ui, data, row, held, &now);
+                                    }
+                                    quick.star_row(ui, data, row, held);
+                                }
+                            },
+                            |ui| {
+                                if row.gone {
+                                    gone(ui);
+                                } else {
+                                    let editor = &mut quick.borrow_mut().editor;
+                                    edit = editor.show(ui, &now, &row.name);
+                                }
+                            },
+                        );
+                        if let Some(edit) = edit {
+                            send(held, edit);
+                        }
+                        return;
+                    }
                     ui.spacing_mut().item_spacing.y = 4.;
                     // A phone has no room for the previous value beside the editor.
                     let narrow = ui.available_width() < 560.;
@@ -325,6 +369,10 @@ impl Inspector {
                     });
                     ui.horizontal(|ui| {
                         ui.set_height(32.);
+                        if row.gone {
+                            gone(ui);
+                            return;
+                        }
                         if valid(&row.kind, &row.value) {
                             quick.lock_row(ui, data, row, held, &now);
                         }

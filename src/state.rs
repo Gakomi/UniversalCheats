@@ -280,6 +280,9 @@ pub struct UnityRow {
     /// Search results only: the value at the previous scan.
     #[serde(default)]
     pub previous: Option<String>,
+    /// Search results only: the object is gone, so there is no value any more.
+    #[serde(default)]
+    pub gone: bool,
 }
 
 fn yes() -> bool {
@@ -302,6 +305,9 @@ pub struct UnityState {
     pub matches: usize,
     #[serde(default)]
     pub searching: bool,
+    /// Unity and Unreal only. Missing if the bridge in the game is too old.
+    #[serde(default)]
+    pub scan: Option<crate::scan::Report>,
     /// By the ID of a pinned address, or by path if it is outdated.
     #[serde(default)]
     pub routes: BTreeMap<String, RouteState>,

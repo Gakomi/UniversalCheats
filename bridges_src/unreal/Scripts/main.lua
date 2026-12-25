@@ -46,6 +46,8 @@ local KINDS = {
     UInt32Property="UInt", UInt16Property="UShort", ByteProperty="Byte", UInt64Property="Long",
     FloatProperty="Float", DoubleProperty="Double", BoolProperty="Bool",
 }
+-- Only searched where they are asked for. UE4SS is slow to read them.
+local OTHERS = {EnumProperty="Enum", StrProperty="String", NameProperty="Name", TextProperty="Text"}
 local RANGES = {
     Int={-2147483648, 2147483647}, Long={math.mininteger, math.maxinteger},
     Short={-32768, 32767}, SByte={-128, 127}, UInt={0, 4294967295},
@@ -60,14 +62,16 @@ local TEMPLATE = 0x30 -- RF_ClassDefaultObject and RF_ArchetypeObject
 -- References are followed this far from the objects of the player.
 local STEPS = 3
 -- The lists of the tabs stop at MAX_ROWS. A search looks at everything, records
--- up to MAX_FOUND matches and sends the first SHOWN.
-local MAX_OBJECTS, MAX_ROWS, MAX_FOUND, SHOWN = 128, 4096, 200000, 2000
+-- RECORDED values, or as many as the trainer wants up to MOST, and sends the
+-- first SHOWN.
+local MAX_OBJECTS, MAX_ROWS, RECORDED, MOST, SHOWN = 128, 4096, 200000, 500000, 2000
 -- Structs are opened this many levels deep. The tabs leave out the last two and
 -- read this much of one list, one map and all lists and maps of an object.
 local DEPTH, LIST, MAP, ROOM = 5, 256, 1024, 4096
 local LARGE = 256 -- Maps with more entries are read by key in a search
 local BUDGET = 0.016 -- Seconds of search work per frame
 local GONE = "This entry no longer exists. Scan again."
+local LETTERS = 1024 -- Longer texts are content of the game
 
 local function set(text)
     local names = {}
@@ -97,6 +101,10 @@ local FAMILIES = {"ACL", "Android", "Anim", "Apple", "Audio", "Chaos", "Clothing
     "LiveLink", "Material", "Media", "Metasound", "MovieRender", "MovieScene", "NNE", "Niagara",
     "OnlineSubsystem", "Optimus", "RigLogic", "RigVM", "Skeletal", "Slate", "StateTree", "Streamline",
     "TypedElement"}
+-- Structs of the engine whose parts mean something: places, sizes and angles.
+local VECTORS = set[[Vector Vector2D Vector4 Rotator IntPoint IntVector Vector3f Vector2f Vector4f
+    Vector3d Vector4d Rotator3f]]
+local function isVector(full) return VECTORS[full:match("/Script/CoreUObject%.(%w+)$")] end
 local function fromEngine(full)
     local module = full:match("/Script/([%w_]+)")
     if not module then return false end
@@ -112,7 +120,11 @@ end
 local extraClass
 local slots, listed, objects, serial = {}, {}, {}, 0
 local locks, tracks = {}, {}
-local found, job = {}, nil
+-- The candidates of a search, with their values at the last scan and whether they
+-- matched. Others belong to an object of which another value did.
+local found, job = {last={}, hit={}, objects=0}, nil
+local report = {generation=0, time=0, scope="field", mode="exact", lost=0, cut=false}
+local run = ("%x%s"):format(os.time(), tostring(found):match("0*(%x+)$") or "")
 local view = ""
 local original, applied, changedWorld
 local speed
@@ -139,29 +151,33 @@ local structOf
 local function addStruct(list, struct, from, left)
     local full = struct:GetFullName()
     local engine = fromEngine(full)
-    if engine and left < DEPTH then return end
+    -- The position of something in the game belongs to the game.
+    local vector = from and isVector(full)
+    if vector then engine = from.engine
+    elseif engine and left < DEPTH then return end
     -- Every actor and component has these network and input settings.
     local common = full:find("/Script/Engine.Actor$") or full:find("/Script/Engine.ActorComponent$")
     struct:ForEachProperty(function(prop)
         local key = prop:GetFName():ToString()
         local type = prop:GetClass():GetFName():ToString()
-        local item = {from=from, key=key, kind=KINDS[type], engine=engine, left=left - 1,
+        local item = {from=from, key=key, kind=KINDS[type] or OTHERS[type], engine=engine, left=left - 1,
             name=(from and from.name .. "." or "") .. plain(key), order=("%04d"):format(#list + 1)}
         if item.kind then
-            -- Engine switches would bury the values of the game.
-            if not (engine and item.kind == "Bool") and (not common or key == "CustomTimeDilation") then
-                list[#list+1] = item
-            end
-        elseif engine then
-            return
+            -- They would bury the values of the game, so a search has to name them.
+            item.hidden = engine and (vector or item.kind == "Bool" or OTHERS[type] ~= nil
+                or common and key ~= "CustomTimeDilation") or nil
+            list[#list+1] = item
         elseif type == "StructProperty" and left > 0 then
             pcall(function()
                 local inner = prop:GetStruct()
+                if engine and not isVector(inner:GetFullName()) then return end
                 repeat
                     addStruct(list, inner, item, left - 1)
                     inner = inner:GetSuperStruct()
                 until not valid(inner)
             end)
+        elseif engine then
+            return
         elseif type == "ArrayProperty" then
             pcall(function()
                 local inner = prop:GetInner()
@@ -279,10 +295,12 @@ local function labelOf(key, box, at)
     return '["' .. text .. '"]'
 end
 
--- What to read of the current object: `room` is the number of entries left, and
--- `lowest` the last level of structs. A search has `defer(item, up, first)` to go
--- on with a long list or map in another frame.
-local limits = {room=0, lowest=0}
+-- What to read of the current object: `room` is the number of entries left,
+-- `lowest` the last level of structs and `skips(item)` tells which values are of no
+-- use. A search has `defer(item, up, first)` to go on with a long list or map in
+-- another frame.
+local function plainOnly(item) return item.hidden or OTHERS[item.kind .. "Property"] or item.kind == "String" end
+local limits = {room=0, lowest=0, skips=plainOnly}
 local started = 0 -- When the work of this frame began
 local function late() return os.clock() - started > BUDGET end
 
@@ -411,7 +429,7 @@ function walk(base, list, visit, up)
             ok, holder = pcall(inside, base, from)
             take = (from or up) and get or property
         end
-        if ok and item.left >= limits.lowest then
+        if ok and item.left >= limits.lowest and not (item.kind and limits.skips(item)) then
             local known, value = pcall(take, holder, item.key)
             if not known then value = nil end
             if item.kind and value ~= nil then visit(item.kind, value, item, up)
@@ -474,10 +492,45 @@ local SLOT = {__index=function(slot, key)
     return value
 end}
 
-local function read(slot) return fetch(slot.obj, slot.item) end
+-- Whether the object of a slot still is the same one. Another one can have got its
+-- place in memory.
+local function alive(at)
+    local known = memo and memo[at]
+    if known == nil then
+        known = valid(at.obj) and at.obj:GetFName():ToString() == at.owner and at.obj:GetClass():GetAddress() == at.type
+        if memo then memo[at] = known end
+    end
+    return known
+end
+
+-- What a value is in Lua: a number, a flag or a text. Nothing if it is too long.
+local TEXTS = set"String Name Text"
+local function simple(kind, value)
+    if not TEXTS[kind] then
+        local what = type(value)
+        if what == "number" or what == "boolean" then return value end
+        return
+    end
+    local text = type(value) == "string" and value or value:ToString()
+    if #text <= LETTERS then return text end
+end
+
+local function read(slot)
+    local value = fetch(slot.obj, slot.item)
+    if value ~= nil then return simple(slot.kind, value) end
+end
+
+-- The name of an enum's value, right after it was read: UE4SS then lists all of
+-- them in a global.
+local function choiceOf(key, value)
+    for name, number in pairs(_G["Enum_" .. key] or {}) do
+        if number == value then return name:match("([^:]+)$") end
+    end
+end
 
 local function write(slot, value)
     local node = slot.item
+    if node.kind == "Name" then value = FName(value) end
     local base = fetch(slot.obj, node.from)
     if node.index then
         assert(node.index < #base, GONE)
@@ -522,15 +575,9 @@ end
 local function describe(obj, class, group)
     local full = obj:GetFullName()
     return {obj=obj, group=group, owner=obj:GetFName():ToString(), className=class:GetFName():ToString(),
-        instance=identify(obj, full),
+        instance=identify(obj, full), type=class:GetAddress(),
         -- These outlive a level change.
         persistent=full:find("/Engine/Transient", 1, true) ~= nil}
-end
-
--- Flags count as 0 and 1. Nothing for values which are not numbers.
-local function numeric(value)
-    if type(value) == "boolean" then return value and 1 or 0 end
-    if type(value) == "number" and value == value then return value end
 end
 
 -- Where an item was found, for later. The original changes while its list is read.
@@ -538,23 +585,26 @@ local function copyOf(up)
     return up and {item=up.item, up=copyOf(up.up), key=up.key, raw=up.raw, kind=up.kind}
 end
 
--- Adds the values of an object for which keep(kind, number, engine) is true.
--- With later(resume), it reads whole lists and maps, in as many frames as needed.
-local function slotsOf(obj, group, keep, list, later)
+-- Adds the values of an object for which keep(kind, value, item, up) is not nil. A
+-- search remembers the value and the answer. With later(resume), it reads whole
+-- lists and maps, in as many frames as needed.
+local function slotsOf(obj, group, skips, keep, list, later)
     local class = obj:GetClass()
     local layout = layoutOf(class)
     if #layout == 0 then return end
     local at
     local function visit(kind, value, item, up)
-        local number = numeric(value)
-        if number and keep(kind, number, item and item.engine) then
-            at = at or describe(obj, class, group)
-            list[#list+1] = setmetatable({at=at, item=nodeOf(item, up), last=number}, SLOT)
-        end
+        local now = simple(kind, value)
+        if now == nil then return end
+        at = at or describe(obj, class, group)
+        local hit = keep(kind, now, item, up, at)
+        if hit == nil then return end
+        list[#list+1] = setmetatable({at=at, item=nodeOf(item, up)}, SLOT)
+        if list.last then list.last[#list], list.hit[#list] = now, hit end
     end
-    limits = {room=ROOM, lowest=DEPTH - 4}
+    limits = {room=ROOM, lowest=DEPTH - 4, skips=skips}
     if later then
-        local whole = {room=math.huge, lowest=-1}
+        local whole = {room=math.huge, lowest=-1, skips=skips}
         function whole.defer(item, up, first)
             local path = copyOf(up)
             later(function()
@@ -625,7 +675,7 @@ end
 local function scan()
     local list, seen = {}, {}
     local count, limited = 0, false
-    local function fits() return #list < MAX_ROWS end
+    local function fits() return #list < MAX_ROWS or nil end
     local function inspect(obj, group)
         if not valid(obj) then return end
         local key = group .. obj:GetFullName()
@@ -634,7 +684,7 @@ local function scan()
         seen[key] = true
         count = count + 1
         -- One object which cannot be read must not hide the others.
-        pcall(slotsOf, obj, group, fits, list)
+        pcall(slotsOf, obj, group, plainOnly, fits, list)
     end
     if view == "" or view == "global" then
         for _, obj in ipairs(globals()) do inspect(obj, "global") end
@@ -654,30 +704,127 @@ local function scan()
     if limited then message = "Showing the first 128 objects. Try a more specific class." end
 end
 
--- Matches what a game displays: 100 finds 99.6 and 25.5 finds 25.52.
-local function target(text)
-    local number = assert(tonumber(text), "Enter a number")
-    local decimals = text:match("%.(%d+)$")
-    return number, 0.5 * 10 ^ -(decimals and #decimals or 0)
+-- What a scan keeps. The same rules as in src/scan.rs of the trainer.
+local FIRST = set"exact greater less unknown"
+local BY_NUMBER = set"greater less increased_by decreased_by"
+local MODES = set"exact greater less unknown changed unchanged increased decreased increased_by decreased_by"
+local GROUPS = {
+    Whole=set"Int Long Short SByte UInt UShort Byte", Decimal=set"Float Double", Text=TEXTS,
+    Number=set"Int Long Short SByte UInt UShort Byte Float Double",
+}
+
+local function narrow(value) return (string.unpack("f", string.pack("f", value))) end
+
+local function numberOf(text)
+    local sign, word = text:lower():match("^([%+%-]?)(%a+)$")
+    if word == "inf" or word == "infinity" then return sign == "-" and -math.huge or math.huge end
+    if word == "nan" then return 0 / 0 end
+    return text:find("^[%d%.eE%+%-]+$") and tonumber(text)
 end
 
--- What a scan keeps: "any" value, an "exact" number or a change since the last
--- scan. Results remember their value in `last`.
-local COMPARE = {
-    any=function() return true end,
-    increased=function(_, now, last) return now > last end,
-    decreased=function(_, now, last) return now < last end,
-    changed=function(_, now, last) return now ~= last end,
-    unchanged=function(_, now, last) return now == last end,
-}
-local function goal(mode, text)
-    if COMPARE[mode] then return COMPARE[mode] end
-    assert(mode == "exact", "Invalid command")
-    local number, tolerance = target(text)
-    return function(kind, now)
-        if kind == "Bool" then return false end
-        return RANGES[kind] and now == number or not RANGES[kind] and math.abs(now - number) <= tolerance
+local function near(a, b, by) return a == b or a ~= a and b ~= b or math.abs(a - b) <= by end
+
+local function goalOf(request)
+    local mode, kind, first = request.mode, request.kind, request.step == "first"
+    local text = request.value:match("^%s*(.-)%s*$")
+    assert(MODES[mode], "Invalid command")
+    assert(not first or FIRST[mode], "This needs an earlier scan to compare with.")
+    local texts, group = kind == "Text" or TEXTS[kind], GROUPS[kind]
+    assert(not (BY_NUMBER[mode] and (texts or kind == "Bool" or kind == "Enum")), "Only numbers can be compared like this.")
+
+    -- `want` is a number, a flag, a text or nothing.
+    local want, unit
+    if mode == "exact" or BY_NUMBER[mode] then
+        local flag = ({["true"]=true, ["false"]=false})[text:lower()]
+        if texts then want = request.value
+        elseif kind == "Bool" then
+            want = flag
+            if want == nil then want = ({["1"]=true, ["0"]=false})[text] end
+            assert(want ~= nil, "Enter true or false.")
+        else
+            want = numberOf(text)
+            if want then
+                local decimals = text:match("%.(%d*)")
+                unit = 10.0 ^ -(decimals and math.min(#decimals, 15) or 0)
+            else
+                assert(mode == "exact" and text ~= "" and (kind == "" or kind == "Enum"), "Enter a number.")
+                if kind == "" and flag ~= nil then want = flag else want = text end
+            end
+        end
     end
+    local number = math.type(want) and want
+    local whole = number and math.tointeger(number)
+    if number and mode ~= "exact" then
+        assert(number == number and math.abs(number) < math.huge, "Enter a number.")
+        assert(number > 0 or mode == "greater" or mode == "less", "Enter a number above 0.")
+    end
+    local tolerance = request.tolerance:match("^%s*(.-)%s*$")
+    if tolerance == "" then tolerance = nil
+    else
+        tolerance = tolerance:find("^[%d%.eE%+%-]+$") and tonumber(tolerance)
+        assert(tolerance and tolerance >= 0 and tolerance < math.huge, "The tolerance has to be a number of 0 or more.")
+    end
+    local by = tolerance or 0
+
+    local goal = {any=mode == "unknown"}
+    function goal.covers(of)
+        local fits
+        if kind == "" then fits = not TEXTS[of] or not first or type(want) == "string"
+        elseif group then fits = group[of]
+        else fits = of == kind end
+        if not fits then return false
+        elseif want == nil then return true
+        elseif type(want) == "boolean" then return of == "Bool"
+        elseif type(want) == "string" then return TEXTS[of] or of == "Enum"
+        else return GROUPS.Number[of] or of == "Enum" and kind == "Enum" end
+    end
+    -- `last` is the value at the last scan, and `key` the name of an enum property.
+    function goal.keeps(of, now, last, key)
+        if not goal.covers(of) then return false end
+        local real = GROUPS.Decimal[of]
+        if mode == "unknown" then return true
+        elseif mode == "exact" then
+            if type(want) == "boolean" then return now == want
+            elseif type(want) == "string" then
+                if of == "Enum" then now = choiceOf(key, now) end
+                return now ~= nil and now:lower() == want:lower()
+            elseif not real then return now == whole end
+            -- As the game would store it.
+            return near(now, of == "Float" and narrow(want) or want, tolerance or unit / 2)
+        elseif mode == "greater" then return now > want
+        elseif mode == "less" then return now < want end
+        if last == nil or type(now) ~= type(last) then return false end
+        if mode == "changed" or mode == "unchanged" then
+            local same = now == last
+            if real then same = near(now, last, by) end
+            return same == (mode == "unchanged")
+        end
+        if type(now) == "string" then return false end
+        if type(now) == "boolean" then now, last = now and 1 or 0, last and 1 or 0 end
+        -- Turned around, a decrease is an increase.
+        if mode:find("^decreased") then now, last = last, now end
+        if mode == "increased" or mode == "decreased" then return now > last and (not real or now - last > by) end
+        if not real then return now - last == whole end
+        -- Both ends were rounded on screen, so a whole digit may be missing.
+        return now > last and math.abs(now - last - want) <= (tolerance or unit)
+    end
+    return goal
+end
+
+-- The parts of names which a scan looks for, or nothing for all.
+local function namesOf(request)
+    local parts, any = {}, true
+    for _, key in ipairs({"object", "class", "field"}) do
+        parts[key] = request[key]:match("^%s*(.-)%s*$"):lower()
+        any = any and parts[key] == ""
+    end
+    if any then return end
+    local function fits(name, part) return part == "" or name:lower():find(part, 1, true) ~= nil end
+    return {
+        object=function(owner, class) return fits(owner, parts.object) and fits(class, parts.class) end,
+        -- The name of a value is only made if it is needed.
+        field=function(item, up) return parts.field == "" or fits(nodeOf(item, up).name, parts.field) end,
+    }
 end
 
 -- Where the results of a class belong, or false if it holds no progress: types,
@@ -699,18 +846,57 @@ local function rankOf(class)
     return #SEARCHED + 1
 end
 
--- A job has a queue of batches: calls visit(item) for all their items. A batch can
--- add items to the ones after it.
-local function search(text)
-    local any = text == ""
-    local hit, queue, kept = goal(any and "any" or "exact", text), {}, {}
-    local seen, ranks = {}, {}
-    local function later(items, visit) queue[#queue+1] = {items=items, visit=visit} end
+-- Adds a candidate which was there before.
+local function add(kept, slot, now, hit)
+    local at = #kept + 1
+    kept[at], kept.last[at], kept.hit[at] = slot, now, hit
+end
+
+local function emptyList() return {last={}, hit={}, objects=0} end
+
+local function forget()
+    found, job = emptyList(), nil
+    report = {generation=0, time=0, scope="field", mode="exact", lost=0, cut=false}
+end
+
+-- A job has a queue of batches: calls visit(item, index) for all their items. A
+-- batch can add items to the ones after it. The candidates of the last scan stay
+-- until it is done.
+local function begin(request, limit)
+    local queue, kept = {}, emptyList()
+    job = {queue=queue, batch=1, at=0, kept=kept, request=request, limit=limit, lost=0, done=0, total=0,
+        -- The objects of which a value has matched, for a scan of objects.
+        hits={}, matched=0, whole=request.scope == "object"}
+    return kept, function(items, visit) queue[#queue+1] = {items=items, visit=visit} end
+end
+
+local function matches(at)
+    if not job.hits[at] then job.hits[at], job.matched = true, job.matched + 1 end
+end
+
+local function search(request)
+    local goal, names = goalOf(request), namesOf(request)
+    forget()
+    local limit = request.limit > 0 and math.min(request.limit, MOST) or RECORDED
+    local kept, later = begin(request, limit)
+    local running, seen, ranks, deferred = job, {}, {}, false
     -- Right after the current batch, so that the results stay in order.
-    local function soon(resume) table.insert(queue, job.batch + 1, {items={resume}, visit=resume}) end
-    local function keep(kind, number, engine)
+    local function soon(resume)
+        deferred = true
+        table.insert(running.queue, running.batch + 1, {items={resume}, visit=resume})
+    end
+    local function skips(item)
         -- Positions and timers of the engine change all the time.
-        return #kept < MAX_FOUND and not (any and engine) and hit(kind, number)
+        if not names and (item.hidden or goal.any and item.engine) then return true end
+        if goal.covers(item.kind) then return false end
+        return not running.whole or TEXTS[item.kind] ~= nil
+    end
+    local function keep(kind, now, item, up, at)
+        if #kept >= limit then return end
+        local hit = goal.keeps(kind, now, nil, item and item.key)
+            and (not names or names.object(at.owner, at.className) and names.field(item, up))
+        if hit then matches(at) end
+        if hit or running.whole and (not TEXTS[kind] or goal.covers(kind)) then return hit end
     end
     local function wanted(obj)
         if not valid(obj) then return end
@@ -721,24 +907,31 @@ local function search(text)
     end
     -- True for an object which was not read before.
     local function inspect(obj)
-        if #kept >= MAX_FOUND or not valid(obj) then return end
+        if #kept >= limit or not valid(obj) then return end
         local address = obj:GetAddress()
         if seen[address] then return end
         seen[address] = true
-        pcall(slotsOf, obj, "match", keep, kept, soon)
+        if names and not names.object(obj:GetFName():ToString(), obj:GetClass():GetFName():ToString()) then return true end
+        local before = #kept
+        deferred = false
+        pcall(slotsOf, obj, "match", skips, keep, kept, soon)
+        -- An object without a match, unless some of its lists are still to come.
+        if running.whole and not deferred and #kept > before and not running.hits[kept[#kept].at] then
+            for i = #kept, before + 1, -1 do kept[i], kept.last[i], kept.hit[i] = nil, nil, nil end
+        end
         return true
     end
 
     -- The state of the player comes first: these objects and what they refer to.
-    local near = {globals()}
+    local close = {globals()}
     for step = 1, STEPS + 1 do
-        near[step+1] = {}
-        later(near[step], function(obj)
+        close[step+1] = {}
+        later(close[step], function(obj)
             if not inspect(obj) or step > STEPS then return end
             for _, link in ipairs(layoutOf(obj:GetClass()).links) do
                 pcall(function()
                     local other = property(obj, link)
-                    if wanted(other) then table.insert(near[step+1], other) end
+                    if wanted(other) then table.insert(close[step+1], other) end
                 end)
             end
         end)
@@ -753,29 +946,54 @@ local function search(text)
         local done = pcall(ForEachUObject, function(obj) all[#all+1] = obj end)
         collectgarbage("restart")
         if not done then message = "Not every object could be searched. Scan again." end
+        running.total = 2 * #all
     end)
-    later(all, function(obj)
+    later(all, function(obj, at)
         local rank = wanted(obj)
         if rank then table.insert(ranked[rank], obj) end
+        running.done = at
+        if at == #all then
+            for _, list in ipairs(ranked) do at = at + #list end
+            running.total = at
+        end
     end)
     for rank = 1, #SEARCHED + 2 do
         ranked[rank] = {}
-        later(ranked[rank], inspect)
+        later(ranked[rank], function(obj)
+            running.done = running.done + 1
+            inspect(obj)
+        end)
     end
-    found, job = {}, {queue=queue, batch=1, at=0, kept=kept, any=any}
 end
 
-local function filter(mode, text)
-    assert(not job, "The previous scan is still running")
-    local hit, kept = goal(mode, text), {}
-    job = {batch=1, at=0, kept=kept, queue={{items=found, visit=function(slot)
-        if not valid(slot.obj) then return end
-        local number, last = numeric(read(slot)), slot.last
-        if number and hit(slot.kind, number, last) then
-            slot.last = number
-            kept[#kept+1] = slot
-        end
-    end}}}
+-- Reads the candidates again and nothing else.
+local function filter(request)
+    assert(not job, "The previous scan is still running.")
+    assert(report.generation > 0, "Start with First Scan.")
+    local goal, names, old = goalOf(request), namesOf(request), found
+    local kept, later = begin(request, math.huge)
+    local running = job
+    running.total = #old
+    later(old, function(slot, at)
+        running.done = at
+        local known, now = false, nil
+        if alive(slot.at) then known, now = pcall(read, slot) end
+        if not known or now == nil then running.lost = running.lost + 1; return end
+        local hit = goal.keeps(slot.kind, now, old.last[at], slot.item.key)
+            and (not names or names.object(slot.owner, slot.className) and names.field(slot.item))
+        if hit then matches(slot.at) end
+        if hit or running.whole then add(kept, slot, now, hit) end
+    end)
+end
+
+-- Replaces the candidates with those of a job.
+local function finish()
+    local request, last = job.request, report
+    found = job.kept
+    found.objects = job.matched
+    report = {generation=last.generation + 1, time=os.time(), scope=request.scope, mode=request.mode,
+        lost=job.lost, cut=job.cut or #found >= job.limit}
+    job, memo = nil, nil
 end
 
 -- True when a scan is done.
@@ -785,13 +1003,18 @@ local function work()
     repeat
         local batch = job.queue[job.batch]
         if not batch then
-            -- A filter keeps no more than the search before it has found.
-            if #job.kept >= MAX_FOUND and job.any ~= nil then
-                message = job.any and "Only the first 200000 values were recorded, so the right one may be missing."
-                    or "Stopped after 200000 matches. Change the value in game and scan again."
+            if job.whole and not job.pruned then
+                -- All values of an object stay if one has matched.
+                local kept, all, hits = emptyList(), job.kept, job.hits
+                job.kept, job.pruned, job.cut = kept, true, #all >= job.limit
+                batch = {items=all, visit=function(slot, at)
+                    if hits[slot.at] then add(kept, slot, all.last[at], all.hit[at]) end
+                end}
+                job.queue[job.batch] = batch
+            else
+                finish()
+                return true
             end
-            found, job, memo = job.kept, nil, nil
-            return true
         end
         job.at = job.at + 1
         local item = batch.items[job.at]
@@ -799,13 +1022,28 @@ local function work()
             job.queue[job.batch] = false
             job.batch, job.at = job.batch + 1, 0
         else
-            pcall(batch.visit, item)
+            pcall(batch.visit, item, job.at)
         end
     until late()
     memo = nil
 end
 
-local function parse(kind, value)
+local STEPPED = {
+    first=search, next=filter, new=forget,
+    -- A first scan that did not end is nothing to go on with.
+    stop=function() if report.generation == 0 then forget() else job = nil end end,
+}
+
+local function parse(kind, value, slot)
+    if kind == "String" or kind == "Name" then return value end
+    if kind == "Enum" then
+        -- Reading it tells the names.
+        local key = slot and read(slot) and slot.item.key
+        for name, number in pairs(key and _G["Enum_" .. key] or {}) do
+            if name:match("([^:]+)$"):lower() == value:lower() or tostring(number) == value then return number end
+        end
+        error("This choice does not exist. Enter one of its names.", 0)
+    end
     if kind == "Bool" then
         assert(value == "true" or value == "false")
         return value == "true"
@@ -839,22 +1077,29 @@ local function parseScale(value)
     return scale
 end
 
--- The results which the trainer knows, by ID.
+-- The results which the trainer knows: their places, and the slots by ID.
 local shown = {}
-local function matchOf(id)
+local function results()
     if shown.list ~= found then
-        shown = {list=found}
-        for i = 1, math.min(#found, SHOWN) do shown[found[i].id] = found[i] end
+        shown = {list=found, places={}, slots={}}
+        for i = 1, #found do
+            if found.hit[i] then
+                shown.places[#shown.places+1] = i
+                shown.slots[found[i].id] = found[i]
+                if #shown.places == SHOWN then break end
+            end
+        end
     end
-    return shown[id]
+    return shown
 end
+local function matchOf(id) return results().slots[id] end
 
 local function find(action, id, kind)
     local held = locks[action .. ":" .. id]
     local slot = slots[action .. id] or held and held.slot
     if action == "path" then slot = tracks[id] and tracks[id].slot end
     if not slot and action == "match" then slot = matchOf(id) end
-    assert(slot and valid(slot.obj) and slot.kind == kind, "This value disappeared. Scan again.")
+    assert(slot and alive(slot.at) and slot.kind == kind, "This value disappeared. Scan again.")
     return slot
 end
 
@@ -927,7 +1172,7 @@ local function seek(base, list, name, up)
 end
 
 local function missing(entry)
-    return not (entry.slot and valid(entry.slot.obj))
+    return not (entry.slot and alive(entry.slot.at))
 end
 
 -- Listing the objects of a class is slow, so look for one class per step.
@@ -983,7 +1228,9 @@ local function hold()
                     setScale(lock.value)
                     lock.held = applied
                 end
-            elseif valid(lock.slot.obj) then
+            elseif alive(lock.slot.at) then
+                -- An enum is only known by name until its object exists.
+                if lock.text then lock.value, lock.text = parse(lock.kind, lock.text, lock.slot), nil end
                 if lock.held == nil or read(lock.slot) ~= lock.held then
                     write(lock.slot, lock.value)
                     lock.held = read(lock.slot)
@@ -1003,11 +1250,36 @@ local function unquote(text)
     end))
 end
 
--- Only accept the trainer's fixed scalar command format. No Lua evaluation.
+-- The fields of a JSON object which holds texts and numbers only. No Lua evaluation.
+local function fieldsOf(line)
+    local fields, at = {}, line:match("^%s*{()")
+    while at do
+        local key, value = line:match('^%s*"([%w_]+)"%s*:%s*()', at)
+        if not key then return end
+        if line:sub(value, value) == '"' then
+            local stop = value + 1
+            while true do
+                stop = line:find('["\\]', stop)
+                if not stop then return end
+                if line:sub(stop, stop) == '"' then break end
+                stop = stop + 2
+            end
+            fields[key], at = unquote(line:sub(value + 1, stop - 1)), stop + 1
+        else
+            local number, after = line:match("^(%-?[%d%.]+)()", value)
+            fields[key], at = tonumber(number), after
+        end
+        if fields[key] == nil then return end
+        local mark
+        mark, at = line:match("^%s*([,}])()", at)
+        if mark == "}" then return line:find("^%s*$", at) and fields end
+    end
+end
+
 local function apply(line)
-    local factor = line:match('^%s*{%s*"cmd"%s*:%s*"set_speed"%s*,%s*"speed"%s*:%s*([%d%.]+)%s*}%s*$')
-    if factor then
-        factor = parseScale(factor)
+    local fields = assert(fieldsOf(line), "Invalid command")
+    if fields.cmd == "set_speed" then
+        local factor = parseScale(fields.speed)
         assert(factor >= 0.25, "Invalid speed")
         speed = factor
         if factor == 1 then
@@ -1015,25 +1287,18 @@ local function apply(line)
             speed, changedWorld, applied = nil, nil, nil
         end
         return
-    end
-    local mode, number = line:match(
-        '^%s*{%s*"cmd"%s*:%s*"value_scan"%s*,%s*"mode"%s*:%s*"([%l_]+)"%s*,%s*"value"%s*:%s*"([%w%.%+%-]*)"%s*}%s*$')
-    if mode then
+    elseif fields.cmd == "scan" then
         message = ""
-        if mode == "clear" then found, job = {}, nil
-        elseif mode == "unknown" then search("")
-        elseif mode == "exact_value" then
-            assert(number ~= "", "Enter a number")
-            search(number)
-        else filter(mode, number) end
+        for _, key in ipairs({"scope", "mode", "value", "tolerance", "kind", "object", "class", "field"}) do
+            assert(type(fields[key]) == "string", "Invalid command")
+        end
+        assert(math.type(fields.limit) == "integer", "Invalid command")
+        assert(STEPPED[fields.step], "Invalid command")(fields)
         return
     end
-    local op, rest = line:match('^{"op":"(%a+)",(.*)$')
-    if op then line = "{" .. rest end
-    local action, id, kind, value = line:match(
-        '^{"type":"unity","action":"(%a+)","id":"(.*)","kind":"(%a*)","value":"([%w%.%+%-:]*)"}$')
-    id = action and unquote(id)
-    assert(id, "Invalid command")
+    local op, action, id, kind, value = fields.op, fields.action, fields.id, fields.kind, fields.value
+    assert(fields.type == "unity" and type(action) == "string" and type(id) == "string"
+        and type(kind) == "string" and type(value) == "string", "Invalid command")
     if op then
         local key = action .. ":" .. id
         if op == "unlock" then
@@ -1043,9 +1308,11 @@ local function apply(line)
         elseif action == "path" then
             -- A saved lock can come before its object exists.
             if not tracks[id] then track(id) end
-            locks[key] = {path=id, kind=kind, value=parse(kind, value)}
+            local text = kind == "Enum" and value or nil
+            locks[key] = {path=id, kind=kind, text=text, value=not text and parse(kind, value) or nil}
         else
-            locks[key] = {slot=find(action, id, kind), value=parse(kind, value)}
+            local slot = find(action, id, kind)
+            locks[key] = {slot=slot, value=parse(kind, value, slot)}
         end
         return
     end
@@ -1072,14 +1339,16 @@ local function apply(line)
         setScale(parseScale(value))
     else
         local slot = find(action, id, kind)
-        write(slot, parse(kind, value))
+        write(slot, parse(kind, value, slot))
     end
 end
 
 -- The shortest text that reads back as the same value.
-local function narrow(value) return (string.unpack("f", string.pack("f", value))) end
-local function show(kind, value)
+local function show(kind, value, key)
+    if kind == "Enum" then return choiceOf(key, value) or tostring(value) end
     if math.type(value) ~= "float" then return tostring(value) end
+    if value ~= value then return "NaN" end
+    if math.abs(value) == math.huge then return value > 0 and "Infinity" or "-Infinity" end
     if kind ~= "Float" then
         local text = ("%.15g"):format(value)
         if tonumber(text) == value then return text end
@@ -1096,29 +1365,35 @@ local interval = FRAME
 local function snapshot()
     local rows, sent, count = {}, {}, 0
     memo = {}
-    local function emit(slot, path)
-        if count >= MAX_ROWS or not valid(slot.obj) then return end
+    -- `last` is the value of a result at the last scan.
+    local function emit(slot, path, last)
+        if count >= MAX_ROWS then return end
+        local present = alive(slot.at)
+        if not present and last == nil then return end
         -- Only the value of a row changes. Thousands of rows need to be quick.
-        local key, head = rawget(slot, "key"), rawget(slot, "head")
+        local key, head = rawget(slot, "row"), rawget(slot, "head")
         if path or not key then
             local group, id = path and "path" or slot.group, path or slot.id
             key = group .. id
-            head = ('{"id":%s,"group":%s,"owner":%s,"className":%s,"instance":%d,"name":%s,"kind":%s,"value":"')
+            head = ('{"id":%s,"group":%s,"owner":%s,"className":%s,"instance":%d,"name":%s,"kind":%s,"value":')
                 :format(quote(id), quote(group), quote(slot.owner), quote(slot.className),
                     slot.instance, quote(slot.name), quote(slot.kind))
-            if not path then slot.key, slot.head = key, head end
+            if not path then slot.row, slot.head = key, head end
         end
         if sent[key] then return end
-        local ok, value = pcall(read, slot)
-        if not ok or type(value) ~= "boolean" and type(value) ~= "number" then return end
+        local ok, value = false, nil
+        if present then ok, value = pcall(read, slot) end
+        if not ok then value = nil end
+        if value == nil and last == nil then return end
         sent[key] = true
         count = count + 1
-        local last, previous = rawget(slot, "last"), "null"
-        if not path and slot.group == "match" and last then
-            if slot.kind == "Bool" then last = last == 1 end
-            previous = '"' .. show(slot.kind, last) .. '"'
+        local kind, name = slot.kind, slot.item.key
+        local function text(any)
+            if TEXTS[kind] or kind == "Enum" then return quote(show(kind, any, name)) end
+            return '"' .. show(kind, any) .. '"'
         end
-        rows[count] = head .. show(slot.kind, value) .. '","previous":' .. previous .. "}"
+        rows[count] = head .. (value == nil and '""' or text(value))
+            .. (last ~= nil and ',"previous":' .. text(last) or "") .. (value == nil and ',"gone":true}' or "}")
     end
     for path, entry in pairs(tracks) do
         if entry.slot then emit(entry.slot, path) end
@@ -1127,7 +1402,7 @@ local function snapshot()
         if lock.slot and not lock.path then emit(lock.slot) end
     end
     if view == "" or view == "match" then
-        for i = 1, math.min(#found, SHOWN) do emit(found[i]) end
+        for _, i in ipairs(results().places) do emit(found[i], nil, found.last[i]) end
     end
     if view ~= "match" then
         for _, slot in ipairs(listed) do emit(slot) end
@@ -1137,9 +1412,13 @@ local function snapshot()
     interval = count > LONG and 3 * FRAME or FRAME
     table.sort(rows)
     local world = FindFirstOf("WorldSettings")
-    return ('{"type":"unreal","unreal":{"scale":%s,"rows":[%s],"message":%s,"matches":%d,"searching":%s}}')
+    local state = ('"engine":"Unreal Engine","run":"%s","generation":%d,"time":%d,"scope":"%s","mode":"%s"')
+        :format(run, report.generation, report.time, report.scope, report.mode)
+    state = state .. (',"objects":%d,"lost":%d,"done":%d,"total":%d,"cut":%s')
+        :format(found.objects, report.lost, job and job.done or 0, job and job.total or 0, tostring(report.cut))
+    return ('{"type":"unreal","unreal":{"scale":%s,"rows":[%s],"message":%s,"matches":%d,"searching":%s,"scan":{%s}}}')
         :format(valid(world) and world.TimeDilation or 1, table.concat(rows, ","), quote(message),
-            #found, tostring(job ~= nil))
+            #found, tostring(job ~= nil), state)
 end
 
 -- Never touch objects of a level which is being torn down.
@@ -1154,11 +1433,15 @@ if RegisterLoadMapPreHook then
             if entry.slot and not entry.slot.persistent then entry.slot = nil end
         end
         bindSoon()
-        local kept = {}
+        -- The next scan counts them as lost.
         for _, slot in ipairs(found) do
-            if slot.persistent then kept[#kept+1] = slot end
+            if not slot.persistent then slot.at.obj = nil end
         end
-        slots, listed, objects, found, job, nextScan = {}, {}, {}, kept, nil, 0
+        if job then
+            STEPPED.stop()
+            message = "The level has changed during the scan. Scan again."
+        end
+        slots, listed, objects, nextScan = {}, {}, {}, 0
         changedWorld, applied = nil, nil
     end)
 end

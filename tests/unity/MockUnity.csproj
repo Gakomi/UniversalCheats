@@ -4,6 +4,6 @@
     <TargetFramework>net8.0</TargetFramework>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../bridges_src/unity/UniversalCheatsUnityBridge.cs" />
+    <Compile Include="../../bridges_src/unity/*.cs" />
   </ItemGroup>
 </Project>

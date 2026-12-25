@@ -94,6 +94,7 @@ const Import IMPORTS[] = {
     {&api.mono_type_get_object, nullptr, "type_get_object", true},
     {&api.mono_string_new_utf16, nullptr, "string_new_utf16", true},
     {&api.wbarrier_generic_store, nullptr, "gc_wbarrier_generic_store", false},
+    {&api.mono_field_static_get_value, nullptr, "field_static_get_value", false},
 };
 
 // C++ returns bool in 8 bits and leaves the others undefined. Mono returns int.
@@ -254,7 +255,7 @@ char* static_data(Class* type) {
 namespace {
 
 const char* const NAMES[] = {
-    "", "Bool", "SByte", "Byte", "Short", "UShort", "Int", "UInt", "Long", "Long", "Float", "Double", "String", "",
+    "", "Bool", "SByte", "Byte", "Short", "UShort", "Int", "UInt", "Long", "Long", "Float", "Double", "Enum", "String", "",
 };
 
 bool is_real(Kind kind) { return kind == Kind::Float || kind == Kind::Double; }
@@ -286,12 +287,12 @@ double real(int64_t bits) { return load<double>(&bits); }
 
 bool parse(const std::string& kind, const std::string& text, Value& value) {
     for (Kind k : {Kind::Bool, Kind::SByte, Kind::Byte, Kind::Short, Kind::UShort, Kind::Int, Kind::UInt, Kind::Long,
-                   Kind::Float, Kind::Double, Kind::String})
+                   Kind::Float, Kind::Double, Kind::Enum, Kind::String})
         if (kind == name_of(k)) value.kind = k;
     int64_t n = 0;
     switch (value.kind) {
         case Kind::None: return false;
-        case Kind::String: value.text = text; return true;
+        case Kind::Enum: case Kind::String: value.text = text; return true;
         case Kind::Bool: value.whole = same(trimmed(text), "true"); return value.whole || same(trimmed(text), "false");
         case Kind::Float:
             if (!parse(text, value.real)) return false;
@@ -314,27 +315,64 @@ bool parse(const std::string& kind, const std::string& text, Value& value) {
 
 bool sample(const char* at, Kind kind, int64_t& bits) {
     if (is_real(kind)) {
-        const double value = kind == Kind::Float ? double(load<float>(at)) : load<double>(at);
-        if (!std::isfinite(value)) return false;
-        bits = bits_of(value);
+        bits = bits_of(kind == Kind::Float ? double(load<float>(at)) : load<double>(at));
         return true;
     }
-    if (kind == Kind::None || kind >= Kind::String) return false;
+    if (kind == Kind::None || kind >= Kind::Enum) return false;
     bits = whole(at, kind);
     // The trainer has no unsigned 64-bit type.
     return kind != Kind::ULong || bits >= 0;
 }
 
 std::string show(Kind kind, int64_t bits) {
-    if (is_real(kind)) return show(real(bits), kind == Kind::Float);
+    if (is_real(kind)) {
+        const double value = real(bits);
+        if (!std::isfinite(value)) return std::isnan(value) ? "NaN" : value > 0 ? "Infinity" : "-Infinity";
+        return show(value, kind == Kind::Float);
+    }
     if (kind == Kind::Bool) return bits ? "True" : "False";
     return std::to_string(bits);
 }
 
 std::string show(const Value& value) {
-    if (value.kind == Kind::String) return value.text;
-    if (is_real(value.kind) && !std::isfinite(value.real)) return std::isnan(value.real) ? "NaN" : value.real > 0 ? "Infinity" : "-Infinity";
+    if (value.kind >= Kind::Enum) return value.text;
     return show(value.kind, is_real(value.kind) ? bits_of(value.real) : value.whole);
+}
+
+enum { STATIC = 0x10, READ_ONLY = 0x20, LITERAL = 0x40 };
+
+void Choices::load() {
+    loaded = true;
+    void* const table = api.mono && api.mono_field_static_get_value ? api.class_vtable(api.get_root_domain(), type) : nullptr;
+    void* position = nullptr;
+    while (Field* field = api.class_get_fields(type, &position)) {
+        // The names are constants, so nothing has to be started for them.
+        if (!(api.field_get_flags(field) & LITERAL)) continue;
+        int64_t value = 0, bits;
+        if (table) api.mono_field_static_get_value(table, field, &value);
+        else if (!api.mono) api.field_static_get_value(field, &value);
+        else return;
+        if (sample(reinterpret_cast<char*>(&value), number, bits)) list.emplace_back(bits, api.field_get_name(field));
+    }
+}
+
+const std::string* Choices::name(int64_t wanted) {
+    if (!loaded) load();
+    for (const auto& [value, text] : list)
+        if (value == wanted) return &text;
+    return nullptr;
+}
+
+bool Choices::find(const std::string& typed, int64_t& found) {
+    if (!loaded) load();
+    const std::string plain = trimmed(typed);
+    const bool whole = parse(plain, found);
+    for (const auto& [value, text] : list)
+        if (whole ? value == found : same(text, plain)) {
+            found = value;
+            return true;
+        }
+    return whole && list.empty();
 }
 
 // --- Classes ------------------------------------------------------------------
@@ -372,6 +410,31 @@ bool is_collection(std::string_view name) {
 
 bool is_tuple(std::string_view name) { return starts(name, "System.ValueTuple`") || starts(name, "System.Tuple`"); }
 
+bool is_vector(std::string_view name) {
+    for (const char* known : {"Vector2", "Vector3", "Vector4", "Vector2Int", "Vector3Int"})
+        if (starts(name, "UnityEngine.") && name.substr(12) == known) return true;
+    return false;
+}
+
+// Structs which are worth looking into.
+bool is_open_struct(Class* type, const std::string& name) {
+    return is_collection(name) || is_tuple(name) || is_vector(name) || !is_engine(type, name);
+}
+
+Kind number_of(Class* choices) {
+    void* position = nullptr;
+    while (Field* field = api.class_get_fields(choices, &position))
+        if (strcmp(api.field_get_name(field), "value__") == 0) return scalar(api.type_get_type(api.field_get_type(field)));
+    return Kind::None;
+}
+
+Choices* choices_of(Class* type) {
+    static auto& known = *new std::unordered_map<Class*, Choices*>;
+    auto& choices = known[type];
+    if (!choices) choices = new Choices{type, number_of(type), false, {}};
+    return choices;
+}
+
 // Fields of these types can hold an object of the game's own class.
 bool may_hold_game_object(Class* type, const std::string& name) {
     for (const char* base : {"System.Object", "UnityEngine.Object", "UnityEngine.Component", "UnityEngine.Behaviour",
@@ -397,13 +460,12 @@ struct Layout {
     bool statics;
 
     // "base" is added to the offsets of the fields.
-    void add(Class* type, const std::string& prefix, int base, int depth, bool engine, bool read_only) {
+    void add(Class* type, const std::string& prefix, int base, int depth, bool engine, bool read_only, bool vector = false) {
         const std::string declaring = name_of(type);
         const bool collection = is_collection(declaring);
         const bool entry = collection && (declaring.find("+Entry") != std::string::npos || declaring.find("+Slot") != std::string::npos);
         void* position = nullptr;
         while (Field* field = api.class_get_fields(type, &position)) {
-            enum { STATIC = 0x10, READ_ONLY = 0x20, LITERAL = 0x40 };
             const int flags = api.field_get_flags(field);
             const bool wanted = statics && depth == 0;
             if (((flags & STATIC) != 0) != wanted || flags & LITERAL) continue;
@@ -422,6 +484,7 @@ struct Layout {
                 inner = api.class_from_type(t);
                 if (!inner) continue;
                 if (reference || !yes(api.class_is_valuetype(inner))) kind = Kind::Ref;
+                else if (yes(api.class_is_enum(inner)) && choices_of(inner)->number != Kind::None) kind = Kind::Enum;
             }
             if (collection) {
                 // _items, m_slots and Item name the same things in other versions.
@@ -449,14 +512,17 @@ struct Layout {
                 }
             } else if (kind != Kind::None) {
                 // The game cannot change these. In a struct it replaces them all.
-                if (!(read_only || (depth == 0 && flags & READ_ONLY && !collection))) out.push_back({full, at, kind, engine, type});
-            } else if (depth < 4 && !yes(api.class_is_enum(inner))) {
+                if (read_only || (depth == 0 && flags & READ_ONLY && !collection)) continue;
+                Choices* choices = kind == Kind::Enum ? choices_of(inner) : nullptr;
+                out.push_back({full, at, kind, engine, type, choices ? choices->number : kind, choices, vector});
+            } else if (depth < 4) {
                 const std::string struct_name = name_of(inner);
-                if (is_collection(struct_name) || is_tuple(struct_name) || !is_engine(inner, struct_name)) {
+                if (is_open_struct(inner, struct_name)) {
                     // Also lets IL2CPP finish the class, which sets the offsets.
                     uint32_t align;
                     api.class_value_size(inner, &align);
-                    add(inner, full, int(at) - int(HEADER), depth + 1, engine, read_only || (depth == 0 && flags & READ_ONLY));
+                    add(inner, full, int(at) - int(HEADER), depth + 1, engine, read_only || (depth == 0 && flags & READ_ONLY),
+                        vector || is_vector(struct_name));
                 }
             }
         }
@@ -464,10 +530,7 @@ struct Layout {
 
     void key(Kind kind, Class* inner, uint32_t at, Class* type) {
         // The number of an enum key stays the same when entries move.
-        void* position = nullptr;
-        if (kind == Kind::None && yes(api.class_is_enum(inner)))
-            while (Field* field = api.class_get_fields(inner, &position))
-                if (strcmp(api.field_get_name(field), "value__") == 0) kind = scalar(api.type_get_type(api.field_get_type(field)));
+        if (kind == Kind::Enum) kind = choices_of(inner)->number;
         if (kind >= Kind::SByte && kind != Kind::Float && kind != Kind::Double && kind != Kind::Ref) info.key = {"", at, kind, false, type};
     }
 
@@ -505,12 +568,15 @@ Info* describe(Class* type) {
                 info->members.push_back({"", 0, Kind::Ref, false, element});
                 info->refs = true;
             }
-        } else if (!yes(api.class_is_enum(element))) {
+        } else if (yes(api.class_is_enum(element))) {
+            Choices* choices = choices_of(element);
+            if (choices->number != Kind::None) info->members.push_back({"", 0, Kind::Enum, false, element, choices->number, choices});
+        } else {
             const std::string name = name_of(element);
-            if (is_collection(name) || is_tuple(name) || !is_engine(element, name)) {
+            if (is_open_struct(element, name)) {
                 uint32_t align;
                 api.class_value_size(element, &align);
-                Layout{*info, info->members, false}.add(element, "", -int(HEADER), 1, false, false);
+                Layout{*info, info->members, false}.add(element, "", -int(HEADER), 1, false, false, is_vector(name));
             }
         }
         info->array = !info->members.empty();
@@ -713,28 +779,27 @@ static std::string key_of(const Info& info, const char* element, uint32_t index)
     return text.empty() ? std::to_string(index) : text;
 }
 
-static const std::string& member_at(const Info& info, uint32_t offset, Kind kind) {
-    static const std::string none;
-    for (const auto& member : info.members)
-        if (member.offset == offset && member.kind == kind) return member.name;
-    return none;
-}
-
-// The step from an object to what it holds at an offset.
-static std::string step(Node* node, uint32_t offset, Kind kind) {
+// The step from an object to what it holds at an offset: a value, or else the
+// reference which is there.
+static std::string step(Node* node, uint32_t offset, const Member* member = nullptr) {
     const Info& info = *node->info;
-    if (!info.array) return member_at(info, offset, kind);
+    static const std::string none;
+    const uint32_t inner = info.array ? (offset - array_begin) % info.stride : offset;
+    for (const auto& other : info.members)
+        if (!member && other.offset == inner && other.kind == Kind::Ref) member = &other;
+    const std::string& name = member ? member->name : none;
+    if (!info.array) return name;
     const uint32_t index = (offset - array_begin) / info.stride;
     const char* at = info.key.kind == Kind::None ? nullptr : address(node);
     const std::string key = at && inside(node, at, offset) ? key_of(info, at + array_begin + size_t(index) * info.stride, index) : std::to_string(index);
-    return joined("[" + key + "]", member_at(info, (offset - array_begin) % info.stride, kind));
+    return joined("[" + key + "]", name);
 }
 
 static std::string path_to(Node* node) {
-    return node->parent ? joined(path_to(node->parent), step(node->parent, node->from, Kind::Ref)) : "";
+    return node->parent ? joined(path_to(node->parent), step(node->parent, node->from)) : "";
 }
 
-std::string Slot::name() const { return joined(path_to(node.get()), step(node.get(), offset, kind)); }
+std::string Slot::name() const { return joined(path_to(node.get()), step(node.get(), offset, member)); }
 
 std::string Slot::id() const {
     char text[32];
@@ -747,37 +812,40 @@ char* Slot::at() const {
     return base && inside(node.get(), base, offset) ? base + offset : nullptr;
 }
 
+bool text_at(const char* at, std::string& text) {
+    // Showing a part of a long one would damage it.
+    void* string = load<void*>(at);
+    if (!string || api.string_length(string) > 256) return false;
+    text = text_of(string);
+    return true;
+}
+
 bool Slot::read(Value& value) const {
     const char* place = at();
     if (!place) return false;
-    value.kind = kind;
-    if (kind == Kind::String) {
-        // Long texts are data of the game. Showing a part would damage them.
-        void* string = load<void*>(place);
-        if (!string || api.string_length(string) > 256) return false;
-        value.text = text_of(string);
-    } else if (kind == Kind::Float) {
-        value.real = load<float>(place);
-    } else if (kind == Kind::Double) {
-        value.real = load<double>(place);
-    } else {
-        value.whole = whole(place, kind);
-        if (kind == Kind::ULong && value.whole < 0) return false;
+    value.kind = kind();
+    if (value.kind == Kind::String) return text_at(place, value.text);
+    if (!sample(place, member->number, value.whole)) return false;
+    if (is_real(value.kind)) value.real = real(value.whole);
+    if (value.kind == Kind::Enum) {
+        const std::string* name = member->choices->name(value.whole);
+        value.text = name ? *name : std::to_string(value.whole);
     }
     return true;
 }
 
-bool Slot::fits(const Value& value) const {
-    return value.kind == kind || (kind == Kind::ULong && value.kind == Kind::Long && value.whole >= 0);
+bool Slot::fits(Value& value) const {
+    if (value.kind == Kind::Enum && kind() == Kind::Enum) return member->choices->find(value.text, value.whole);
+    return value.kind == kind() || (kind() == Kind::ULong && value.kind == Kind::Long && value.whole >= 0);
 }
 
-bool Slot::write(const Value& value) const {
+bool Slot::write(Value value) const {
     if (!fits(value)) return false;
     // Creating a string can run the garbage collector, so ask for the place after.
-    String* string = kind == Kind::String ? new_string(value.text) : nullptr;
+    String* string = kind() == Kind::String ? new_string(value.text) : nullptr;
     char* place = at();
     if (!place) return false;
-    switch (kind) {
+    switch (member->number) {
         case Kind::Bool: case Kind::SByte: case Kind::Byte: put(place, uint8_t(value.whole)); break;
         case Kind::Short: case Kind::UShort: put(place, uint16_t(value.whole)); break;
         case Kind::Int: case Kind::UInt: put(place, uint32_t(value.whole)); break;
@@ -858,7 +926,7 @@ static bool descend(const Ref& node, std::string_view name, Slot& found) {
         const uint32_t offset = base + member.offset;
         if (member.kind != Kind::Ref) {
             if (!rest.empty()) continue;
-            found = {node, offset, member.kind, 0};
+            found = {node, &member, offset};
             return true;
         }
         void* object = load<void*>(at + offset);

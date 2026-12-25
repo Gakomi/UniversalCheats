@@ -110,6 +110,7 @@ fn deck_game_panels_fit() {
         kind: kind.into(),
         value: value.into(),
         previous: (group == "match").then(|| value.into()),
+        gone: false,
     };
     let rpg = &[
         "Party & Gold",
@@ -186,6 +187,14 @@ fn deck_game_panels_fit() {
                 !matches!(engine, EngineKind::WolfRpg | EngineKind::GenericMemory);
             state.unity.matches = 123_456;
             state.unity.message = long.clone();
+            state.unity.searching = true;
+            state.unity.scan = Some(crate::scan::Report {
+                generation: 12,
+                objects: 45_678,
+                lost: 1_234,
+                cut: true,
+                ..Default::default()
+            });
             for group in ["pref", "field", "global", "match"] {
                 for (kind, value) in [
                     ("Int", "-2147483648"),
@@ -258,8 +267,8 @@ fn deck_game_panels_fit() {
                     );
                 }
             }
-            let snapshot =
-                !matches!(engine, EngineKind::Unity(_) | EngineKind::Godot { .. }) && !memory;
+            let bridge = matches!(engine, EngineKind::Unity(_) | EngineKind::Unreal);
+            let snapshot = !bridge && !matches!(engine, EngineKind::Godot { .. }) && !memory;
             if *tab == "Search by Value" && snapshot {
                 texts = click(&mut trainer, "Unknown Initial Value");
             }
@@ -509,12 +518,23 @@ pub(super) fn demo(engine: EngineKind, title: &str, scripts: Scripts) -> Trainer
                 kind: kind.into(),
                 value: value.into(),
                 previous: Some("40".into()),
+                gone: false,
             });
         }
     }
     state.unity.scale = 1.;
     state.unity.speed_available = true;
     state.unity.matches = 6;
+    if matches!(engine, EngineKind::Unity(_) | EngineKind::Unreal) {
+        state.unity.scan = Some(crate::scan::Report {
+            engine: "Unity Mono".into(),
+            run: "4f1c".into(),
+            generation: 2,
+            time: 1_760_000_000,
+            objects: 1,
+            ..Default::default()
+        });
+    }
     drop(state);
     trainer
 }
@@ -630,11 +650,11 @@ fn unreal_games_have_two_searches() {
     };
     let has = |texts: &[String], text: &str| texts.iter().any(|t| t.contains(text));
     let texts = click(&mut trainer, "Search by Value");
-    assert!(has(&texts, "PlayerStats · Player #1 · gold") && !has(&texts, "7FF61234ABC0"));
+    assert!(has(&texts, "PlayerStats") && has(&texts, "gold") && !has(&texts, "7FF61234ABC0"));
     click(&mut trainer, "☆");
     click(&mut trainer, "🔒");
     let texts = click(&mut trainer, RAM);
-    assert!(has(&texts, "7FF61234ABC0") && !has(&texts, "PlayerStats · "));
+    assert!(has(&texts, "7FF61234ABC0") && !has(&texts, "PlayerStats"));
     assert!(has(&texts, "All (i32 + i64 + f32 + f64)"));
     click(&mut trainer, "☆");
     let texts = click(&mut trainer, "🔒");
@@ -665,6 +685,63 @@ fn unreal_games_have_two_searches() {
     trainer.disconnect();
     let texts = click(&mut trainer, "Search by Value");
     assert!(!has(&texts, RAM) && !has(&texts, "7FF61234ABC0"));
+}
+
+/// The results of a scan: a table if there is room, and what became of a value.
+#[test]
+fn results_show_what_changed_and_what_is_gone() {
+    let unity = EngineKind::Unity(UnityBackend::Il2Cpp);
+    let ctx = egui::Context::default();
+    let mut trainer = demo(unity, "Star Voyage", Scripts::Unity);
+    trainer.install_style(&ctx);
+    let texts = |trainer: &mut Trainer, width: f32, clicks: &[&str]| {
+        let size = egui::vec2(width, 860.);
+        let (shapes, _) = shapes(&ctx, trainer, size, 1., clicks);
+        let texts = shapes.into_iter().filter_map(|s| match s.shape {
+            egui::Shape::Text(text) if s.clip_rect.is_positive() => {
+                Some((text.galley.text().to_owned(), text.pos))
+            }
+            _ => None,
+        });
+        texts.collect::<Vec<_>>()
+    };
+    let wide = texts(&mut trainer, 1280., &["Search by Value"]);
+    let place = |title: &str| {
+        // "Field" is also the hint of a text field above the table.
+        let mut found = wide.iter().filter(|(text, _)| text == title);
+        let last = if title == "Field" {
+            found.nth(1)
+        } else {
+            found.next()
+        };
+        last.unwrap_or_else(|| panic!("no {title} in {wide:?}")).1
+    };
+    let titles = ["Object", "Class", "Field", "Type", "Previous", "Current"];
+    let cells = ["Player #1", "PlayerStats", "gold", "Int", "40", "48250"];
+    for (title, cell) in titles.into_iter().zip(cells) {
+        let (title, cell) = (place(title), place(cell));
+        // The number is behind the button that lowers it.
+        let shift = cell.x - title.x;
+        assert!((0. ..50.).contains(&shift) && title.y < cell.y, "{wide:?}");
+    }
+    assert!(titles.is_sorted_by(|a, b| place(a).x < place(b).x));
+
+    // The object of the money was destroyed.
+    let locks = |texts: &[(String, egui::Pos2)]| texts.iter().filter(|t| t.0 == "🔒").count();
+    let before = locks(&wide);
+    for row in &mut trainer.state.lock().unwrap().unity.rows {
+        row.gone = row.name == "gold" && row.group == "match";
+    }
+    for width in [1280., 700., 411.] {
+        let texts = texts(&mut trainer, width, &[]);
+        let has = |text: &str| texts.iter().any(|t| t.0 == text);
+        let previous = if width > 1000. { "40" } else { "Previous: 40" };
+        assert!(has("Gone") && has(previous) && !has("48250"), "{texts:?}");
+        assert_eq!(has("Previous"), width > 1000.);
+        if width > 1000. {
+            assert_eq!(locks(&texts), before - 1);
+        }
+    }
 }
 
 /// A pinned address turns into the path by which it is found again, with its
@@ -996,6 +1073,7 @@ fn prepare(name: &str, trainer: &mut Trainer) {
             kind: kind.into(),
             value: value.into(),
             previous: None,
+            gone: false,
         });
     }
     state.unity.rows.extend(rows);
@@ -1158,7 +1236,7 @@ fn new_rows_above_the_page_leave_the_text_field_alone() {
     let mut trainer = demo(unity, "Star Voyage", Scripts::Unity);
     trainer.install_style(&ctx);
     let size = egui::vec2(370., 685.);
-    let clicks = ["Search by Value", "100, 500 or 25.5"];
+    let clicks = ["Search by Value", "100, 25.5, true or a name"];
     shot(&ctx, &mut trainer, size, 1., &clicks);
     let field = ctx.memory(|m| m.focused());
     assert!(field.is_some());

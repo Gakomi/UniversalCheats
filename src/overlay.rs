@@ -186,6 +186,10 @@ impl ValueKeys {
     }
 }
 
+/// How long to wait for a game that minimizes itself, or comes back.
+#[cfg(target_os = "linux")]
+const SETTLED: Duration = Duration::from_secs(2);
+
 const TAKEN: &str = "This shortcut is already used in Settings.";
 
 /// Asks the X server whether the shortcut key is really held down.
@@ -228,6 +232,20 @@ pub struct Overlay {
     windows: Option<crate::gamescope::Windows>,
     #[cfg(target_os = "linux")]
     aligned: Option<Instant>,
+    /// Opens the window above the game without taking the focus.
+    #[cfg(target_os = "linux")]
+    above: Option<crate::above::Above>,
+    /// A controller opened the trainer last.
+    by_pad: bool,
+    /// The game minimizes itself when it loses the focus.
+    #[cfg(target_os = "linux")]
+    minimizes: bool,
+    /// The game that lost the focus to the trainer, and when.
+    #[cfg(target_os = "linux")]
+    behind: Option<(u32, Instant)>,
+    /// Open again above this game once it is back.
+    #[cfg(target_os = "linux")]
+    reopen: Option<(u32, Instant)>,
     /// Hide as soon as the game has a window to show instead.
     hide_next: bool,
     pads: Pads,
@@ -247,6 +265,9 @@ pub struct Overlay {
     held: Option<Instant>,
     #[cfg(target_os = "linux")]
     key_state: Option<KeyState>,
+    /// egui does not know the key, so the X server is asked for it.
+    #[cfg(target_os = "linux")]
+    key_down: bool,
     /// Key last passed to the system, even if registration failed.
     requested: Option<ToggleKey>,
     values: ValueKeys,
@@ -291,6 +312,15 @@ impl Overlay {
                 .flatten(),
             #[cfg(target_os = "linux")]
             aligned: None,
+            #[cfg(target_os = "linux")]
+            above: None,
+            by_pad: false,
+            #[cfg(target_os = "linux")]
+            minimizes: false,
+            #[cfg(target_os = "linux")]
+            behind: None,
+            #[cfg(target_os = "linux")]
+            reopen: None,
             hide_next: false,
             pads: Pads::default(),
             pad_error: None,
@@ -311,6 +341,8 @@ impl Overlay {
             held: None,
             #[cfg(target_os = "linux")]
             key_state: None,
+            #[cfg(target_os = "linux")]
+            key_down: false,
             requested: None,
             values: Default::default(),
             pressed: Vec::new(),
@@ -335,6 +367,13 @@ impl Overlay {
 
     fn settings(&self) -> AppSettings {
         *self.settings.lock().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
+        if *crate::USE_X11 && !self.gamescope {
+            self.above = crate::above::Above::new(cc);
+        }
     }
 
     /// Reserve the configured key while the overlay is active. Cheap when
@@ -543,19 +582,28 @@ impl Overlay {
         } else {
             self.own_keys(ctx, raw);
         }
-        let toggle_key = self.settings().toggle_key.egui();
-        let local = raw.events.iter().any(|e| {
-            matches!(
-                e,
-                Event::Key {
-                    key,
-                    pressed: true,
-                    repeat: false,
-                    ..
-                } if Some(*key) == toggle_key
-            )
-        });
-        self.toggle |= local && self.pads.capture.is_none();
+        let settings = self.settings();
+        let pressed = |wanted: Option<ToggleKey>| {
+            let wanted = wanted.and_then(ToggleKey::egui);
+            wanted.is_some()
+                && raw.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        } if Some(*key) == wanted
+                    )
+                })
+        };
+        if self.pads.capture.is_none() {
+            if pressed(Some(settings.toggle_key)) {
+                (self.toggle, self.by_pad) = (true, false);
+            }
+            self.speed_toggle |= self.active && pressed(settings.speed_key);
+        }
         self.poll(Some((ctx, raw)));
     }
 
@@ -609,8 +657,8 @@ impl Overlay {
             // The system swallowed the key that is already bound. Keep it.
             self.refuse();
             self.capturing = false;
-        } else if self.pads.capture.is_none() {
-            self.toggle |= pressed;
+        } else if self.pads.capture.is_none() && (pressed || self.unknown_key()) {
+            (self.toggle, self.by_pad) = (true, false);
         }
         #[cfg(target_os = "linux")]
         if self.pad.is_none()
@@ -645,7 +693,7 @@ impl Overlay {
                 continue;
             };
             if self.active && completes(combo, key_down, held) {
-                self.toggle = true;
+                (self.toggle, self.by_pad) = (true, true);
                 continue;
             }
             if self.active && completes(speed, key_down, held) {
@@ -715,10 +763,124 @@ impl Overlay {
         }
     }
 
+    /// The toggle key was pressed while the keyboard belongs to our window, and
+    /// egui has no name for it.
+    #[cfg(target_os = "linux")]
+    fn unknown_key(&mut self) -> bool {
+        let grabbed = self.above.as_ref().is_some_and(|a| a.is_open()) && self.focused;
+        let down = grabbed
+            && self.settings().toggle_key.egui().is_none()
+            && self.key_state.as_ref().is_some_and(|k| !k.released());
+        down && !std::mem::replace(&mut self.key_down, down)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn unknown_key(&mut self) -> bool {
+        false
+    }
+
+    /// Opens the window above the game, which keeps the focus.
+    #[cfg(target_os = "linux")]
+    fn open_above(&mut self, ctx: &egui::Context) -> bool {
+        // A game with the focus follows the controller as well. So do this only
+        // to one which would disappear otherwise.
+        if !self.active || self.by_pad && !self.minimizes {
+            return false;
+        }
+        if !self.above.as_mut().is_some_and(|above| above.open()) {
+            return false;
+        }
+        (self.focus_next, self.hide_next) = (false, false);
+        ctx.send_viewport_cmd(Cmd::Visible(true));
+        show_cursor(ctx);
+        ctx.request_repaint();
+        true
+    }
+
+    /// Looks after the window above the game, and after a game that lost the
+    /// focus to a normal window.
+    #[cfg(target_os = "linux")]
+    fn follow_game(&mut self, ctx: &egui::Context) {
+        let Some(above) = &mut self.above else { return };
+        if !above.keep() {
+            // The user went to another window, which would be covered.
+            return self.visible(ctx, false);
+        }
+        if above.is_waiting() {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        }
+        if let Some((game, since)) = self.behind {
+            if since.elapsed() < SETTLED && !self.minimizes && above.is_minimized(game) {
+                self.minimizes = true;
+                self.visible(ctx, false);
+                self.reopen = Some((game, Instant::now()));
+            }
+        } else if let Some((game, since)) = self.reopen
+            && (above.active() == Some(game) || since.elapsed() > SETTLED)
+        {
+            self.visible(ctx, true);
+        }
+    }
+
+    /// Whether `watch` can work here at all.
+    pub fn can_watch(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.above.is_some();
+        #[cfg(not(target_os = "linux"))]
+        true
+    }
+
+    /// Whether the pinned values stay above the game.
+    pub fn shows_values(&self) -> bool {
+        self.hidden && self.active && self.settings().watch
+    }
+
+    /// Shows something of this size above the game while the trainer is hidden.
+    /// The game keeps all input. Returns whether there is a place for it.
+    /// Gamescope would show it instead of the game.
+    #[cfg(target_os = "linux")]
+    pub fn watch(&mut self, ctx: &egui::Context, size: Option<egui::Vec2>) -> bool {
+        if self.hidden
+            && let Some(above) = &mut self.above
+        {
+            let size = size.map(|size| size * ctx.pixels_per_point());
+            let was_open = above.is_open();
+            if size.is_some_and(|s| above.watch(s.x.ceil() as i32, s.y.ceil() as i32)) {
+                if !was_open {
+                    ctx.send_viewport_cmd(Cmd::Visible(true));
+                }
+                return true;
+            }
+            if above.close() {
+                ctx.send_viewport_cmd(Cmd::Visible(false));
+            }
+        }
+        false
+    }
+
     fn visible(&mut self, ctx: &egui::Context, visible: bool) {
         self.hidden = !visible;
         self.cancel_capture();
         self.keyboard = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.reopen = None;
+            if visible && self.open_above(ctx) {
+                return;
+            }
+            let behind = self.behind.take();
+            if let Some(above) = &mut self.above {
+                if above.close() && visible {
+                    // The window manager only takes over a window that appears.
+                    ctx.send_viewport_cmd(Cmd::Visible(false));
+                }
+                if visible {
+                    self.behind = above.active().map(|game| (game, Instant::now()));
+                } else if let Some((game, _)) = behind {
+                    above.restore(game);
+                }
+            }
+        }
         self.focus_next = visible;
         ctx.send_viewport_cmd(Cmd::WindowLevel(if visible && self.active {
             WindowLevel::AlwaysOnTop
@@ -785,6 +947,10 @@ impl Overlay {
         if connected != self.active && !self.manual {
             self.active = connected;
             self.last = None;
+            #[cfg(target_os = "linux")]
+            {
+                self.minimizes = false;
+            }
             self.sync_hotkey();
             if connected {
                 self.hide_next = self.can_hide();
@@ -794,6 +960,8 @@ impl Overlay {
         } else if connected && self.manual {
             self.manual = false;
         }
+        #[cfg(target_os = "linux")]
+        self.follow_game(ctx);
         // Hiding before the game has a window would leave the screen black.
         let game_ready = self.align_windows(connected);
         if self.hide_next && game_ready {
@@ -876,6 +1044,11 @@ impl Overlay {
         if self.can_hide() {
             if ui.button("Resume Game / Hide Overlay").clicked() {
                 self.visible(ui.ctx(), false);
+            }
+            if self.can_watch() {
+                let watch = &mut self.settings.lock().unwrap().watch;
+                ui.checkbox(watch, "Keep Pinned Values Visible")
+                    .on_hover_text("Shows the values of the Quick tab above the game while the trainer is hidden. The game keeps the keyboard and the mouse.");
             }
         } else {
             ui.weak("Overlay unavailable · switch windows manually");

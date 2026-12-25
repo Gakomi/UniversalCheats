@@ -27,6 +27,7 @@ If the bridge cannot be loaded, the game starts as usual.
 | File | Purpose |
 | --- | --- |
 | `bridge.cpp` | Network thread, commands, locks, pinned values, snapshots, the hook |
+| `scan.cpp` | The rules of a scan: what a value or a name has to match |
 | `walk.cpp` | Visits everything that can be reached from components and static fields |
 | `engine.cpp` | The few functions of Unity it needs, with ways around removed ones |
 | `runtime.cpp` | IL2CPP and Mono: classes, objects, values, paths |
@@ -51,6 +52,13 @@ Meanwhile the network thread sends a `beat` every second.
 Values are found again by the path of fields that leads to them, starting at a
 component or a static field. Objects are remembered by weak handles only, so the
 game can free them as usual.
+
+A first scan visits everything and records the values that match, at most as many
+as the trainer allows. Each next scan reads only those again, through the same
+weak handles and paths, and counts the ones whose object is gone. It replaces the
+results when it is done, so it can be stopped at any time. New Scan and the end of
+the connection forget them. The rules are those of `src/scan.rs`, and
+`tests/scan_rules.txt` checks that every bridge follows them.
 
 ## Traps
 
@@ -85,7 +93,8 @@ game can free them as usual.
 
 `tests/unity_native/run.sh` needs no game. It builds the bridge with
 AddressSanitizer, for 64 and 32 bits, and runs it with a small mock of IL2CPP, of
-IL2CPP without managed engine methods, and of Mono. It takes about five minutes,
+IL2CPP without managed engine methods, and of Mono. `test_scan.cpp` checks the rules of
+the scans. It takes about five minutes,
 and uses a network namespace so that a running trainer is not in its way.
 
 `tests/unity_native/game.sh` runs a **copy** of a real PC game with `probe.py`,
@@ -99,7 +108,7 @@ without network, sound, visible window or access to the real home folder:
 
     # Windows game with IL2CPP, under Wine or Proton's wine
     x86_64-w64-mingw32-g++ -std=c++17 -fno-exceptions -fno-rtti -Os -shared -static \
-        -o bridge.dll android/unity_bridge_native/{bridge,text,trainer,runtime,engine,walk}.cpp \
+        -o bridge.dll android/unity_bridge_native/{bridge,scan,text,trainer,runtime,engine,walk}.cpp \
         tests/unity_native/platform_windows.cpp -lws2_32
     x86_64-w64-mingw32-g++ -std=c++17 -static -o inject.exe tests/unity_native/inject.cpp
     VIRTUAL=1 WINEPREFIX=SCRATCH/wine tests/unity_native/game.sh SCRATCH 5 \

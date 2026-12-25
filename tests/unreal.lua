@@ -240,6 +240,60 @@ if arg[3] == "containers" then
         assert(passes == 8, "locks did not hold")
         assert(sweeps > 0, "not every object was searched")
     end
+elseif arg[3] == "scan" then
+    local Vector = class("Vector", nil, {{"X", "DoubleProperty"}, {"Y", "DoubleProperty"}, {"Z", "DoubleProperty"}}, "CoreUObject")
+    local Bag = class("Bag", nil, {{"Gold", "IntProperty"}})
+    local MODES = {["EMode::Walking"]=1, ["EMode::Running"]=2}
+    local TEXTS = {Title=true, Tag=true}
+    -- Texts and names are objects, and reading an enum lists its names in a global.
+    local function person(class, label, values)
+        local obj = object(class, label, values)
+        obj.GetPropertyValue = function(self, key)
+            local now = self[key]
+            if TEXTS[key] and now then return {type=function() return "FString" end, ToString=function() return now end} end
+            if key == "Mode" then _G.Enum_Mode = MODES end
+            return now
+        end
+        obj.SetPropertyValue = function(self, key, new)
+            if key == "Tag" then new = new:ToString() end
+            assert(key ~= "Title" or type(new) == "string")
+            self[key] = new
+        end
+        return obj
+    end
+    FName = name
+    local Hero = class("BP_Hero_C", Pawn, {{"Health", "IntProperty"}, {"MaxHealth", "IntProperty"},
+        {"Speed", "FloatProperty"}, {"Mode", "EnumProperty"}, {"Title", "StrProperty"}, {"Tag", "NameProperty"},
+        {"Place", "StructProperty", Vector}, {"Alive", "BoolProperty"}, {"Bag", "StructProperty", Bag}})
+    local Wolf = class("BP_Wolf_C", Actor, {{"Health", "IntProperty"}, {"Angry", "BoolProperty"}})
+    -- A part of the engine moves all the time.
+    Component.fields = {{"RelativeLocation", "StructProperty", Vector}, {"Tick", "IntProperty"}}
+    world.wolves = {}
+    world.hero = person(Hero, "Hero_1", {Health=100, MaxHealth=100, Speed=3.5, Mode=1, Title="Knight", Tag="Player",
+        Place=value(Vector, {X=1.5, Y=2.5, Z=100}), Alive=true, Bag=value(Bag, {Gold=100})})
+    for i = 1, 3 do world.wolves[i] = person(Wolf, "Wolf_" .. i, {Health=100, Angry=false}) end
+    person(Component, "Mesh", {RelativeLocation=value(Vector, {X=100, Y=0, Z=0}), Tick=1})
+    -- Enough to interrupt a scan.
+    local Many = class("Many", nil, {{"Count", "IntProperty"}})
+    function world.fill(count)
+        local items = {}
+        for i = 1, count do items[i] = value(Many, {Count=7}) end
+        world.store = object(class("Store", base, {{"Items", "ArrayProperty", Many}}), "Store_1", {Items=listOf(items)})
+    end
+    function world.destroy(obj)
+        obj.IsValid = function() return false end
+        for i, other in ipairs(all) do if other == obj then table.remove(all, i) end end
+    end
+    function world.rename(obj, label) obj.GetFName = function() return name(label) end end
+    RegisterLoadMapPreHook = function(hook) world.travel = hook end
+    -- What the test wants to happen in the game, as Lua.
+    held = function()
+        local chunk = loadfile(arg[2] .. ".do")
+        if chunk then
+            os.remove(arg[2] .. ".do")
+            chunk(world)
+        end
+    end
 else
     local instance = object(class("MockInstance", GameInstance, {{"金", "IntProperty"}}), "GameInstance", {["金"]=3})
     object(class("MockPawn", Pawn, {{"alive", "BoolProperty"}}), "Pawn", {alive=true})
@@ -275,6 +329,53 @@ function LoopInGameThreadWithDelay(delay, f) loops[#loops+1] = {delay=delay, run
 function CancelDelayedAction(handle) assert(loops[handle].run); loops[handle].run = nil end
 
 dofile(arg[1])
+
+-- The mod keeps its functions to itself.
+local function hidden(wanted, f, seen)
+    if seen[f] then return end
+    seen[f] = true
+    for i = 1, 255 do
+        local label, inner = debug.getupvalue(f, i)
+        if not label then return end
+        if label == wanted then return inner end
+        if type(inner) == "table" and label == "STEPPED" then inner = inner.first end
+        inner = type(inner) == "function" and hidden(wanted, inner, seen)
+        if inner then return inner end
+    end
+end
+
+-- The rules which all bridges share.
+if arg[4] then
+    local goalOf, count = hidden("goalOf", loops[1].run, {}), 0
+    local function sample(kind, text)
+        if text == "" then return end
+        if kind == "Bool" then return text == "true" end
+        if kind == "String" or kind == "Name" then return text end
+        if kind == "Enum" then
+            local number, label = text:match("^(%d+):(.*)$")
+            _G.Enum_Rule = {["ERule::" .. label]=tonumber(number)}
+            return tonumber(number)
+        end
+        if text == "NaN" then return 0 / 0 end
+        if text:find("Infinity") then return text:sub(1, 1) == "-" and -math.huge or math.huge end
+        if kind == "Double" then return tonumber(text) + 0.0 end
+        if kind == "Float" then return (string.unpack("f", string.pack("f", tonumber(text)))) end
+        return math.tointeger(tonumber(text))
+    end
+    for line in io.lines(arg[4]) do
+        if line ~= "" and line:sub(1, 1) ~= "#" then
+            local parts = {}
+            for part in (line .. "|"):gmatch("(.-)|") do parts[#parts+1] = part:match("^%s*(.-)%s*$") end
+            local mode, text, tolerance, kinds, step, kind, last, now, kept = table.unpack(parts)
+            local goal = goalOf({mode=mode, value=text, tolerance=tolerance, kind=kinds, step=step})
+            last = sample(kind, last)
+            local result = goal.keeps(kind, sample(kind, now), last, "Rule") or false
+            assert(result == (kept == "yes"), line)
+            count = count + 1
+        end
+    end
+    assert(count > 90)
+end
 local start, frame, slowest = os.time(), 0, 0
 while loops[1].run do
     frame = frame + 1

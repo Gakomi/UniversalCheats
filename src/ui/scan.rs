@@ -1,5 +1,5 @@
-//! Value search: the controls of all engines, and the results of RPG Maker and
-//! Ren'Py, whose snapshots hold every value.
+//! Value search: the controls of all engines but Unity and Unreal, and the results
+//! of RPG Maker and Ren'Py, whose snapshots hold every value.
 use super::{
     bulk::Bulk,
     lock_button,
@@ -18,9 +18,8 @@ use eframe::egui::{self, Ui};
 
 /// The width of the previous value beside the current one.
 const PREVIOUS: f32 = 130.;
-/// Results that the bridges send with a snapshot, and the one for Unreal.
+/// Results that the bridges send with a snapshot.
 const SHOWN: usize = 500;
-pub(super) const SHOWN_UNREAL: usize = 2000;
 
 pub(super) enum Command {
     /// Without a number, record every value.
@@ -36,16 +35,6 @@ impl Command {
             Self::First(number) => quick::command("find", "", kind, number.unwrap_or_default()),
             Self::Next(compare, number) => quick::command("filter", "", compare.name(), number),
             Self::Clear => quick::command("clear", "", "", String::new()),
-        }
-    }
-
-    /// For Unreal games, which have a command of their own.
-    pub(super) fn value_scan(self, session: &Session) -> Result<(), String> {
-        match self {
-            Self::First(Some(number)) => session.value_scan("exact_value", &number),
-            Self::First(None) => session.value_scan("unknown", ""),
-            Self::Next(compare, number) => session.value_scan(compare.name(), &number),
-            Self::Clear => session.value_scan("clear", ""),
         }
     }
 }
@@ -169,14 +158,10 @@ impl Bar {
     }
 }
 
-/// How many results have a row in a snapshot, which has at most `most`.
-pub(super) fn shown_of(most: usize, results: usize, rows: usize) -> usize {
-    // Values that ceased to exist have no row, but were not left out.
-    if rows == 0 { 0 } else { results.min(most) }
-}
-
+/// How many results have a row in a snapshot.
 pub(super) fn shown(results: usize, rows: usize) -> usize {
-    shown_of(SHOWN, results, rows)
+    // Values that ceased to exist have no row, but were not left out.
+    if rows == 0 { 0 } else { results.min(SHOWN) }
 }
 
 fn searched(engine: EngineKind, key: &LockKey) -> bool {

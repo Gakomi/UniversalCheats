@@ -4685,7 +4685,7 @@ checksum = "39ec24b3121d976906ece63c9daad25b85969647682eee313cb5779fdd69e14e"
 
 [[package]]
 name = "universal_cheats"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "ab_glyph",
  "android-activity",
@@ -4727,6 +4727,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "winres",
+ "x11-dl",
  "x11rb",
  "zip",
 ]
