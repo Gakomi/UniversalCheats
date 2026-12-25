@@ -3,6 +3,7 @@
 #include "engine.h"
 #include "platform.h"
 #include "text.h"
+#include "trainer.h"
 #include "walk.h"
 
 #include <algorithm>
@@ -15,10 +16,6 @@
 #include <unordered_map>
 #include <unordered_set>
 
-// The APK patcher writes the session token over this text. It is volatile so
-// that the compiler reads it from the file instead of remembering it.
-extern "C" __attribute__((used)) const volatile char universalcheats_token[50] = "/@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@";
-
 #if __has_cpp_attribute(clang::musttail)
 #define TAIL [[clang::musttail]] return
 #else
@@ -27,23 +24,13 @@ extern "C" __attribute__((used)) const volatile char universalcheats_token[50] =
 
 namespace {
 
-constexpr uint16_t PORT = 18492;
-constexpr size_t MAX_FIELDS = 4096, MAX_FOUND = 50000, MAX_UNKNOWN = 500000, SHOWN = 500, MAX_COMMANDS = 2048;
+constexpr size_t MAX_FIELDS = 4096, MAX_FOUND = 50000, MAX_UNKNOWN = 500000, SHOWN = 500;
 // A snapshot has to stay below the 8 MB which the trainer accepts.
 constexpr size_t MAX_SNAPSHOT = 6000000, MAX_PREF = 16384;
 constexpr int64_t SECOND = 1000;
 
-// --- Shared by the network thread and Unity's thread --------------------------
-
-struct Link {
-    std::mutex lock;
-    std::deque<Command> commands;
-    std::string latest;
-    // Counts connections. Odd while connected.
-    std::atomic<uint32_t> session{0};
-};
-// Never destroyed, as both threads may still run while the game exits.
-Link& shared = *new Link;
+// Shared by the network thread and Unity's thread.
+trainer::Link& shared = trainer::link();
 
 // --- State of a connection, used on Unity's thread only -----------------------
 
@@ -951,11 +938,17 @@ bool replace_tasks() {
 }
 
 /// Called again until it is done. Sets "problem" if this game is not supported.
-class Entrance {
+class Entrance : public trainer::Host {
 public:
-    const char* problem = nullptr;
+    std::string quiet() override {
+        // Android stops Unity's thread while another app is open.
+        if (!problem) return "{\"type\":\"beat\"}\n";
+        std::string out = R"({"type":"unity","unity":{"scale":1,"speed_available":false,"rows":[],"matches":0,"searching":false,"message":)";
+        quote(out, problem);
+        return out + "}}\n";
+    }
 
-    void step() {
+    void step() override {
         const int64_t now = platform::milliseconds();
         if (done && !ticked && !api.mono && !invokes && now >= next) {
             invokes = true;
@@ -990,116 +983,12 @@ public:
     }
 
 private:
+    const char* problem = nullptr;
     bool loaded = false, done = false, invokes = false;
     int tries = 0;
     int64_t next = 0;
 };
 
-// --- Network ------------------------------------------------------------------
-
-std::string token() {
-    std::string text;
-    for (size_t i = 0; universalcheats_token[i]; i++) text += universalcheats_token[i];
-    if (text[1] != '@') return text;
-    const char* given = getenv("UNIVERSALCHEATS_SESSION");
-    return given ? given : "";
-}
-
-void open_session(bool open) {
-    std::lock_guard<std::mutex> guard(shared.lock);
-    if ((shared.session & 1) == open) return;
-    shared.commands.clear();
-    shared.latest.clear();
-    shared.session++;
-}
-
-// False if the trainer sent more than the game can handle.
-bool receive_lines(std::string& in) {
-    size_t begin = 0;
-    for (size_t end; (end = in.find('\n', begin)) != std::string::npos; begin = end + 1) {
-        Command command;
-        if (!parse(in.substr(begin, end - begin), command)) continue;
-        std::lock_guard<std::mutex> guard(shared.lock);
-        if (shared.commands.size() >= MAX_COMMANDS) return false;
-        shared.commands.push_back(std::move(command));
-    }
-    in.erase(0, begin);
-    return in.size() <= 65536;
-}
-
-void talk(int socket, const std::string& token, Entrance& entrance) {
-    std::string in, out = token + "\n";
-    size_t sent = 0;
-    const int64_t start = platform::milliseconds();
-    int64_t spoke = start;
-    bool open = false;
-    char part[16384];
-    for (;;) {
-        const int ready = platform::wait(socket, sent < out.size(), 30);
-        const int64_t now = platform::milliseconds();
-        if (ready & platform::READABLE) {
-            const long size = platform::receive(socket, part, sizeof part);
-            if (size < 0) return;
-            in.append(part, size_t(size));
-        }
-        // Another program on this port, or an older trainer, hangs up at once.
-        if (!open && (!in.empty() || now - start > 300)) {
-            open = true;
-            open_session(true);
-        }
-        if (open) {
-            if (!receive_lines(in)) return;
-            entrance.step();
-        }
-        if (sent == out.size()) {
-            out.clear();
-            sent = 0;
-            {
-                std::lock_guard<std::mutex> guard(shared.lock);
-                out.swap(shared.latest);
-            }
-            if (!out.empty()) {
-                spoke = now;
-            } else if (open && now - spoke >= SECOND) {
-                spoke = now;
-                if (entrance.problem) {
-                    out = R"({"type":"unity","unity":{"scale":1,"speed_available":false,"rows":[],"matches":0,"searching":false,"message":)";
-                    quote(out, entrance.problem);
-                    out += "}}\n";
-                } else {
-                    // Android stops Unity's thread while another app is open.
-                    out = "{\"type\":\"beat\"}\n";
-                }
-            }
-        }
-        if (sent < out.size()) {
-            const long size = platform::send(socket, out.data() + sent, out.size() - sent);
-            if (size < 0) return;
-            sent += size_t(size);
-        }
-    }
-}
-
-void* serve(void*) {
-    const std::string session = token();
-    if (session.empty()) return nullptr;
-    auto& entrance = *new Entrance;
-    // The game has just begun to load its own libraries.
-    platform::sleep(1000);
-    for (;;) {
-        const int socket = platform::dial(PORT);
-        if (socket >= 0) {
-            talk(socket, session, entrance);
-            open_session(false);
-            platform::hang_up(socket);
-        }
-        platform::sleep(2000);
-    }
-}
-
-__attribute__((constructor)) void start() {
-    pthread_t thread;
-    if (pthread_create(&thread, nullptr, serve, nullptr) == 0) pthread_detach(thread);
-}
+__attribute__((constructor)) void start() { trainer::start(*new Entrance); }
 
 }

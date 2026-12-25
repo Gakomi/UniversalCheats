@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Asks for no permission at all: the trainer has to add what its bridge needs. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.gakomi.cocostest" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
+    <application android:label="Cocos2d-x test" android:extractNativeLibs="false">
+        <activity android:name="org.cocos2dx.lib.Cocos2dxActivity" android:exported="true"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+            <meta-data android:name="android.app.lib_name" android:value="any" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

@@ -7,8 +7,9 @@ bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
 export CC_aarch64_linux_android="$bin/aarch64-linux-android30-clang"
 export AR_aarch64_linux_android="$bin/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
-# Embedded in the trainer, which adds them to Unity games.
+# Embedded in the trainer, which adds them to games.
 bash android/unity_bridge_native/build.sh
+bash android/cocos_bridge_native/build.sh
 cargo build --locked --release --lib --target aarch64-linux-android
 out=target/release/apk
 mkdir -p "$out"

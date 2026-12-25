@@ -244,6 +244,8 @@ bool parse(const std::string& line, Command& command) {
         else if (key == "id") command.id = value;
         else if (key == "kind") command.kind = value;
         else if (key == "value") command.value = value;
+        else if (key == "field") command.field = value;
+        else if (key == "index") command.index = value;
         else if (key == "speed" && !parse(value, command.speed)) return false;
     } while (in.take(','));
     return in.take('}');

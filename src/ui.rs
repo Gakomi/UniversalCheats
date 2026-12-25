@@ -336,17 +336,25 @@ impl Trainer {
                     speed_bar(ui, session, &mut state, &mut self.message)
                 });
             }
-            if !state.unity.speed_available && cfg!(target_os = "linux") {
-                ui.weak("Speed Hack requires launching through Proton-SpeedHack.");
+            if !state.unity.speed_available {
+                if engine == EngineKind::Cocos {
+                    ui.weak("The speed of this game cannot be changed, or it has not drawn anything yet.");
+                } else if cfg!(target_os = "linux") {
+                    ui.weak("Speed Hack requires launching through Proton-SpeedHack.");
+                }
             }
         }
         ui.horizontal_wrapped(|ui| {
             let quick = &mut self.quick;
             quick.tab(ui);
             match engine {
-                EngineKind::RpgMaker(_) => self.maker.tabs(ui, quick),
+                EngineKind::RpgMaker(_) | EngineKind::ChronoTrigger => {
+                    self.maker.tabs(ui, quick, engine)
+                }
                 EngineKind::RenPy => self.renpy.tabs(ui, quick),
-                EngineKind::WolfRpg | EngineKind::GenericMemory => self.wolf.tabs(ui, quick),
+                EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos => {
+                    self.wolf.tabs(ui, quick)
+                }
                 _ => self.unity.tabs(ui, quick, engine),
             }
         });
@@ -370,13 +378,13 @@ impl Trainer {
             return self.ram.show(ui, game, bar, quick, translator, message);
         }
         match engine {
-            EngineKind::RpgMaker(_) => self
+            EngineKind::RpgMaker(_) | EngineKind::ChronoTrigger => self
                 .maker
                 .show(ui, engine, bar, quick, session, state, translator, message),
             EngineKind::RenPy => self
                 .renpy
                 .show(ui, bar, quick, session, state, translator, message),
-            EngineKind::WolfRpg | EngineKind::GenericMemory => {
+            EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos => {
                 self.wolf
                     .show(ui, bar, quick, session, state, translator, message, |_| ())
             }

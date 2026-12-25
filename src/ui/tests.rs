@@ -154,11 +154,18 @@ fn deck_game_panels_fit() {
             Scripts::Memory,
             &["Search by Value"],
         ),
+        (EngineKind::Cocos, Scripts::Memory, &["Search by Value"]),
+        (
+            EngineKind::ChronoTrigger,
+            Scripts::Unavailable,
+            &["Party & Gold", "Items", "Story", "Search by Value"],
+        ),
     ] {
         let ctx = egui::Context::default();
         let mut trainer = Trainer::new(None);
         trainer.install_style(&ctx);
         trainer.scanning = None;
+        let memory = scripts == Scripts::Memory;
         let game = Game {
             root: long.trim().into(),
             executable: Some(PathBuf::from(long.trim())),
@@ -197,7 +204,7 @@ fn deck_game_panels_fit() {
                         hp: 999_999,
                         mp: 999_999,
                         exp: 999_999_999,
-                        stats: [999_999; 8],
+                        stats: vec![999_999; 9],
                     },
                 );
                 let name = || long.clone();
@@ -206,6 +213,7 @@ fn deck_game_panels_fit() {
                     Named {
                         name: name(),
                         value: 99,
+                        read_only: true,
                     },
                 );
                 state.switches.insert(
@@ -213,6 +221,7 @@ fn deck_game_panels_fit() {
                     Named {
                         name: name(),
                         value: true,
+                        read_only: false,
                     },
                 );
                 let value = serde_json::json!({ "text": long });
@@ -221,6 +230,7 @@ fn deck_game_panels_fit() {
                     Named {
                         name: name(),
                         value,
+                        read_only: false,
                     },
                 );
                 let value: [serde_json::Value; 3] = [long.as_str().into(), true.into(), 5.into()];
@@ -248,8 +258,8 @@ fn deck_game_panels_fit() {
                     );
                 }
             }
-            let snapshot = !matches!(engine, EngineKind::Unity(_) | EngineKind::Godot { .. })
-                && !matches!(engine, EngineKind::WolfRpg | EngineKind::GenericMemory);
+            let snapshot =
+                !matches!(engine, EngineKind::Unity(_) | EngineKind::Godot { .. }) && !memory;
             if *tab == "Search by Value" && snapshot {
                 texts = click(&mut trainer, "Unknown Initial Value");
             }
@@ -277,6 +287,56 @@ fn deck_game_panels_fit() {
         let texts = click(&mut trainer, "★ Quick (");
         assert!(texts.iter().any(|(text, _)| text == "★"));
     }
+}
+
+/// The game's bridge refuses to change some values, so nothing offers it.
+#[test]
+fn read_only_values_have_no_editor() {
+    let ctx = egui::Context::default();
+    let mut trainer = demo(
+        EngineKind::ChronoTrigger,
+        "Chrono Trigger",
+        Scripts::Unavailable,
+    );
+    trainer.install_style(&ctx);
+    let snapshot = r##"{"speed":1,"gold":500,"actors":{"1":{"name":"Crono","level":5,"hp":90,"mp":20,"exp":400,
+        "stats":[120,20,8,9,12,6,9,8,3]}},"items":{"260":{"name":"Tonic","value":3},
+        "1300":{"name":"Gate Key","value":1,"read_only":true}},"switches":{},
+        "variables":{"0":{"name":"Story progress","value":12,"read_only":true}},"store":{}}"##;
+    let state = trainer.state.clone();
+    state
+        .lock()
+        .unwrap()
+        .replace(serde_json::from_str(snapshot).unwrap());
+    let click = |trainer: &mut Trainer, title: &str| {
+        let texts = deck_frame(&ctx, trainer, None);
+        let place = texts.iter().find(|(text, _)| text.starts_with(title));
+        let (_, place) = place.unwrap_or_else(|| panic!("no {title} in {texts:?}"));
+        deck_frame(&ctx, trainer, Some(place.center()))
+    };
+    let count = |texts: &[(String, egui::Rect)], label: &str| {
+        texts.iter().filter(|(text, _)| text == label).count()
+    };
+    let party = click(&mut trainer, "Party & Gold");
+    for label in ["Magic 6", "Evade 8", "M.Def 3"] {
+        assert_eq!(count(&party, label), 1, "{party:?}");
+    }
+    assert_eq!(count(&party, "Switches"), 0);
+    // Both have a value, but only one has the buttons to change it.
+    let items = click(&mut trainer, "Items");
+    assert_eq!(count(&items, "Gate Key"), 1);
+    assert_eq!(count(&items, "Tonic"), 1);
+    assert_eq!(count(&items, "+10"), 1, "{items:?}");
+    // Locking everything leaves out what cannot be changed.
+    click(&mut trainer, "🔒 Lock All");
+    let locks = |state: &SharedState| {
+        let state = state.lock().unwrap();
+        state.held.locks.keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(locks(&state), [LockKey::Item(260)]);
+    let story = click(&mut trainer, "Story");
+    assert_eq!(count(&story, "Story progress"), 1);
+    assert_eq!(count(&story, "+10"), 0, "{story:?}");
 }
 
 #[test]
@@ -394,14 +454,18 @@ pub(super) fn demo(engine: EngineKind, title: &str, scripts: Scripts) -> Trainer
             hp: 1_240,
             mp: 312,
             exp: 48_210,
-            stats: [1_400, 350, 88, 74, 91, 66, 52, 40],
+            stats: vec![1_400, 350, 88, 74, 91, 66, 52, 40],
         };
         state.actors.insert(id, actor);
     }
     let items = "Potion,High Potion,Elixir,Antidote,Iron Key,Bomb,Phoenix Feather,Tent";
     for (id, name) in (1..).zip(items.split(',')) {
-        let (name, value) = (name.into(), id * 3 % 17);
-        state.items.insert(id, Named { name, value });
+        let item = Named {
+            name: name.into(),
+            value: id * 3 % 17,
+            read_only: false,
+        };
+        state.items.insert(id, item);
     }
     let variables = [
         ("Chapter", serde_json::json!(4)),
@@ -422,6 +486,7 @@ pub(super) fn demo(engine: EngineKind, title: &str, scripts: Scripts) -> Trainer
             Named {
                 name: name.into(),
                 value,
+                read_only: false,
             },
         );
     }

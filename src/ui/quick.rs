@@ -269,6 +269,13 @@ impl Amounts {
     }
 }
 
+/// A value that the bridge only reads.
+pub(super) fn fixed(ui: &mut Ui, now: &Edit) {
+    let label = RichText::new(text(now)).monospace().color(theme::MUTED);
+    ui.add(egui::Label::new(label).truncate())
+        .on_hover_text("Only shown: changing it could damage the progress in this game.");
+}
+
 /// The quick buttons of a field that has no room for them.
 pub(super) fn amount_menu(ui: &mut Ui, now: &Edit) -> Option<Edit> {
     amounts(now, "").show(ui, now, &text(now), false)
@@ -429,6 +436,7 @@ fn forms(engine: EngineKind) -> &'static [(&'static str, &'static str)] {
             ("Item ID", "42"),
             ("Gold", ""),
         ],
+        EngineKind::ChronoTrigger => &[("Item ID", "260"), ("Story value ID", "0"), ("Gold", "")],
         EngineKind::RenPy => &[("Variable name", "money")],
         EngineKind::Unity(_) => &[
             ("Field", "PlayerStats.hp or Player/PlayerStats.hp"),
@@ -437,7 +445,7 @@ fn forms(engine: EngineKind) -> &'static [(&'static str, &'static str)] {
         EngineKind::Unreal => &[("Property", "BP_Hero_C.Health or BP_Game_C.Items[0].Count")],
         EngineKind::Godot { .. } => &[("Value", "Global.gold or Player.stats[\"vit\"]")],
         // Same order as MEMORY_KINDS. All is a search, never a saved type.
-        EngineKind::WolfRpg | EngineKind::GenericMemory => &[
+        EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos => &[
             ("i32", ""),
             ("i64", ""),
             ("f32", ""),
@@ -453,6 +461,16 @@ fn typed_key(engine: EngineKind, form: usize, text: &str) -> Result<LockKey, &'s
     let text = text.trim();
     Ok(match engine {
         EngineKind::RpgMaker(_) if form == 3 => LockKey::Gold,
+        EngineKind::ChronoTrigger if form == 2 => LockKey::Gold,
+        EngineKind::ChronoTrigger => {
+            let id = text.trim_start_matches('#').parse();
+            let id = id.map_err(|_| "Enter an ID, such as 42.")?;
+            if form == 0 {
+                LockKey::Item(id)
+            } else {
+                LockKey::Variable(id)
+            }
+        }
         EngineKind::RpgMaker(_) => {
             let id = text.trim_start_matches('#').parse::<u32>();
             let id = id
@@ -473,7 +491,7 @@ fn typed_key(engine: EngineKind, form: usize, text: &str) -> Result<LockKey, &'s
             }
             LockKey::Store(name.into())
         }
-        EngineKind::WolfRpg | EngineKind::GenericMemory => {
+        EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos => {
             LockKey::Unity(MATCH.into(), String::new())
         }
         EngineKind::Unity(_) if form == 1 => {
@@ -664,7 +682,10 @@ impl Quick {
         let live = session.live();
         if std::mem::replace(&mut self.connected, live)
             && !live
-            && self.engine == Some(EngineKind::GenericMemory)
+            && matches!(
+                self.engine,
+                Some(EngineKind::GenericMemory | EngineKind::Cocos)
+            )
         {
             self.end_session();
         }
@@ -809,7 +830,7 @@ impl Quick {
             return Some(path.clone());
         }
         let engine = self.engine.filter(|e| match e {
-            EngineKind::WolfRpg | EngineKind::GenericMemory => false,
+            EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos => false,
             EngineKind::Unreal => !row.class_name.is_empty(),
             _ => true,
         })?;
@@ -1238,7 +1259,7 @@ impl Quick {
             let (editor, entry) = (&mut self.editor, &mut self.list.entries[index]);
             // A lock can wait for its value, but only a value can be locked.
             match (&now, held) {
-                (Some(now), None) if lockable(now) => {
+                (Some(now), None) if lockable(now) && !state.read_only(&key) => {
                     lock_button(ui, &mut state.held.locks, now.clone(), editor);
                 }
                 (_, Some(held)) => lock_button(ui, &mut state.held.locks, held, editor),
@@ -1524,10 +1545,19 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
             | LockKey::Variable(_),
             EngineKind::RpgMaker(_),
         ) => true,
-        (LockKey::Stat(_, index), EngineKind::RpgMaker(_)) => *index < 8,
+        (
+            LockKey::Gold | LockKey::Actor(..) | LockKey::Item(_) | LockKey::Variable(_),
+            EngineKind::ChronoTrigger,
+        ) => true,
+        (LockKey::Stat(_, index), EngineKind::RpgMaker(_) | EngineKind::ChronoTrigger) => {
+            *index < stat_labels(engine).len()
+        }
         (
             LockKey::Unity(action, id),
-            EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Unreal,
+            EngineKind::WolfRpg
+            | EngineKind::GenericMemory
+            | EngineKind::Cocos
+            | EngineKind::Unreal,
         ) if action == MATCH => {
             id.is_empty()
                 && !entry.label.is_empty()
@@ -1535,14 +1565,20 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
         }
         (
             LockKey::Unity(_, path),
-            EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Unreal,
+            EngineKind::WolfRpg
+            | EngineKind::GenericMemory
+            | EngineKind::Cocos
+            | EngineKind::Unreal,
         ) if is_memory_path(&entry.key) => {
             path.len() <= 4000
                 && path.chars().all(|c| c.is_ascii_graphic())
                 && MEMORY_KINDS.iter().any(|kind| kind.0 == entry.kind)
                 && memory_kind(path) == entry.kind
         }
-        (LockKey::Unity(..), EngineKind::WolfRpg | EngineKind::GenericMemory) => false,
+        (
+            LockKey::Unity(..),
+            EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos,
+        ) => false,
         (LockKey::Unity(action, path), _) => {
             action == PATH
                 && path.len() <= 256
@@ -1576,7 +1612,9 @@ fn value(
     message: &mut String,
 ) -> bool {
     let unbound = matches!(key, LockKey::Unity(action, id) if action == MATCH && id.is_empty());
-    if let (Some(session), Some(now)) = (live, now) {
+    if let Some(now) = now.filter(|_| state.read_only(key)) {
+        fixed(ui, now);
+    } else if let (Some(session), Some(now)) = (live, now) {
         let name = if label.is_empty() { name } else { label };
         if let Some(edit) = editor.show(ui, now, name) {
             *message = submit(session, &mut state.held.locks, edit);
@@ -1671,10 +1709,8 @@ pub(super) fn describe(
             )
         }
         LockKey::Stat(id, index) => {
-            let label = stat_labels(version)
-                .get(*index)
-                .copied()
-                .unwrap_or_default();
+            let labels = engine.map_or(&[][..], stat_labels);
+            let label = labels.get(*index).copied().unwrap_or_default();
             actor(id, label.trim())
         }
         LockKey::Item(id) => named("Item", id, state.items.get(id).map(|v| &v.name)),
@@ -1790,6 +1826,20 @@ fn values_can_be_added_by_name() {
         (rpg, 0, "0", None),
         (rpg, 3, "", Some(LockKey::Gold)),
         (
+            EngineKind::ChronoTrigger,
+            0,
+            "260",
+            Some(LockKey::Item(260)),
+        ),
+        (
+            EngineKind::ChronoTrigger,
+            1,
+            "0",
+            Some(LockKey::Variable(0)),
+        ),
+        (EngineKind::ChronoTrigger, 1, "x", None),
+        (EngineKind::ChronoTrigger, 2, "", Some(LockKey::Gold)),
+        (
             EngineKind::RenPy,
             0,
             "store.好感度",
@@ -1824,7 +1874,11 @@ fn values_can_be_added_by_name() {
     ] {
         assert_eq!(typed_key(engine, form, text).ok(), key, "{engine:?} {text}");
     }
-    for engine in [EngineKind::WolfRpg, EngineKind::GenericMemory] {
+    for engine in [
+        EngineKind::WolfRpg,
+        EngineKind::GenericMemory,
+        EngineKind::Cocos,
+    ] {
         assert_eq!(forms(engine).len(), MEMORY_KINDS.len());
     }
 }

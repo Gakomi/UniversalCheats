@@ -5,7 +5,7 @@
 
 <img src="assets/logo.png" alt="UniversalCheats" height="96">
 
-Live trainer and overlay for offline games on Linux, Steam Deck and Windows, with experimental Android support. Works with RPG Maker, Ren'Py, Unity, Unreal, Godot and WOLF RPG Editor, and searches the memory of other games on desktop. Includes live search, value locks, a saved list of favorite values per game, CJK fonts and optional English translation.
+Live trainer and overlay for offline games on Linux, Steam Deck and Windows, with experimental Android support. Works with RPG Maker, Ren'Py, Unity, Unreal, Godot and WOLF RPG Editor, and searches the memory of other games on desktop and of Cocos2d-x games on Android. Includes live search, value locks, a saved list of favorite values per game, CJK fonts and optional English translation.
 
 **Contents:** [Quick Start](#quick-start) · [Opening the overlay](#opening-the-overlay) · [Install and update](#install-and-update) · [Engine support](#engine-support) · [Steam, Epic Games and Heroic](#steam-epic-games-and-heroic) · [Search by Value](#search-by-value) · [★ Quick tab](#-quick-tab) · [Speed Hack](#speed-hack) · [Android](#android-arm64-android-11)
 
@@ -53,6 +53,7 @@ Choose **Launch & Connect**. If the game needs a mod loader (Unity and Unreal), 
 | Unity | PlayerPrefs, Class & Object Inspector |
 | Unreal | Globals, Object & Property Inspector |
 | Godot | Autoloads & Globals, Node & Property Inspector |
+| Chrono Trigger (Android) | Party & Gold, Items, Story |
 
 **If it is not there, open Search by Value.** This example looks for your gold:
 
@@ -116,6 +117,7 @@ Desktop updates replace the running copy in its current directory and relaunch i
 | Godot (3.x / 4.x) | GDScript and C# games on desktop; no loader needed |
 | WOLF RPG Editor | Value search, edit and lock in the running game on desktop, packed or unpacked; no files are added |
 | Generic / Memory Trainer | Unknown or custom offline Windows games and native Linux ELF games on desktop |
+| Cocos2d-x | Android only, experimental: value search, edit, lock and speed in games made with Cocos2d-x or Cocos Creator. Chrono Trigger 2.1.5 shows its values by name. See [Native Android Apps](#native-android-apps) |
 
 Select the game folder or executable, or choose a game under **Installed Games**. Back up your game and saves first. After an interrupted RPG Maker session, close the game before using **Restore Clean Backup**.
 
@@ -170,6 +172,7 @@ On desktop, **Settings → Speed Toggle (1× ↔ Fast Speed)** lets you choose a
 - **RPG Maker → Party & Gold:** MV/MZ advance game logic independently of rendering and WebAudio. XP/VX/VX Ace adjust the original frame rate and balance logic updates against rendered frames. No special Proton build is needed.
 - **Ren'Py → Store Variables:** Changes dialogue, skip and auto-forward timing, pauses, transitions and animations. Instant text stays instant. The bridge restores the original preferences.
 - **Unity, Unreal and Godot → Speed & TimeScale:** The bridge keeps applying the speed, including after scene changes. This can interfere with games that pause by setting their time scale to zero. Real-time effects and audio can run at their usual speed. **Advanced** retains the older one-time scale and lock controls.
+- **Cocos2d-x (Android):** The time that the engine measures between two frames changes. Music and downloads keep their speed.
 - **Generic / Memory Trainer and WOLF RPG Editor:** On Linux, select [Proton-SpeedHack](https://github.com/LtSquigs/Proton-SpeedHack) (8.0-5 signal interface) for a direct launch, or wrap its Proton command. UniversalCheats configures the runner automatically. Speed control requires that helper and is unavailable for attach, Windows, native Linux and stock Proton. The helper accepts tenths (0.25× rounds to 0.3×). Avoid using the runner's own shortcut during the session.
 
 Start with a small increase. High speeds can skip visual details, make input harder to time or cause physics issues. Custom engine scripts may change the result.
@@ -494,7 +497,7 @@ Install `universal_cheats-android-arm64.apk`. The app has two separate tabs:
 
 | Tab | Use it for | Engines |
 | --- | --- | --- |
-| **Native Android Apps** | Games already installed on the phone, or an `.apk` file | RPG Maker MV/MZ, Ren'Py, Unity, Godot 3/4 |
+| **Native Android Apps** | Games already installed on the phone, or an `.apk` file | RPG Maker MV/MZ, Ren'Py, Unity, Godot 3/4, Cocos2d-x |
 | **Windows Games (Wine / Proton)** | Unpacked Windows games run by GameNative or Winlator | RPG Maker MV/MZ, XP/VX/VX Ace, Ren'Py, Godot 3/4 |
 
 ### Floating Overlay Bubble
@@ -540,13 +543,44 @@ If you cancel or the phone restarts between uninstalling and installing, the gam
 - Games that never use Unity's time scale are often built without it. Their speed cannot be changed, and the trainer says so. Everything else works.
 - Games which hide or encrypt their IL2CPP or Mono functions still start, but the trainer reports that their values cannot be read.
 
+**Cocos2d-x games** get the library `libuniversalcheats_cocos.so`, which connects in the same way. These games are compiled and keep no names of their values, so you find a value by its number, as in the **Generic / Memory Trainer** on desktop:
+
+1. Open **Search by Value**, enter the number that the game shows and choose **First Scan**.
+2. Change the number in the game, enter the new one and choose **Next Scan**. Repeat this until a few results are left, then edit or 🔒 lock them.
+3. Choose ☆ to keep a value in **★ Quick**. The trainer then looks for a path to it, so that it finds the value again after a restart.
+
+- **Speed Hack** works from 0.25× to 10× in games with Cocos2d-x 2 to 4 and Cocos Creator 2. Cocos Creator 3 draws in another way, and the trainer says that the speed cannot be changed.
+- Games with JavaScript or Lua (many Cocos Creator games) move their values around and often store whole numbers as decimals. Try **f64** if i32 finds nothing, and expect that some values have to be found again.
+- Some games hide their numbers on purpose, for example by storing them encrypted. Search by Value does not find those.
+- A game that is online keeps its values on a server. They cannot be changed.
+- This is new. Search by Value was tested with a small test game on one phone, not yet with a real one.
+
+**Chrono Trigger** (version 2.1.5, build 215000) shows its values by name instead:
+
+| Values | Notes |
+| --- | --- |
+| Gold, HP, MP | Also in battles. Knocked out characters stay knocked out |
+| Level, EXP | Can only be raised |
+| Maximum HP and MP, power, stamina, speed, magic, hit, evade, magic defense | Outside of battles |
+| Items, weapons and armor | Outside of battles, with the menu and shops closed. The list also has everything you do not own yet |
+| Key items, equipment, party members, story values | Only shown, because a wrong value could ruin a save |
+| Speed | 1× to 5× is useful, as the game skips the rest |
+
+- Load a save first. The trainer shows **Waiting for game data…** until you are on a map.
+- Numbers above the game's limit become the limit. Locks wait while a value cannot be changed.
+- Other versions keep their values in other places. They work like any other Cocos2d-x game, with **Search by Value** only.
+- **Plan to start a new game in the patched copy.** Signing in to Google Play fails there because of its other signature, so do not count on the cloud save. Your saves on the phone are deleted with the original, and Android does not restore a backup of them to a copy with another signature.
+- The game's licence check is not touched. The patched copy passed it in our test.
+- Tested with the real game on one phone with Android 16, including a battle, a restart and restoring the original.
+
 What cannot be patched:
 
 - **Anti-cheat or multiplayer:** apps with a recognized marker are blocked. No marker does not prove that a game is offline or safe to modify.
 - **Google Play protection:** apps with `libpairipcore.so` do not start with another signature. Other games can have their own signature check, which is only noticed when the patched copy does not start.
 - **Extra data files (OBB):** Android would delete them with the original, so UniversalCheats stops before uninstalling.
 - **Locked Ren'Py scripts** and games that were already patched on another device.
-- **Unity games without a known starter library** (`libmain.so`, or `libgame.so` in newer games), or built only for x86.
+- **Unity games without a known starter library** (`libmain.so`, or `libgame.so` in newer games).
+- **Unity and Cocos2d-x games built only for x86.**
 
 ### Windows Games (Wine / Proton)
 

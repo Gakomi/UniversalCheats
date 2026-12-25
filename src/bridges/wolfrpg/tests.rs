@@ -65,7 +65,7 @@ fn narrow_types_and_combined_scans_preserve_width_and_baselines() {
     // Restrict each scan to the fixture, including non-four-byte offsets.
     let mut data = Box::new([0u64; 32]);
     let base = data.as_mut_ptr() as u64;
-    let finish = |e: &mut Engine| {
+    let finish = |e: &mut Engine<Process>| {
         while e.searching() {
             e.step();
         }
@@ -403,7 +403,7 @@ fn values_across_chunks_are_found_once() {
         let found = matches.iter().filter(|a| (start..end).contains(*a));
         found.copied().collect()
     };
-    let finish = |engine: &mut Engine| {
+    let finish = |engine: &mut Engine<Process>| {
         while engine.searching() {
             engine.step();
         }
@@ -715,7 +715,15 @@ fn released_parts_are_left_out() {
 async fn pinned_values_are_followed_by_their_path() {
     use std::sync::atomic::{AtomicPtr, Ordering::SeqCst};
     static PLAYER: AtomicPtr<[AtomicPtr<[i32; 16]>; 4]> = AtomicPtr::new(std::ptr::null_mut());
-    let leak = |value: i32| Box::leak(Box::new([value; 16])) as *mut [i32; 16];
+    // Behind enough unused memory of its own, because a pointer to whatever lies
+    // shortly before a value is a path to it as well.
+    let leak = |value: i32| {
+        let memory = vec![0u64; 0x2_0000].leak();
+        let place = (&raw mut memory[0x1_0000]).cast::<[i32; 16]>();
+        // SAFETY: aligned, inside the memory, and not used otherwise.
+        unsafe { place.write([value; 16]) };
+        place
+    };
     let (first, second) = (leak(4711), leak(815));
     let player = Box::leak(Box::new(
         [const { AtomicPtr::new(std::ptr::null_mut()) }; 4],

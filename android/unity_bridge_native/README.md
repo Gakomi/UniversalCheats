@@ -99,7 +99,7 @@ without network, sound, visible window or access to the real home folder:
 
     # Windows game with IL2CPP, under Wine or Proton's wine
     x86_64-w64-mingw32-g++ -std=c++17 -fno-exceptions -fno-rtti -Os -shared -static \
-        -o bridge.dll android/unity_bridge_native/{bridge,text,runtime,engine,walk}.cpp \
+        -o bridge.dll android/unity_bridge_native/{bridge,text,trainer,runtime,engine,walk}.cpp \
         tests/unity_native/platform_windows.cpp -lws2_32
     x86_64-w64-mingw32-g++ -std=c++17 -static -o inject.exe tests/unity_native/inject.cpp
     VIRTUAL=1 WINEPREFIX=SCRATCH/wine tests/unity_native/game.sh SCRATCH 5 \

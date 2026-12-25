@@ -56,13 +56,80 @@ pub struct Report {
     pub kind: Kind,
     /// Which APK holds the RPG Maker plugin list, and its name inside.
     pub registry: Option<(usize, String)>,
-    /// The library that starts a Unity game: its APK, ABI and file name.
-    pub starters: Vec<(usize, String, &'static str)>,
+    /// The library that starts a Unity or Cocos2d-x game: its APK, ABI and
+    /// file name.
+    pub starters: Vec<(usize, String, String)>,
 }
 
 /// Unity loads the first one before anything else. Games with the newer
 /// `GameActivity` can come without it and start with the second one.
 const STARTERS: [&str; 2] = ["libmain.so", "libgame.so"];
+
+/// The build ID of Chrono Trigger 2.1.5. chrono_trigger.cpp checks it again.
+const CHRONO_BUILD: [u8; 20] = [
+    0x22, 0x7b, 0xf5, 0xc8, 0x08, 0xd1, 0x6e, 0xe3, 0xaa, 0x58, 0x4e, 0xc0, 0xe6, 0xfa, 0xd1, 0xa6,
+    0x9b, 0xb4, 0x4b, 0xcf,
+];
+
+/// A library in an APK: which one, its ABI, file name and size.
+type Library = (usize, String, String, u64);
+
+/// How a library shows that it contains Cocos2d-x, the clearest sign first. The
+/// engine can be any library of the game, under any name. Java finds the
+/// functions of the first two by their names, so no game can leave them out.
+const COCOS: [&[u8]; 4] = [
+    b"Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeRender",
+    b"Java_com_cocos_lib_",
+    b"Java_org_cocos2dx_lib_",
+    b"7cocos2d",
+];
+/// The names of a library's functions are near its start.
+const HEAD: u64 = 8 * 1024 * 1024;
+const MOST_HEADS: u64 = 12;
+/// The engine alone is larger than this.
+const SMALLEST_ENGINE: u64 = 1024 * 1024;
+
+fn head(paths: &[PathBuf], (index, abi, name, _): &Library) -> Option<Vec<u8>> {
+    let mut zip = open(&paths[*index]).ok()?;
+    let entry = zip.by_name(&format!("lib/{abi}/{name}")).ok()?;
+    let mut head = Vec::new();
+    entry.take(HEAD).read_to_end(&mut head).ok()?;
+    Some(head)
+}
+
+fn contains(bytes: &[u8], part: &[u8]) -> bool {
+    bytes.windows(part.len()).any(|window| window == part)
+}
+
+/// The library with the engine in each ABI, and whether it is the known build
+/// of Chrono Trigger.
+fn cocos(paths: &[PathBuf], mut libraries: Vec<Library>) -> Option<(Vec<Library>, bool)> {
+    libraries.retain(|(_, abi, _, size)| abi.starts_with("arm") && *size >= SMALLEST_ENGINE);
+    // The same names are in every ABI, so one of them tells enough.
+    let abi = libraries.iter().map(|(_, abi, ..)| abi).min()?.clone();
+    let mut own: Vec<_> = libraries.iter().filter(|l| l.1 == abi).collect();
+    own.sort_by_key(|(.., name, size)| (!name.contains("cocos"), std::cmp::Reverse(*size)));
+    let mut best: Option<(usize, &Library, Vec<u8>)> = None;
+    for library in own.into_iter().take(MOST_HEADS as usize) {
+        let Some(head) = head(paths, library) else {
+            continue;
+        };
+        let sign = COCOS.iter().position(|sign| contains(&head, sign));
+        if let Some(sign) = sign.filter(|sign| best.as_ref().is_none_or(|(old, ..)| sign < old)) {
+            best = Some((sign, library, head));
+            if sign == 0 {
+                break;
+            }
+        }
+    }
+    let (_, (.., name, _), head) = best?;
+    // The end of an ELF note of type 3, with its name.
+    let note = [b"\x03\0\0\0GNU\0", &CHRONO_BUILD[..]].concat();
+    let known = contains(&head[..head.len().min(64 * 1024)], &note);
+    let name = name.clone();
+    libraries.retain(|library| library.2 == name);
+    Some((libraries, known))
+}
 
 pub fn open(path: &std::path::Path) -> Result<Zip, String> {
     let file = File::open(path).map_err(|e| format!("Cannot open APK: {e}"))?;
@@ -101,6 +168,8 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
     let (mut godot, mut major, mut project) = (false, None, None);
     let (mut unity, mut data, mut il2cpp, mut mono) = (false, false, false, false);
     let mut starters = Vec::new();
+    // Reading all libraries takes a while, so only with a reason to.
+    let (mut libraries, mut maybe_cocos): (Vec<Library>, _) = (Vec::new(), false);
     for (index, path) in paths.iter().enumerate() {
         let mut zip = open(path)?;
         let mut packs = Vec::new();
@@ -143,12 +212,16 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
                     major = Some(3);
                 }
                 data |= asset.starts_with("bin/data/");
+                maybe_cocos |= [".plist", ".ccz", ".csb", ".fnt", ".jsc", ".luac"]
+                    .iter()
+                    .any(|end| asset.ends_with(end));
             }
             if let Some((abi, library)) = name.strip_prefix("lib/").and_then(|p| p.split_once('/'))
             {
                 if let Some(starter) = STARTERS.into_iter().find(|name| *name == library) {
-                    starters.push((index, abi.to_owned(), starter));
+                    starters.push((index, abi.to_owned(), starter.to_owned()));
                 }
+                maybe_cocos |= library.contains("cocos") || library.contains("game");
                 unity |= library == "libunity.so";
                 il2cpp |= library == "libil2cpp.so";
                 mono |= library.starts_with("libmono") && library.ends_with(".so");
@@ -164,8 +237,19 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
         let mut bytes = read(&mut zip, "AndroidManifest.xml", 4 * 1024 * 1024)?;
         bytes.retain(|b| *b != 0);
         bytes.make_ascii_lowercase();
-        if restricted(&String::from_utf8_lossy(&bytes)) {
+        let manifest = String::from_utf8_lossy(&bytes);
+        if restricted(&manifest) {
             return Err(BLOCKED.into());
+        }
+        maybe_cocos |= manifest.contains("cocos") || manifest.contains("android.app.lib_name");
+        for i in 0..zip.len() {
+            let Ok(entry) = zip.by_index_raw(i) else {
+                continue;
+            };
+            let path = entry.name().strip_prefix("lib/");
+            if let Some((abi, library)) = path.and_then(|p| p.split_once('/')) {
+                libraries.push((index, abi.to_owned(), library.to_owned(), entry.size()));
+            }
         }
     }
     if godot
@@ -177,6 +261,22 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
         let features = b"config/features";
         let four = settings.windows(features.len()).any(|w| w == features);
         major = Some(if four { 4 } else { 3 });
+    }
+    let none = registry.is_none() && !renpy && !godot && !(unity && data);
+    if none
+        && maybe_cocos
+        && let Some((found, known)) = cocos(paths, libraries)
+    {
+        let starters = found.into_iter().map(|(i, abi, name, _)| (i, abi, name));
+        return Ok(Report {
+            kind: Kind::Supported(if known {
+                EngineKind::ChronoTrigger
+            } else {
+                EngineKind::Cocos
+            }),
+            registry,
+            starters: starters.collect(),
+        });
     }
     let kind = match (registry.is_some(), renpy, godot, unity && data) {
         (true, false, false, false) => Kind::Supported(EngineKind::RpgMaker(if mz {
@@ -312,6 +412,63 @@ mod tests {
                 Kind::Supported(engine)
             );
         }
+    }
+
+    #[test]
+    fn cocos_games_are_found_by_their_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |files: &[(&str, &[u8])]| {
+            let (base, split) = (dir.path().join("base.apk"), dir.path().join("split.apk"));
+            let hint = "android.app.lib_name".encode_utf16();
+            let manifest: Vec<_> = hint.flat_map(u16::to_le_bytes).collect();
+            apk(&base, &[("AndroidManifest.xml", &manifest)]);
+            let mut files = files.to_vec();
+            files.push(("AndroidManifest.xml", b"x"));
+            apk(&split, &files);
+            inspect(&[base, split]).unwrap()
+        };
+        let library = |parts: &[&[u8]]| {
+            let mut bytes = [b"\x7fELF....", &parts.concat()[..]].concat();
+            bytes.resize(SMALLEST_ENGINE as usize, 0);
+            bytes
+        };
+        let other = library(&[b"sqlite"]);
+        let engine = library(&[COCOS[0]]);
+        let (old, new) = ("lib/armeabi-v7a/libGame.so", "lib/arm64-v8a/libGame.so");
+        // Another library uses the engine, but the first one starts it.
+        let plugin = library(&[COCOS[3], b"_libcocosplugin"]);
+        let report = check(&[
+            ("lib/arm64-v8a/libsqlite.so", &other),
+            ("lib/arm64-v8a/libcocosplugin.so", &plugin),
+            (new, &engine),
+            (old, &engine),
+            ("lib/x86/libGame.so", &engine),
+        ]);
+        assert_eq!(report.kind, Kind::Supported(EngineKind::Cocos));
+        let mut found: Vec<_> = report.starters.iter().map(|s| (&*s.1, &*s.2)).collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [("arm64-v8a", "libGame.so"), ("armeabi-v7a", "libGame.so")]
+        );
+        for sign in &COCOS[1..] {
+            let engine = library(&[sign]);
+            let kind = check(&[(new, &engine)]).kind;
+            assert_eq!(kind, Kind::Supported(EngineKind::Cocos));
+        }
+        assert_eq!(check(&[(new, &other)]).kind, Kind::Unknown);
+        // The names of known values belong to one build only.
+        let note = |build: &[u8]| library(&[b"\x03\0\0\0GNU\0", build, COCOS[0]]);
+        for (build, engine) in [
+            (CHRONO_BUILD, EngineKind::ChronoTrigger),
+            ([7; 20], EngineKind::Cocos),
+        ] {
+            let report = check(&[("lib/arm64-v8a/libchrono.so", &note(&build))]);
+            assert_eq!(report.kind, Kind::Supported(engine));
+        }
+        let id: String = CHRONO_BUILD.iter().map(|b| format!("{b:02x}")).collect();
+        let bridge = include_str!("../../android/cocos_bridge_native/chrono_trigger.cpp");
+        assert!(bridge.contains(&id));
     }
 
     #[test]

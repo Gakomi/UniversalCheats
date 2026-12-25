@@ -32,7 +32,7 @@ for abi in "$@"; do
     # Stands for the game's own library, which is not known here.
     "$bin/clang" --target="$target$api" -shared -nostdlib -Wl,-soname,libuniversalcheats_main.so \
         -o "$tmp/$abi/libuniversalcheats_main.so" -x c /dev/null
-    "$bin/clang" --target="$target$api" "${common[@]}" \
+    "$bin/clang" --target="$target$api" "${common[@]}" '-DBRIDGE="libuniversalcheats_unity.so"' \
         -Wl,--version-script="$tmp/forwarder.map" -Wl,-soname,libuniversalcheats_forwarder.so \
         -o "$out/libmain.so" "$source/forwarder.c" -ldl -L"$tmp/$abi" -Wl,--no-as-needed -luniversalcheats_main
     # The patcher looks for this text and writes the session token over it.

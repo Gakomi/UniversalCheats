@@ -1,17 +1,18 @@
-//! Shared, non-stopping scanner for desktop games with no script bridge.
+//! Shared, non-stopping scanner for games with no script bridge.
+#[cfg(not(target_os = "android"))]
 use super::{Bridge, LaunchOptions, Session, session};
-use crate::{
-    detector::Game,
-    state::{Compare, MEMORY, PATH, RouteState, SharedState, Target, UnityRow},
-};
+use crate::state::{Compare, MEMORY, PATH, RouteState, Target, UnityRow};
+#[cfg(not(target_os = "android"))]
+use crate::{detector::Game, state::SharedState};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::Deserialize;
+#[cfg(not(target_os = "android"))]
+use std::path::Path;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
     ops::Range,
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -19,6 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(not(target_os = "android"))]
 use sysinfo::System;
 use tokio::io::DuplexStream;
 use tokio_util::codec::{Framed, LinesCodec};
@@ -29,15 +31,20 @@ mod memory;
 #[cfg(target_os = "windows")]
 #[path = "wolfrpg/windows.rs"]
 mod memory;
+#[cfg(any(target_os = "android", test))]
+pub(super) mod remote;
 mod route;
+#[cfg(not(target_os = "android"))]
 pub(super) use memory::Process;
 #[cfg(target_os = "linux")]
 pub(super) use memory::adopt_descendants;
 #[cfg(target_os = "linux")]
 pub(super) use memory::configure_speed;
 
+#[cfg(not(target_os = "android"))]
 pub(super) struct GenericMemory;
 
+#[cfg(not(target_os = "android"))]
 impl Bridge for GenericMemory {
     fn connect(
         &self,
@@ -102,10 +109,16 @@ const CHUNK: usize = 1024 * 1024;
 const SHOWN: usize = 500;
 const MAX_MATCHES: usize = 5_000_000;
 /// Largest copy of a game's memory made to search for an unknown value.
-const MAX_COPY: u64 = 1024 * 1024 * 1024;
+const MAX_COPY: u64 = if cfg!(target_os = "android") {
+    512
+} else {
+    1024
+} * 1024
+    * 1024;
 
 /// Which processes count as the game. A generic attach requires the exact
 /// image; a new Linux launch can also hand off to a tagged game child.
+#[cfg(not(target_os = "android"))]
 #[derive(Clone, Copy)]
 pub(super) enum Scope<'a> {
     /// As found by its executable, also in Wine.
@@ -115,12 +128,45 @@ pub(super) enum Scope<'a> {
 }
 
 /// What the memory belongs to.
+#[cfg_attr(target_os = "android", allow(dead_code))] // Only an app is possible.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Role {
     Wolf,
     Generic,
     /// A game that has a bridge as well, which decides when the session ends.
     Beside,
+    /// An Android app with a bridge that only passes its memory on.
+    #[cfg(any(target_os = "android", test))]
+    App,
+}
+
+/// What the engine asks of a game.
+pub(super) trait Access: route::Memory + Send + 'static {
+    /// Results which are this close are read together with what is between them.
+    const GAP: u64 = 256;
+
+    /// Whether all bytes were written.
+    fn write(&self, address: u64, bytes: &[u8]) -> bool;
+    /// False once the game has ended.
+    fn alive(&self) -> bool;
+    /// Where the program is, if it was found.
+    fn image(&self) -> Option<route::Image>;
+
+    /// Whether the game has a window, if that can be known.
+    fn has_window(&self) -> Option<bool> {
+        None
+    }
+    fn kill(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Whether `set_speed` works, which can take a while to find out.
+    fn has_speed(&self) -> bool {
+        false
+    }
+    fn set_speed(&self, _: f32) -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -160,6 +206,7 @@ fn game_image(pid: u32, exe: &Path, launch: Option<&str>) -> Option<std::path::P
 
 /// The running game, once it exists. Several processes can match, for example
 /// a launcher stub. The game is the one using the most memory.
+#[cfg(not(target_os = "android"))]
 pub(super) fn find(sys: &mut System, exe: &Path, scope: Scope<'_>) -> io::Result<Option<Process>> {
     if matches!(scope, Scope::Launch("")) {
         return Err(io::Error::other("Missing game launch token."));
@@ -234,6 +281,7 @@ pub(super) fn find(sys: &mut System, exe: &Path, scope: Scope<'_>) -> io::Result
 }
 
 /// What the program file of a game tells about its memory.
+#[cfg(not(target_os = "android"))]
 struct Header {
     /// The end of the addresses it can use. WOLF RPG games are 32-bit programs
     /// so far, and Wine keeps its own 64-bit data above their addresses.
@@ -244,6 +292,7 @@ struct Header {
     stamp: u32,
 }
 
+#[cfg(not(target_os = "android"))]
 impl Header {
     fn read(exe: &Path) -> Self {
         use std::io::Read;
@@ -265,9 +314,7 @@ impl Header {
         Self {
             limit: if windows { 1 << 32 } else { u64::MAX },
             wide: !windows && !linux,
-            stamp: bytes.iter().fold(0x811c_9dc5, |hash, byte| {
-                (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
-            }),
+            stamp: stamp(&bytes),
         }
     }
 
@@ -282,6 +329,23 @@ impl Header {
         }
         word(word(0x3c)? + 0x50)
     }
+}
+
+fn stamp(header: &[u8]) -> u32 {
+    header.iter().fold(0x811c_9dc5, |hash, byte| {
+        (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// Addresses, access and file of one line of `/proc/<pid>/maps`.
+#[cfg(any(not(target_os = "windows"), test))]
+fn mapping(line: &str) -> Option<(Range<u64>, &str, &str)> {
+    let mut fields = line.splitn(6, ' ');
+    let (start, end) = fields.next()?.split_once('-')?;
+    let access = fields.next()?;
+    let path = fields.nth(3).unwrap_or_default().trim();
+    let range = u64::from_str_radix(start, 16).ok()?..u64::from_str_radix(end, 16).ok()?;
+    Some((range, access, path))
 }
 
 /// Fills `buffer` with what can be read, and tells which parts that are. The
@@ -308,6 +372,7 @@ fn read_parts(
     parts
 }
 
+#[cfg(not(target_os = "android"))]
 impl route::Memory for Process {
     fn regions(&self) -> io::Result<Vec<Range<u64>>> {
         Process::regions(self)
@@ -315,6 +380,29 @@ impl route::Memory for Process {
 
     fn read(&self, address: u64, buffer: &mut [u8]) -> usize {
         Process::read(self, address, buffer)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl Access for Process {
+    fn write(&self, address: u64, bytes: &[u8]) -> bool {
+        Process::write(self, address, bytes)
+    }
+
+    fn alive(&self) -> bool {
+        Process::alive(self)
+    }
+
+    fn image(&self) -> Option<route::Image> {
+        Process::image(self)
+    }
+
+    fn has_window(&self) -> Option<bool> {
+        Process::has_window(self)
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        Process::kill(self)
     }
 }
 
@@ -581,7 +669,7 @@ struct Finder {
 }
 
 impl Finder {
-    fn start(slot: Slot, process: Arc<Process>, image: route::Image) -> Self {
+    fn start(slot: Slot, process: Arc<impl Access>, image: route::Image) -> Self {
         let progress = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (send, result) = mpsc::channel();
@@ -605,11 +693,11 @@ impl Drop for Finder {
     }
 }
 
-struct Engine {
+struct Engine<P> {
     rounded: bool,
     speed: f32,
     speed_available: bool,
-    process: Arc<Process>,
+    process: Arc<P>,
     /// None if the program file was not found in memory.
     image: Option<route::Image>,
     /// By path.
@@ -625,8 +713,8 @@ struct Engine {
     message: String,
 }
 
-impl Engine {
-    fn new(process: Process, rounded: bool) -> Self {
+impl<P: Access> Engine<P> {
+    fn new(process: P, rounded: bool) -> Self {
         Self {
             rounded,
             speed: 1.,
@@ -645,10 +733,10 @@ impl Engine {
         }
     }
 
-    fn read(&self, slot: Slot) -> Option<[u8; 8]> {
-        let mut bytes = [0; 8];
-        let size = slot.kind.size();
-        (self.process.read(slot.address, &mut bytes[..size]) == size).then_some(bytes)
+    /// The bytes of every value that can still be read.
+    fn peek(&self, slots: &[Slot]) -> Vec<Option<[u8; 8]>> {
+        let parts: Vec<_> = slots.iter().map(|s| (s.address, s.kind.size())).collect();
+        self.process.peek(&parts)
     }
 
     /// Writes only inside memory which the game itself can write to now.
@@ -690,7 +778,10 @@ impl Engine {
         let mut regions = self.process.regions()?;
         let size: u64 = regions.iter().map(|r| r.end - r.start).sum();
         if text.is_empty() && size > MAX_COPY / tests.len() as u64 {
-            self.message = "Unknown scan exceeds the 1 GiB snapshot budget. Choose a single type or enter an exact number.".into();
+            self.message = format!(
+                "Unknown scan exceeds the {} MiB snapshot budget. Choose a single type or enter an exact number.",
+                MAX_COPY >> 20
+            );
             return Ok(());
         }
         regions.reverse();
@@ -756,7 +847,7 @@ impl Engine {
 
     fn step(&mut self) {
         if let Some(search) = self.searches.iter_mut().find(|s| s.scan.is_some()) {
-            search.step(&self.process, &mut self.buffer, &mut self.message);
+            search.step(&*self.process, &mut self.buffer, &mut self.message);
         }
     }
 
@@ -849,7 +940,7 @@ struct Search {
 
 impl Search {
     /// Continues a single type for one time slice.
-    fn step(&mut self, process: &Process, scratch: &mut [u8], message: &mut String) {
+    fn step<P: Access>(&mut self, process: &P, scratch: &mut [u8], message: &mut String) {
         let Some(scan) = &mut self.scan else { return };
         let kind = self.kind;
         let size = kind.size();
@@ -959,7 +1050,7 @@ impl Search {
                     let count = rest
                         .windows(2)
                         .take_while(|w| {
-                            w[1] - w[0] <= 256 && w[1] - start + size as u64 <= CHUNK as u64
+                            w[1] - w[0] <= P::GAP && w[1] - start + size as u64 <= CHUNK as u64
                         })
                         .count()
                         + 1;
@@ -1004,7 +1095,7 @@ impl Search {
     }
 }
 
-impl Engine {
+impl<P: Access> Engine<P> {
     /// The value with this path, which is looked up when it is new.
     fn track(&mut self, path: &str) -> Option<&mut Tracked> {
         if !self.tracked.contains_key(path) {
@@ -1015,7 +1106,7 @@ impl Engine {
         self.tracked.get_mut(path)
     }
 
-    fn locate(process: &Process, image: &route::Image, value: &mut Tracked) {
+    fn locate(process: &P, image: &route::Image, value: &mut Tracked) {
         /// Checks between two attempts to find a value which is not there.
         const REST: u32 = 8;
         let address = value.routes.resolve(process, image, &mut value.hints);
@@ -1086,13 +1177,12 @@ impl Engine {
             .tracked
             .values()
             .filter_map(|v| Some((v.slot?, v.lock?)));
-        for (slot, value) in self.locks.iter().map(|(s, v)| (*s, *v)).chain(tracked) {
+        let locks = self.locks.iter().map(|(s, v)| (*s, *v)).chain(tracked);
+        let (slots, values): (Vec<_>, Vec<_>) = locks.unzip();
+        for ((slot, value), now) in slots.iter().zip(values).zip(self.peek(&slots)) {
             let size = slot.kind.size();
-            if self
-                .read(slot)
-                .is_some_and(|now| now[..size] != value[..size])
-            {
-                self.write(slot, value, &mut regions);
+            if now.is_some_and(|now| now[..size] != value[..size]) {
+                self.write(*slot, value, &mut regions);
             }
         }
     }
@@ -1122,19 +1212,41 @@ impl Engine {
             .chain(self.locks.keys())
             .filter(|slot| !shown.contains(slot))
             .collect();
-        let mut rows: Vec<_> = matches
+        let listed: Vec<_> = matches
             .iter()
-            .map(|(slot, previous)| (slot, Some(*previous)))
-            .chain(others.into_iter().map(|slot| (slot, None)))
-            .filter_map(|(slot, previous)| {
+            .map(|(slot, previous)| (*slot, Some(*previous)))
+            .chain(others.into_iter().map(|slot| (*slot, None)))
+            .collect();
+        let tracked: Vec<_> = self
+            .tracked
+            .iter()
+            .filter_map(|(path, value)| Some((path, value.slot?)))
+            .collect();
+        let slots: Vec<_> = listed
+            .iter()
+            .map(|(slot, _)| *slot)
+            .chain(tracked.iter().map(|(_, slot)| *slot))
+            .collect();
+        let mut now = self.peek(&slots).into_iter();
+        let mut rows: Vec<_> = listed
+            .iter()
+            .zip(now.by_ref())
+            .filter_map(|((slot, previous), now)| {
                 Some(UnityRow {
                     // Tells results from values that are only pinned or locked.
                     owner: previous.map_or("", |_| "match").into(),
                     previous: previous.and_then(|bytes| slot.kind.show(bytes)),
-                    ..self.row(*slot)?
+                    ..row(*slot, now?)?
                 })
             })
             .collect();
+        rows.extend(tracked.iter().zip(now).filter_map(|((path, slot), now)| {
+            Some(UnityRow {
+                id: (*path).clone(),
+                group: PATH.into(),
+                ..row(*slot, now?)?
+            })
+        }));
         let mut routes: BTreeMap<String, RouteState> = self
             .routes
             .iter()
@@ -1148,16 +1260,6 @@ impl Engine {
             {
                 routes.insert(path.clone(), RouteState::Outdated);
             }
-            rows.extend(
-                value
-                    .slot
-                    .and_then(|slot| self.row(slot))
-                    .map(|row| UnityRow {
-                        id: path.clone(),
-                        group: PATH.into(),
-                        ..row
-                    }),
-            );
         }
         let count: usize = self
             .searches
@@ -1175,20 +1277,21 @@ impl Engine {
         }})
         .to_string()
     }
+}
 
-    fn row(&self, slot: Slot) -> Option<UnityRow> {
-        Some(UnityRow {
-            id: slot.id(),
-            group: "match".into(),
-            owner: String::new(),
-            class_name: String::new(),
-            instance: slot.address as i64,
-            name: format!("{:08X}", slot.address),
-            kind: slot.kind.name().into(),
-            value: slot.kind.show(&self.read(slot)?)?,
-            previous: None,
-        })
-    }
+/// None if its bytes cannot be such a value.
+fn row(slot: Slot, now: [u8; 8]) -> Option<UnityRow> {
+    Some(UnityRow {
+        id: slot.id(),
+        group: "match".into(),
+        owner: String::new(),
+        class_name: String::new(),
+        instance: slot.address as i64,
+        name: format!("{:08X}", slot.address),
+        kind: slot.kind.name().into(),
+        value: slot.kind.show(&now)?,
+        previous: None,
+    })
 }
 
 /// Notices when a game has closed its last window but keeps running.
@@ -1216,7 +1319,7 @@ impl Closing {
 }
 
 /// Serves one game process until it ends or the trainer disconnects.
-pub(super) async fn run(process: Process, stream: DuplexStream, _token: &str, role: Role) {
+pub(super) async fn run(process: impl Access, stream: DuplexStream, _token: &str, role: Role) {
     let mut lines = Framed::new(stream, LinesCodec::new());
     // Generic scans use exact bytes. The others match what a game displays.
     let mut engine = Engine::new(process, role != Role::Generic);
@@ -1237,18 +1340,21 @@ pub(super) async fn run(process: Process, stream: DuplexStream, _token: &str, ro
                     let Some(Ok(line)) = line else { return };
                     if let Ok(command) = serde_json::from_str(&line) {
                         if engine.command(command, &mut regions).is_err() { return; }
-                    } else {
+                    } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
+                        && value["cmd"] == "set_speed"
+                        && let Some(speed) = value["speed"].as_f64()
+                        && (0.25..=10.).contains(&speed)
+                    {
+                        let speed = speed as f32;
                         #[cfg(target_os = "linux")]
-                        if let Some(runner) = runner.as_mut()
-                            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
-                            && value["cmd"] == "set_speed"
-                            && let Some(speed) = value["speed"].as_f64()
-                            && (0.25..=10.).contains(&speed)
-                        {
-                            match runner.set(speed as f32).await {
+                        if let Some(runner) = runner.as_mut() {
+                            match runner.set(speed).await {
                                 Ok(speed) => { engine.speed = speed; engine.message.clear(); }
                                 Err(e) => engine.message = format!("Proton-SpeedHack: {e}"),
                             }
+                        }
+                        if engine.process.set_speed(speed) {
+                            engine.speed = speed;
                         }
                     }
                     next = lines.next().now_or_never();
@@ -1262,6 +1368,9 @@ pub(super) async fn run(process: Process, stream: DuplexStream, _token: &str, ro
                 if runner.is_none() && ticks < 5 * LOOK && ticks.is_multiple_of(LOOK) {
                     runner = memory::SpeedRunner::find(_token);
                     engine.speed_available = runner.is_some();
+                }
+                if !engine.speed_available && ticks.is_multiple_of(LOOK) {
+                    engine.speed_available = engine.process.has_speed();
                 }
                 if role == Role::Wolf && ticks.is_multiple_of(LOOK)
                     && closing.hung(engine.process.has_window(), Instant::now())

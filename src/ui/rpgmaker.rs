@@ -1,4 +1,4 @@
-//! The tabs of RPG Maker games.
+//! The tabs of RPG Maker games, and of others with the same kinds of values.
 use super::{
     bulk::Bulk,
     lock_button,
@@ -96,14 +96,20 @@ fn matches(id: u32, name: &str, english: Option<&str>, value: &Value, needle: &s
         || holds(value, needle, false)
 }
 
-/// Names of the eight stats. Empty if the version has no such stat.
-pub(super) fn stat_labels(version: Option<Engine>) -> [&'static str; 8] {
-    match version {
-        Some(Engine::XP) => [
+/// Names of the stats. Empty if the version has no such stat.
+pub(super) fn stat_labels(engine: EngineKind) -> &'static [&'static str] {
+    match engine {
+        EngineKind::ChronoTrigger => &[
+            "Max HP ", "Max MP ", "Power ", "Stamina ", "Speed ", "Magic ", "Hit ", "Evade ",
+            "M.Def ",
+        ],
+        EngineKind::RpgMaker(Engine::XP) => &[
             "Max HP ", "Max SP ", "STR ", "DEX ", "INT ", "PDEF ", "AGI ", "ATK ",
         ],
-        Some(Engine::VX) => ["Max HP ", "Max MP ", "ATK ", "DEF ", "SPI ", "", "AGI ", ""],
-        _ => [
+        EngineKind::RpgMaker(Engine::VX) => {
+            &["Max HP ", "Max MP ", "ATK ", "DEF ", "SPI ", "", "AGI ", ""]
+        }
+        _ => &[
             "Max HP ", "Max MP ", "ATK ", "DEF ", "MAT ", "MDF ", "AGI ", "LUK ",
         ],
     }
@@ -129,15 +135,21 @@ pub(super) struct Inspector {
 }
 
 impl Inspector {
-    pub(super) fn tabs(&mut self, ui: &mut Ui, quick: &mut Quick) {
+    pub(super) fn tabs(&mut self, ui: &mut Ui, quick: &mut Quick, engine: EngineKind) {
+        let maker = matches!(engine, EngineKind::RpgMaker(_));
+        if !maker && self.tab == Tab::Switches {
+            self.tab = Tab::default();
+        }
         for (tab, title) in [
             (Tab::Party, "Party & Gold"),
             (Tab::Items, "Items"),
             (Tab::Switches, "Switches"),
-            (Tab::Variables, "Variables"),
+            (Tab::Variables, if maker { "Variables" } else { "Story" }),
             (Tab::Search, "Search by Value"),
         ] {
-            quick::tab(ui, quick, &mut self.tab, tab, title);
+            if maker || tab != Tab::Switches {
+                quick::tab(ui, quick, &mut self.tab, tab, title);
+            }
         }
     }
 
@@ -226,7 +238,7 @@ fn party(
         } else {
             "MP "
         };
-        let labels = stat_labels(version);
+        let labels = stat_labels(engine);
         for (&id, actor) in &mut state.actors {
             let frame = egui::Frame::new()
                 .fill(ui.visuals().faint_bg_color)
@@ -265,10 +277,10 @@ fn party(
                     });
                     ui.horizontal_wrapped(|ui| {
                         for (index, label) in labels.iter().enumerate() {
-                            if label.is_empty() {
+                            let value = actor.stats.get_mut(index);
+                            let Some(value) = value.filter(|_| !label.is_empty()) else {
                                 continue;
-                            }
-                            let value = &mut actor.stats[index];
+                            };
                             if !editable_stat(version, index) {
                                 ui.label(format!("{label}{value}"));
                                 continue;
@@ -379,7 +391,9 @@ impl List<'_> {
         }
         let label = format!("{} of {} entries", keys.len(), values.len());
         if let Some(action) = filter.bulk.show(ui, &label, keys.len()) {
-            let rows = keys.iter().map(|id| now(*id, &values[id].value)).collect();
+            let rows = keys.iter().map(|id| (id, &values[id]));
+            let rows = rows.filter(|(_, entry)| !entry.read_only);
+            let rows = rows.map(|(id, entry)| now(*id, &entry.value)).collect();
             filter.bulk.apply(&action, rows, self.held);
         }
         let mut scroll = widgets::list(ui, tab);
@@ -396,7 +410,7 @@ impl List<'_> {
                 let now = now(id, &entry.value);
                 let row = ui.push_id((tab, id), |ui| {
                     theme::row(ui, index, self.held.locks.contains_key(&now.key()), height);
-                    self.row(ui, &entry.name, now, id, stacked)
+                    self.row(ui, &entry.name, now, id, stacked, entry.read_only)
                 });
                 edited = row.inner.or(edited.take());
             }
@@ -411,11 +425,19 @@ impl List<'_> {
         now: Edit,
         id: u32,
         stacked: bool,
+        read_only: bool,
     ) -> Option<Edit> {
         let mut edited = None;
+        let mut value = |list: &mut Self, ui: &mut Ui| {
+            if read_only {
+                quick::fixed(ui, &now);
+            } else {
+                edited = list.value(ui, original, &now, id);
+            }
+        };
         ui.horizontal(|ui| {
             ui.set_height(32.);
-            ui.add_enabled_ui(quick::lockable(&now), |ui| {
+            ui.add_enabled_ui(!read_only && quick::lockable(&now), |ui| {
                 let locks = &mut self.held.locks;
                 lock_button(ui, locks, now.clone(), &mut self.quick.editor);
             });
@@ -430,11 +452,11 @@ impl List<'_> {
             };
             quick::name_label(ui, width.max(48.), &name);
             if !stacked {
-                edited = self.value(ui, original, &now, id);
+                value(self, ui);
             }
         });
         if stacked {
-            ui.horizontal(|ui| edited = self.value(ui, original, &now, id));
+            ui.horizontal(|ui| value(self, ui));
         }
         edited
     }

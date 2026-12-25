@@ -188,7 +188,7 @@ fn searched(engine: EngineKind, key: &LockKey) -> bool {
     }
 }
 
-/// The whole tab for RPG Maker and Ren'Py.
+/// The whole tab for engines whose snapshots hold every value.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
@@ -224,6 +224,7 @@ pub(super) fn show(
         && let Some(action) = bar.bulk.show(ui, &format!("{results} shown"), results)
     {
         let keys = state.scan.previous.keys();
+        let keys = keys.filter(|key| !state.read_only(key));
         let rows = keys.filter_map(|key| state.current(key)).collect();
         bar.bulk.apply(&action, rows, &mut state.held);
     }
@@ -241,13 +242,16 @@ pub(super) fn show(
             let name = quick::describe(state, Some(engine), &key, translator);
             let now = state.current(&key);
             let now = now.as_ref();
+            let fixed = state.read_only(&key);
             let locks = &mut state.held.locks;
             ui.push_id(&key, |ui| {
                 theme::row(ui, index, locks.contains_key(&key), height - 2.);
                 ui.horizontal(|ui| {
                     ui.set_height(32.);
                     if let Some(now) = now {
-                        lock_button(ui, locks, now.clone(), &mut quick.editor);
+                        ui.add_enabled_ui(!fixed, |ui| {
+                            lock_button(ui, locks, now.clone(), &mut quick.editor);
+                        });
                     }
                     quick.star(ui, key.clone());
                     // The previous value has a place of its own.
@@ -255,13 +259,17 @@ pub(super) fn show(
                     let width = ui.available_width() - if stacked { 0. } else { editor };
                     quick::name_label(ui, width.max(60.), &name);
                     if !stacked {
-                        result(ui, quick, session, locks, now, previous, &name, message);
+                        result(
+                            ui, quick, session, locks, now, previous, fixed, &name, message,
+                        );
                     }
                 });
                 if stacked {
                     ui.horizontal(|ui| {
                         ui.set_height(30.);
-                        result(ui, quick, session, locks, now, previous, &name, message);
+                        result(
+                            ui, quick, session, locks, now, previous, fixed, &name, message,
+                        );
                     });
                 }
             });
@@ -278,6 +286,7 @@ fn result(
     locks: &mut Locks,
     now: Option<&Edit>,
     previous: f64,
+    fixed: bool,
     name: &str,
     message: &mut String,
 ) {
@@ -285,7 +294,9 @@ fn result(
         ui.weak("Not in the game right now");
         return;
     };
-    if let Some(edit) = quick.editor.show(ui, now, name) {
+    if fixed {
+        quick::fixed(ui, now);
+    } else if let Some(edit) = quick.editor.show(ui, now, name) {
         *message = submit(session, locks, edit);
     }
     previous_label(

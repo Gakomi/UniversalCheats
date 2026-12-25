@@ -16,21 +16,44 @@ use std::{
     },
 };
 
-pub(super) trait Memory: Sync {
+pub(in crate::bridges) trait Memory: Sync {
     /// Everything the game can write to, in order.
     fn regions(&self) -> io::Result<Vec<Range<u64>>>;
     /// Bytes read from the start of `buffer`.
     fn read(&self, address: u64, buffer: &mut [u8]) -> usize;
+
+    /// Up to eight bytes from each address, if all of them can be read. Asking an
+    /// app for many at once takes as long as asking for one.
+    fn peek(&self, parts: &[(u64, usize)]) -> Vec<Option<[u8; 8]>> {
+        let read = |&(address, size): &(u64, usize)| {
+            let mut bytes = [0; 8];
+            (self.read(address, &mut bytes[..size]) == size).then_some(bytes)
+        };
+        parts.iter().map(read).collect()
+    }
 }
 
 /// The program file of the game, as it is loaded.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Image {
+pub(in crate::bridges) struct Image {
     pub range: Range<u64>,
     /// Another version of the game has another one.
     pub stamp: u32,
     /// Whether pointers have eight bytes.
     pub wide: bool,
+    /// Android can put a mark into the first byte of a pointer. None of its games
+    /// has the objects and maps of Unreal or Microsoft's compiler known here.
+    pub android: bool,
+}
+
+impl Image {
+    fn strip(&self, pointer: u64) -> u64 {
+        if self.android && self.wide {
+            pointer & u64::MAX >> 8
+        } else {
+            pointer
+        }
+    }
 }
 
 /// From the block a pointer leads to, to the next pointer or the value.
@@ -112,6 +135,18 @@ struct View<'a, M> {
     image: &'a Image,
 }
 
+/// What can be seen of the memory that a pointer leads to.
+#[derive(Clone, Copy)]
+struct Object {
+    /// Its functions, counted from the start of the program file.
+    class: Option<u64>,
+    /// If it is an Unreal object.
+    size: Option<u64>,
+    /// Whether it is managed by shared pointers. Nothing comes before that in its
+    /// memory.
+    shared: bool,
+}
+
 /// Links and first content of a node of a `std::map`.
 struct Links {
     left: u64,
@@ -151,6 +186,15 @@ fn number(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(all)
 }
 
+/// Whether an object is followed by how many use and observe it.
+fn few(counts: [u8; 8]) -> bool {
+    let (users, observers) = counts.split_at(4);
+    [users, observers]
+        .map(number)
+        .iter()
+        .all(|n| (1..0x1_0000).contains(n))
+}
+
 /// Unreal's hash of a whole number.
 fn hash(key: u64, width: u8) -> u32 {
     if width == 8 {
@@ -168,7 +212,8 @@ impl<M: Memory> View<'_, M> {
 
     fn pointer(&self, address: u64) -> Option<u64> {
         if self.image.wide {
-            self.bytes(address).map(u64::from_le_bytes)
+            let pointer = self.bytes(address).map(u64::from_le_bytes);
+            pointer.map(|pointer| self.image.strip(pointer))
         } else {
             self.bytes(address).map(|b| u32::from_le_bytes(b).into())
         }
@@ -176,7 +221,10 @@ impl<M: Memory> View<'_, M> {
 
     /// The class of an object, counted from the start of the program file.
     fn class(&self, object: u64) -> Option<u64> {
-        let class = self.pointer(object)?;
+        self.inside(self.pointer(object)?)
+    }
+
+    fn inside(&self, class: u64) -> Option<u64> {
         let step = if self.image.wide { 8 } else { 4 };
         (class.is_multiple_of(step) && self.image.range.contains(&class))
             .then(|| class - self.image.range.start)
@@ -184,7 +232,7 @@ impl<M: Memory> View<'_, M> {
 
     /// The size of an Unreal object, as stated by its class.
     fn object_size(&self, object: u64) -> Option<u64> {
-        if !self.image.wide {
+        if !self.image.wide || self.image.android {
             return None;
         }
         self.class(object)?;
@@ -209,17 +257,44 @@ impl<M: Memory> View<'_, M> {
         })
     }
 
-    /// Whether an object is managed by shared pointers: its functions, users and
-    /// observers. Nothing comes before that in its memory.
-    fn is_shared(&self, object: u64) -> bool {
-        let word = self.word() as u64;
-        let count = |at| self.bytes(at).map(i32::from_le_bytes);
-        let few = |at| count(at).is_some_and(|count| (1..0x1_0000).contains(&count));
-        self.class(object).is_some() && few(object + word) && few(object + word + 4)
+    fn object(&self, at: u64) -> Object {
+        let class = self.class(at);
+        let counts = class.and_then(|_| self.bytes(at + self.word() as u64));
+        Object {
+            class,
+            size: self.object_size(at),
+            shared: counts.is_some_and(few),
+        }
+    }
+
+    /// The same for many at once.
+    fn objects(&self, all: &[u64]) -> HashMap<u64, Object> {
+        let word = self.word();
+        let heads: Vec<_> = all.iter().map(|at| (*at, word)).collect();
+        let heads = self.memory.peek(&heads);
+        let mut objects: HashMap<u64, Object> = all
+            .iter()
+            .zip(heads)
+            .map(|(at, head)| {
+                let object = Object {
+                    class: head.and_then(|b| self.inside(self.image.strip(u64::from_le_bytes(b)))),
+                    size: None,
+                    shared: false,
+                };
+                (*at, object)
+            })
+            .collect();
+        let known = |at: &&u64| objects[at].class.is_some();
+        let known: Vec<u64> = all.iter().filter(known).copied().collect();
+        let counts: Vec<_> = known.iter().map(|at| (at + word as u64, 8)).collect();
+        for (at, counts) in known.iter().zip(self.memory.peek(&counts)) {
+            objects.get_mut(at).unwrap().shared = counts.is_some_and(few);
+        }
+        objects
     }
 
     fn map(&self, at: u64) -> Option<Map> {
-        if !self.image.wide {
+        if !self.image.wide || self.image.android {
             return None;
         }
         let head = self.bytes::<0x50>(at)?;
@@ -389,6 +464,9 @@ impl<M: Memory> View<'_, M> {
 
     /// The end node of the `std::map` to which this node belongs.
     fn end(&self, node: u64) -> Option<u64> {
+        if self.image.android {
+            return None;
+        }
         let (mut below, mut links) = (node, self.links(node)?);
         // The depth of a tree that is balanced as these are.
         for _ in 0..2 * LARGEST_TREE.ilog2() + 2 {
@@ -555,7 +633,7 @@ impl Routes {
 /// Every pointer into `wanted`, which is sorted: its value, and where it is.
 fn pointers(
     memory: &impl Memory,
-    wide: bool,
+    image: &Image,
     regions: &[Range<u64>],
     wanted: &[Range<u64>],
     cancel: &AtomicBool,
@@ -576,6 +654,7 @@ fn pointers(
         return Vec::new();
     };
     let all = first.start..last.end;
+    let wide = image.wide;
     let step = if wide { 8 } else { 4 };
     let chunks: Vec<Range<u64>> = regions
         .iter()
@@ -605,7 +684,7 @@ fn pointers(
                 let start = chunk.start + range.start as u64;
                 for (i, word) in part[range].chunks_exact(step as usize).enumerate() {
                     let value = if wide {
-                        u64::from_le_bytes(word.try_into().unwrap())
+                        image.strip(u64::from_le_bytes(word.try_into().unwrap()))
                     } else {
                         u32::from_le_bytes(word.try_into().unwrap()).into()
                     };
@@ -739,13 +818,27 @@ pub(super) fn find(
             progress.fetch_max(percent as u32, Ordering::Relaxed);
         };
         let regions = memory.regions()?;
-        let hits = pointers(memory, image.wide, &regions, &wanted, cancel, &done);
+        let hits = pointers(memory, image, &regions, &wanted, cancel, &done);
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
         let mut new: HashMap<u64, Node> = HashMap::new();
         let mut maps: HashMap<u64, Option<Map>> = HashMap::new();
-        let mut objects: HashMap<u64, (Option<u64>, Option<u64>)> = HashMap::new();
+        let mut objects = HashMap::new();
+        if image.android {
+            // All that the loop below can ask for.
+            let near = |lead: &Lead| {
+                let at = lead.at;
+                let end = hits.partition_point(|hit| hit.0 <= at);
+                let blocks = hits[..end].chunk_by(|a, b| a.0 == b.0).rev();
+                let blocks = blocks.take(NEAR as usize).map(|same| same[0].0);
+                blocks.take_while(move |block| at - block <= REACH)
+            };
+            let mut blocks: Vec<u64> = front.iter().flat_map(near).collect();
+            blocks.sort_unstable();
+            blocks.dedup();
+            objects = view.objects(&blocks);
+        }
         let mut trees: HashMap<(u64, u64), Lead> = HashMap::new();
         for &Lead {
             at,
@@ -782,9 +875,11 @@ pub(super) fn find(
                     break;
                 }
                 let start = hits.partition_point(|hit| hit.0 < block);
-                let (class, size) = *objects
-                    .entry(block)
-                    .or_insert_with(|| (view.class(block), view.object_size(block)));
+                let Object {
+                    class,
+                    size,
+                    shared,
+                } = *objects.entry(block).or_insert_with(|| view.object(block));
                 // Blocks do not overlap, so none before this one can hold it.
                 if size.is_some_and(|size| offset >= size) {
                     break;
@@ -809,7 +904,7 @@ pub(super) fn find(
                     }
                     break;
                 }
-                let mut certain = size.is_some() || class.is_some() && view.is_shared(block);
+                let mut certain = size.is_some() || shared;
                 for &(_, holder) in &hits[start..end] {
                     if seen.contains(&holder) {
                         continue;

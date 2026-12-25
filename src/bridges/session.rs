@@ -1,5 +1,6 @@
+use super::generic_memory::Role;
 #[cfg(not(target_os = "android"))]
-use super::generic_memory::{Role, Scope};
+use super::generic_memory::Scope;
 use super::{godot, injector, launcher, mailbox, mv_mz, provision, renpy, rgss, unity, unreal};
 use crate::{
     config::SharedSettings,
@@ -74,6 +75,8 @@ impl Edit {
 }
 
 const FREEZE_TICK: Duration = Duration::from_millis(120);
+/// How long an error of the game stays in the status line.
+const ERROR_TIME: Duration = Duration::from_secs(6);
 // Bridges drain a bounded queue once per frame.
 const LOCK_BATCH: usize = 32;
 
@@ -388,6 +391,9 @@ impl Drop for Session {
 pub(super) enum Mode {
     #[cfg(not(target_os = "android"))]
     Memory,
+    /// A game whose bridge only passes its memory on.
+    #[cfg(any(target_os = "android", test))]
+    App,
     Godot,
     Unreal,
     Unity,
@@ -472,6 +478,8 @@ pub(super) fn launch_and_connect(
             Installation::Files(unity::install(game, &path)?)
         }
         Mode::Godot => Installation::Files(godot::install(game, &path)?),
+        #[cfg(any(target_os = "android", test))]
+        Mode::App => return Err(io::Error::other("This game is not started here.")),
         #[cfg(not(target_os = "android"))]
         Mode::Memory => {
             #[cfg(target_os = "linux")]
@@ -721,7 +729,12 @@ pub(super) fn listen(
             runtime.block_on(async {
                 tokio::select! {
                     _ = stopped => Ok("Disconnected. The game can keep running.".into()),
-                    result = serve(listener, token, state, tx, mode, settings) => result,
+                    result = async {
+                        if mode == Mode::App {
+                            return serve_app(listener, token, state, tx).await;
+                        }
+                        serve(listener, token, state, tx, mode, settings).await
+                    } => result,
                 }
             })
         })?;
@@ -770,21 +783,15 @@ async fn serve_memory(
             Ok(Some(process)) => {
                 let start = Instant::now();
                 memory_exchange(process, state, status, token, role).await;
-                // Addresses, pins and locks must never migrate to a successor.
                 if role != Role::Wolf {
-                    let mut state = state.lock().unwrap();
-                    let held = std::mem::take(&mut state.held);
-                    *state = GameState::default();
-                    state.held.speed = held.speed;
-                    // These are found by their path instead.
-                    state.held.followed = held.followed;
+                    forget_addresses(state);
                 }
                 // One that ends right away was a launcher or is starting again.
                 // Then the monitor decides, which waits longer.
                 let over = match role {
                     Role::Wolf => start.elapsed() >= Duration::from_secs(5),
-                    Role::Generic => true,
                     Role::Beside => false,
+                    _ => true,
                 };
                 ended = over.then(Instant::now);
             }
@@ -798,6 +805,68 @@ async fn serve_memory(
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Addresses, pins and locks must never migrate to a successor of the game.
+fn forget_addresses(state: &SharedState) {
+    let mut state = state.lock().unwrap();
+    let held = std::mem::take(&mut state.held);
+    *state = GameState::default();
+    state.held.speed = held.speed;
+    // These are found by their path instead.
+    state.held.followed = held.followed;
+}
+
+/// Works on the memory of an app until it closes, again and again.
+#[cfg(any(target_os = "android", test))]
+async fn serve_app(
+    listener: TcpListener,
+    token: String,
+    state: SharedState,
+    status: watch::Sender<Status>,
+) -> io::Result<String> {
+    use super::generic_memory::{remote::Remote, run};
+    use tokio_util::codec::{Framed, LinesCodec};
+    /// Ends a read which waits for a game that Android has stopped.
+    struct HangUp(std::net::TcpStream);
+    impl Drop for HangUp {
+        fn drop(&mut self) {
+            let _ = self.0.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let stream = stream.into_std()?;
+        stream.set_nonblocking(false)?;
+        let _hang_up = HangUp(stream.try_clone()?);
+        let (session, side) = tokio::io::duplex(1024 * 1024);
+        let (greeted, ready) = oneshot::channel();
+        let token = token.clone();
+        thread::Builder::new()
+            .name("game-memory".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match (Remote::greet(stream, &token), runtime) {
+                    (Ok(game), Ok(runtime)) => {
+                        let _ = greeted.send(());
+                        runtime.block_on(run(game, side, "", Role::App));
+                    }
+                    (Err(e), _) | (_, Err(e)) => eprintln!("Game refused: {e}"),
+                }
+            })?;
+        if ready.await.is_ok() {
+            exchange(
+                Framed::new(session, LinesCodec::new()),
+                &state,
+                &status,
+                None,
+            )
+            .await;
+            forget_addresses(&state);
+        }
     }
 }
 
@@ -895,9 +964,14 @@ async fn exchange<S, E>(
     let mut hotkey = crate::config::ToggleKey::default();
     let mut tick = tokio::time::interval(FREEZE_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut error: Option<tokio::time::Instant> = None;
     'session: loop {
         tokio::select! {
             _ = tick.tick() => {
+                if live && error.is_some_and(|at| at.elapsed() > ERROR_TIME) {
+                    error = None;
+                    status.send_modify(|s| s.text = LIVE.into());
+                }
                 let mut frames = if live { freeze.commands(state) } else { Vec::new() };
                 if let Some(settings) = settings {
                     let key = settings.lock().unwrap().toggle_key;
@@ -948,6 +1022,7 @@ async fn exchange<S, E>(
                             status.send_modify(|s| { s.text = "Waiting for game data…".into(); s.edits = None; });
                         }
                         Ok(Incoming { kind: Kind::Error, message: Some(message), .. }) => {
+                            error = Some(tokio::time::Instant::now());
                             status.send_modify(|s| s.text = format!("Game: {message}"));
                         }
                         Ok(_) => status.send_modify(|s| s.text = "Incomplete bridge message".into()),

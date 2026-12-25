@@ -1,3 +1,4 @@
+use super::mapping;
 use std::{
     fs, io,
     ops::Range,
@@ -256,6 +257,7 @@ impl Process {
             range,
             stamp: self.header.stamp,
             wide: self.header.wide,
+            android: false,
         })
     }
 
@@ -426,16 +428,6 @@ impl Windows {
         }
         Some(false)
     }
-}
-
-/// Addresses, access and file of one mapping.
-fn mapping(line: &str) -> Option<(Range<u64>, &str, &str)> {
-    let mut fields = line.splitn(6, ' ');
-    let (start, end) = fields.next()?.split_once('-')?;
-    let access = fields.next()?;
-    let path = fields.nth(3).unwrap_or_default().trim();
-    let range = u64::from_str_radix(start, 16).ok()?..u64::from_str_radix(end, 16).ok()?;
-    Some((range, access, path))
 }
 
 fn is_file(path: &str, exe: &str) -> bool {

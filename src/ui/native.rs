@@ -461,7 +461,10 @@ impl Native {
             executable: None,
             engine,
             has_anticheat: false,
-            scripts: Scripts::Unavailable,
+            scripts: match engine {
+                EngineKind::Cocos => Scripts::Memory,
+                _ => Scripts::Unavailable,
+            },
         };
         let handoff = format!(
             "Starting {}. Return to UniversalCheats to change values.",
@@ -761,7 +764,7 @@ impl Native {
                 banner(
                     ui,
                     &format!(
-                        "{} cannot be patched on Android. Supported: RPG Maker MV/MZ, Ren'Py, Unity and Godot 3/4.",
+                        "{} cannot be patched on Android. Supported: RPG Maker MV/MZ, Ren'Py, Unity, Godot 3/4 and Cocos2d-x.",
                         kind.label()
                     ),
                 );

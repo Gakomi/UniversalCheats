@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.5
+# UniversalCheats · v0.4.6
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -546,7 +546,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   Everything needed to continue or go back must be on disk before uninstalling.
 - `bridges/native.rs` adds the bridge per engine: a plugin entry and CSP
   exception for MV/MZ, a generated `.rpyc` for Ren'Py, `override.cfg` for
-  Godot and native libraries for Unity. An installed copy cannot change, so its token is fixed and its bridge
+  Godot and native libraries for Unity and Cocos2d-x. An installed copy cannot change, so its token is fixed and its bridge
   keeps reconnecting. `session::listen` accepts it without touching game files.
 - `android/unity_bridge_native/` is the C++ bridge for Unity on Android. Read its
   README before changing it: it lists the traps of IL2CPP and Mono.
@@ -558,6 +558,23 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `il2cpp_runtime_invoke` if no frame arrives there (Unity 7 beta). It speaks
   the protocol of the C# plugin with the same row IDs and paths. Keep both in
   step. `speed_available` is false if the game was built without `timeScale`.
+- `android/cocos_bridge_native/` is the bridge for Cocos2d-x, whose games are
+  compiled. Its README has the protocol, the layout of Chrono Trigger and how to
+  check another version of it. It shares the forwarder, connection (`trainer.cpp`)
+  and JSON with the Unity one, so build and test both after a change there.
+- Any Cocos2d-x game (`EngineKind::Cocos`, `Mode::App`): `memory.cpp` only copies
+  memory, after both sides have proved that they know the token. The desktop
+  engine in `generic_memory.rs` does everything else, with `remote.rs` as its
+  `Access`. Keep it that way: a change in the library needs a new patch, which
+  deletes the saves. `clock.c` in the starter changes the time that the game sees.
+  `apk_inspector.rs` finds the engine by the functions in a library (`COCOS`), as
+  it can have any name.
+- Chrono Trigger 2.1.5 is recognized by its build ID, in the patcher and in the
+  bridge. `chrono_trigger.cpp` holds all that is known about the game,
+  `bridge.cpp` and `cocos.cpp` nothing of it. It sends RPG Maker snapshots (`EngineKind::ChronoTrigger`, tabs of
+  `rpgmaker.rs`) with nine stats. Entries with `read_only` get no editor or lock.
+  Verified with the real game on a phone. Any other real Cocos2d-x game, and 32-bit
+  ones, have not been tried yet.
 - Floating Overlay Bubble ("Display over other apps", `SYSTEM_ALERT_WINDOW`):
   `OverlayBubbleService.java` owns two `TYPE_APPLICATION_OVERLAY` windows, the
   56dp bubble and the panel. `src/android/bubble.rs` draws the panel on its own
@@ -625,6 +642,14 @@ RENPY_SDK=/path/to/renpy-sdk cargo test --locked --lib renpy_ -- --ignored --tes
 APKSIGNER=/path/to/apksigner UNIVERSALCHEATS_APK=/path/to/game.apk cargo test --locked --lib official_tool -- --ignored
 # Native Unity bridge with mock IL2CPP and Mono, 64 and 32 bits (about 5 minutes):
 tests/unity_native/run.sh
+# Native Cocos2d-x bridge with stand-ins for Chrono Trigger and any other game
+# (a minute), the same on a connected phone, with the real library of Chrono
+# Trigger if given, and as an app that is patched, installed and removed again.
+# An installed game is not touched:
+tests/cocos_native/run.sh
+tests/cocos_native/run.sh device [/path/to/libchrono.so]
+tests/cocos_native/run.sh app
+CHRONO_APKS=/path/to/folder cargo test --locked --lib chrono_trigger_starts -- --ignored
 # Optional real Unity APK on a connected device or emulator. Patches, installs and
 # drives a copy, then removes it. The game must not be installed:
 UNIVERSALCHEATS_APK=/path/to/unity.apk cargo test --locked --lib patched_unity_app -- --ignored --nocapture

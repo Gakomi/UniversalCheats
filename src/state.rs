@@ -314,13 +314,17 @@ pub struct Actor {
     pub hp: u32,
     pub mp: u32,
     pub exp: u64,
-    pub stats: [i64; 8],
+    /// What each one means depends on the engine.
+    pub stats: Vec<i64>,
 }
 
 #[derive(Deserialize, Serialize)]
 pub struct Named<T> {
     pub name: String,
     pub value: T,
+    /// Shown, but the bridge refuses to change it.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// A Unity, Unreal or Godot value that the game finds by its path, so that it
@@ -461,14 +465,22 @@ impl GameState {
         })
     }
 
+    pub fn read_only(&self, key: &LockKey) -> bool {
+        match key {
+            LockKey::Item(id) => self.items.get(id).is_some_and(|v| v.read_only),
+            LockKey::Variable(id) => self.variables.get(id).is_some_and(|v| v.read_only),
+            _ => false,
+        }
+    }
+
     /// Every value of an RPG Maker or Ren'Py game.
     fn keys(&self) -> impl Iterator<Item = LockKey> {
         use ActorField::{Exp, Hp, Level, Mp};
         [LockKey::Gold]
             .into_iter()
-            .chain(self.actors.keys().flat_map(|&id| {
+            .chain(self.actors.iter().flat_map(|(&id, actor)| {
                 let fields = [Level, Hp, Mp, Exp].map(|field| LockKey::Actor(id, field));
-                let stats = (0..8).map(move |index| LockKey::Stat(id, index));
+                let stats = (0..actor.stats.len()).map(move |index| LockKey::Stat(id, index));
                 fields.into_iter().chain(stats)
             }))
             .chain(self.items.keys().copied().map(LockKey::Item))
@@ -638,6 +650,7 @@ fn scans_narrow_down_by_change() {
         Named {
             name: String::new(),
             value,
+            read_only: false,
         }
     }
     let mut state = GameState {

@@ -127,6 +127,7 @@ impl Process {
             range: base..base + super::Header::size(read, base)?,
             stamp: self.header.stamp,
             wide: self.header.wide,
+            android: false,
         })
     }
 

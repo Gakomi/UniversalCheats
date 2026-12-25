@@ -17,12 +17,12 @@ type Result<T> = std::result::Result<T, String>;
 const MANIFEST: &str = "AndroidManifest.xml";
 const RENPY: &str = "x-00_universal_cheats_bridge.rpyc";
 const LIMIT: u64 = 16 * 1024 * 1024;
-/// Unity's own starter library, after ours has taken its place.
+/// The game's own starter library, after ours has taken its place.
 const STARTER: &str = "libuniversalcheats_main.so";
 /// The session token is written over this text in the library.
 const PLACEHOLDER: &[u8] = b"/@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@";
 /// ABI, bridge and starter. Unity games with Mono are always 32-bit.
-const UNITY: [(&str, &[u8], &[u8]); 2] = [
+const UNITY: [Native; 2] = [
     (
         "arm64-v8a",
         include_bytes!(concat!(env!("OUT_DIR"), "/unity-arm64-v8a.so")),
@@ -34,6 +34,21 @@ const UNITY: [(&str, &[u8], &[u8]); 2] = [
         include_bytes!(concat!(env!("OUT_DIR"), "/unity-main-armeabi-v7a.so")),
     ),
 ];
+const COCOS: [Native; 2] = [
+    (
+        "arm64-v8a",
+        include_bytes!(concat!(env!("OUT_DIR"), "/cocos-arm64-v8a.so")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/cocos-main-arm64-v8a.so")),
+    ),
+    (
+        "armeabi-v7a",
+        include_bytes!(concat!(env!("OUT_DIR"), "/cocos-armeabi-v7a.so")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/cocos-main-armeabi-v7a.so")),
+    ),
+];
+/// Cocos2d-x games are one library, which contains V8 if they use JavaScript.
+const LARGEST_LIBRARY: u64 = 256 * 1024 * 1024;
+type Native = (&'static str, &'static [u8], &'static [u8]);
 /// Android 17 asks apps that target it for the second one.
 const PERMISSIONS: [&str; 2] = [
     "android.permission.INTERNET",
@@ -132,18 +147,26 @@ pub fn changes(paths: &[PathBuf], token: &str) -> Result<Changes> {
                 ),
             ]);
         }
-        EngineKind::Unity(_) => {
+        EngineKind::Unity(_) | EngineKind::Cocos | EngineKind::ChronoTrigger => {
+            let (library, builds, limit) = match engine {
+                EngineKind::Unity(_) => ("libuniversalcheats_unity.so", UNITY, LIMIT),
+                _ => ("libuniversalcheats_cocos.so", COCOS, LARGEST_LIBRARY),
+            };
             for (i, abi, starts) in &report.starters {
-                let Some((_, bridge, starter)) = UNITY.iter().find(|(name, ..)| name == abi) else {
+                // The name of the oldest type. Every device can do more by now.
+                let build = if abi == "armeabi" { "armeabi-v7a" } else { abi };
+                let Some((_, bridge, starter)) = builds.iter().find(|(name, ..)| *name == build)
+                else {
                     // For devices that the trainer does not run on.
                     continue;
                 };
                 let mut zip = inspector::open(&paths[*i])?;
-                let original = inspector::read(&mut zip, &format!("lib/{abi}/{starts}"), LIMIT)?;
-                files[*i].extend(unity(abi, bridge, (starts, starter), original, token)?);
+                let original = inspector::read(&mut zip, &format!("lib/{abi}/{starts}"), limit)?;
+                let bridge = (library, *bridge);
+                files[*i].extend(insert(abi, bridge, (starts, starter), original, token)?);
             }
             if files.iter().flatten().all(|(name, _)| name == MANIFEST) {
-                return Err("This Unity game has no version for ARM devices.".into());
+                return Err("This game has no version for ARM devices.".into());
             }
         }
         _ => return Err("This engine cannot be patched on Android.".into()),
@@ -153,9 +176,9 @@ pub fn changes(paths: &[PathBuf], token: &str) -> Result<Changes> {
 
 /// Puts the bridge beside the game's libraries. A small library takes the name
 /// of the one that starts the game, and loads the original one and the bridge.
-fn unity(
+fn insert(
     abi: &str,
-    bridge: &[u8],
+    (library, bridge): (&str, &[u8]),
     (starts, starter): (&str, &[u8]),
     original: Vec<u8>,
     token: &str,
@@ -164,7 +187,7 @@ fn unity(
         .windows(PLACEHOLDER.len())
         .position(|window| window == PLACEHOLDER)
         .filter(|_| !starter.is_empty())
-        .ok_or("This build does not contain the Unity bridge.")?;
+        .ok_or("This build does not contain the bridge for this engine.")?;
     if token.len() != PLACEHOLDER.len() {
         return Err("Unexpected session token.".into());
     }
@@ -172,7 +195,7 @@ fn unity(
     bridge[at..at + token.len()].copy_from_slice(token.as_bytes());
     let name = |library: &str| format!("lib/{abi}/{library}");
     Ok(vec![
-        (name("libuniversalcheats_unity.so"), bridge),
+        (name(library), bridge),
         (name(STARTER), original),
         (name(starts), starter.to_vec()),
     ])
@@ -357,7 +380,11 @@ pub fn connect(
     let mode = match engine {
         EngineKind::RpgMaker(_) => session::Mode::Plugins,
         // The same line protocol, without ending at the first disconnect.
-        EngineKind::RenPy | EngineKind::Godot { .. } | EngineKind::Unity(_) => session::Mode::Godot,
+        EngineKind::RenPy
+        | EngineKind::Godot { .. }
+        | EngineKind::Unity(_)
+        | EngineKind::ChronoTrigger => session::Mode::Godot,
+        EngineKind::Cocos => session::Mode::App,
         _ => return Err(io::Error::other("No Android bridge for this engine.")),
     };
     session::listen(mode, token, state, settings)
@@ -473,9 +500,9 @@ mod tests {
         let token = token().unwrap();
         let bridge = [b"code\0", PLACEHOLDER, b"\0more"].concat();
         let original = b"original".to_vec();
-        let files = unity(
+        let files = insert(
             "arm64-v8a",
-            &bridge,
+            ("libbridge.so", &bridge),
             ("libmain.so", b"starter"),
             original,
             &token,
@@ -483,13 +510,19 @@ mod tests {
         .unwrap();
         let bridge = format!("code\0{token}\0more");
         for (name, data) in [
-            ("libuniversalcheats_unity.so", bridge.as_str()),
+            ("libbridge.so", bridge.as_str()),
             ("libuniversalcheats_main.so", "original"),
             ("libmain.so", "starter"),
         ] {
             assert_eq!(text(&files, &format!("lib/arm64-v8a/{name}")), data);
         }
-        let empty = unity("arm64-v8a", b"", ("libmain.so", b""), Vec::new(), &token);
+        let empty = insert(
+            "arm64-v8a",
+            ("libbridge.so", b""),
+            ("libmain.so", b""),
+            Vec::new(),
+            &token,
+        );
         assert!(empty.unwrap_err().contains("does not contain"));
         let game = |abi: &str| {
             let library = |name: &str| format!("lib/{abi}/{name}");
@@ -503,6 +536,58 @@ mod tests {
         if !UNITY[0].1.is_empty() {
             let (_, files) = game("arm64-v8a").unwrap();
             assert_eq!(files.len(), 4);
+        }
+    }
+
+    /// The game itself, as APKs of the supported version.
+    #[test]
+    #[ignore = "requires CHRONO_APKS pointing to a folder with the APKs of Chrono Trigger"]
+    fn chrono_trigger_starts_through_the_bridge() {
+        let folder = std::env::var_os("CHRONO_APKS").unwrap();
+        let files = std::fs::read_dir(folder).unwrap();
+        let mut paths: Vec<_> = files.map(|f| f.unwrap().path()).collect();
+        paths.retain(|path| path.extension().is_some_and(|e| e == "apk"));
+        let token = token().unwrap();
+        let changes = changes(&paths, &token).unwrap();
+        assert_eq!(changes.package, "com.square_enix.android_googleplay.chrono");
+        let mut names: Vec<_> = changes.files.iter().flatten().collect();
+        names.retain(|(name, _)| name != MANIFEST);
+        names.sort();
+        let sizes: Vec<_> = names.iter().map(|(n, d)| (n.as_str(), d.len())).collect();
+        assert_eq!(
+            sizes,
+            [
+                ("lib/arm64-v8a/libchrono.so", COCOS[0].2.len()),
+                (
+                    "lib/arm64-v8a/libuniversalcheats_cocos.so",
+                    COCOS[0].1.len()
+                ),
+                ("lib/arm64-v8a/libuniversalcheats_main.so", 12_480_824),
+            ]
+        );
+    }
+
+    /// Leaves an app from tests/cocos_native ready to be installed.
+    #[test]
+    #[ignore = "started by tests/cocos_native/run.sh"]
+    fn an_app_is_patched() {
+        use crate::{
+            android_native::patch::tests::sign_with_openssl, bridges::generic_memory::remote,
+        };
+        let folder = PathBuf::from(std::env::var_os("APP_APKS").unwrap());
+        for apks in [
+            &["parts/split.apk", "parts/base.apk"][..],
+            &["single/cocos-test.apk"],
+        ] {
+            let paths: Vec<_> = apks.iter().map(|name| folder.join(name)).collect();
+            let changes = changes(&paths, remote::tests::TOKEN).unwrap();
+            let kind = inspector::inspect(&paths).unwrap().kind;
+            assert_eq!(kind, inspector::Kind::Supported(EngineKind::Cocos));
+            let keys = tempfile::tempdir().unwrap();
+            for ((name, path), files) in apks.iter().zip(&paths).zip(&changes.files) {
+                let target = folder.join("patched").join(name);
+                sign_with_openssl(keys.path(), path, &target, files);
+            }
         }
     }
 

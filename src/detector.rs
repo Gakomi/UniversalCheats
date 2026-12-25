@@ -34,6 +34,11 @@ pub enum EngineKind {
     },
     WolfRpg,
     GenericMemory,
+    /// Any Cocos2d-x or Cocos Creator game, on Android only. It is compiled, so
+    /// its memory is searched.
+    Cocos,
+    /// The one Cocos2d-x game whose values are known by name.
+    ChronoTrigger,
 }
 
 impl EngineKind {
@@ -47,6 +52,8 @@ impl EngineKind {
             Self::RenPy => "Ren'Py",
             Self::WolfRpg => "WOLF RPG Editor",
             Self::GenericMemory => "Generic / Memory Trainer",
+            Self::Cocos => "Cocos2d-x",
+            Self::ChronoTrigger => "Cocos2d-x (Chrono Trigger)",
             Self::Unity(UnityBackend::Mono) => "Unity Mono",
             Self::Unity(UnityBackend::Il2Cpp) => "Unity IL2CPP",
             Self::Unity(UnityBackend::Unknown) => "Unity (unknown backend)",
@@ -82,6 +89,8 @@ impl EngineKind {
             Self::Godot { .. } => "Godot",
             Self::WolfRpg => "WOLF RPG",
             Self::GenericMemory => "Generic Memory",
+            Self::Cocos => "Cocos2d-x",
+            Self::ChronoTrigger => "Chrono Trigger",
         }
     }
 
