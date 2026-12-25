@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.8
+# UniversalCheats · v0.4.9
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -544,16 +544,31 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - **Above a game on X11 and XWayland** (`above.rs`): a game may minimize itself as soon
   as any window takes the focus. Unity does so in borderless mode as well, if the
   developer turned "Visible In Background" off (Fallen, Unity 6). So the window opens
-  with `override_redirect` above the active window, is never activated, and gets the
-  keys through `XGrabKeyboard` on the connection of winit. A click only reaches the
-  game outside of the window. It closes when another window becomes active.
+  inside of a frame with `override_redirect` above the active window, is never
+  activated, and gets the keys through `XGrabKeyboard` on the connection of winit. A
+  click only reaches the game outside of the window. It closes when another window
+  becomes active.
+  - The window itself must never have `override_redirect`, not even for a message. KWin
+    (6.8) then selects `StructureNotify` on it and keeps that for the life of the window,
+    so it later hears twice of every unmap. It expects one notice when it minimizes a
+    window and takes the second for a withdrawal: up to v0.4.8, a trainer that was
+    minimized after a game with the overlay vanished from the taskbar and Alt+Tab.
+  - Only a game hides the window. When it ends, the window becomes a normal one again and
+    nothing but the user hides or closes it. **Overlay Mode** without a game is a normal
+    window on top, so it stays in Alt+Tab.
+  - `_NET_ACTIVE_WINDOW` names one placeholder of KWin while any Wayland window is active.
+    Keep it: the overlay opens above games of Wine's Wayland driver that way, and gets
+    clicks and keys. It cannot tell two such windows apart, so it stays open if the user
+    goes from the game to another Wayland window.
   - Opened by a controller, the window takes the focus after all, as the game reads the
     buttons too and would act on them otherwise. If the game minimizes itself, it
     comes back and the trainer opens again above it without the focus.
-  - A game that is not active, has no X11 window (Wine's Wayland driver) or runs in
-    Gamescope gets the normal window. So does Windows, where it takes the focus.
+  - A game that is not active or runs in Gamescope gets the normal window. So does
+    Windows, where it takes the focus.
   - Check changes with a real game in a hidden `kwin_wayland --virtual --xwayland`:
-    `_NET_ACTIVE_WINDOW`, `WM_STATE` and the input focus must stay the same.
+    `_NET_ACTIVE_WINDOW`, `WM_STATE` and the input focus must stay the same. Then
+    minimize and restore the trainer after the game. In that session, also run
+    `cargo test --locked --lib above:: -- --ignored`.
 - Steam Deck Gaming Mode (`GAMESCOPE` in `lib.rs`): Steam's UI names the app to
   show, and covers the screen when that app has no window. Gamescope shows the
   most recently mapped window with that app's `STEAM_GAME` ID. It ignores

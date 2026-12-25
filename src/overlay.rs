@@ -782,9 +782,11 @@ impl Overlay {
     /// Opens the window above the game, which keeps the focus.
     #[cfg(target_os = "linux")]
     fn open_above(&mut self, ctx: &egui::Context) -> bool {
-        // A game with the focus follows the controller as well. So do this only
-        // to one which would disappear otherwise.
-        if !self.active || self.by_pad && !self.minimizes {
+        // Without a game there is nothing to keep the focus in, and the window
+        // would be missing in Alt+Tab. A game with the focus follows the
+        // controller as well, so then only do this to one which would disappear
+        // otherwise.
+        if !self.active || self.manual || self.by_pad && !self.minimizes {
             return false;
         }
         if !self.above.as_mut().is_some_and(|above| above.open()) {
@@ -875,9 +877,14 @@ impl Overlay {
                     ctx.send_viewport_cmd(Cmd::Visible(false));
                 }
                 if visible {
-                    self.behind = above.active().map(|game| (game, Instant::now()));
-                } else if let Some((game, _)) = behind {
-                    above.restore(game);
+                    // Once the game has ended, its window is not to come back.
+                    let game = above.active().filter(|_| self.active && !self.manual);
+                    self.behind = game.map(|game| (game, Instant::now()));
+                } else {
+                    above.withdraw();
+                    if let Some((game, _)) = behind {
+                        above.restore(game);
+                    }
                 }
             }
         }
@@ -978,7 +985,9 @@ impl Overlay {
                 self.visible(ctx, self.hidden);
             }
         }
-        if self.hidden && !self.manual && !self.can_hide() {
+        // A controller could still open it, but nobody expects a hidden window
+        // without a game.
+        if self.hidden && !self.manual && !(self.active && self.can_hide()) {
             self.visible(ctx, true);
         }
         if let Some(kb) = &self.keyboard {
@@ -1262,6 +1271,79 @@ fn window_handoff_and_restore() {
     assert!(commands.contains(&Cmd::Visible(true)));
     assert!(commands.contains(&Cmd::Focus));
     assert!(commands.contains(&Cmd::CursorVisible(true)));
+}
+
+/// Everything but the overlay's own steps: what the window is asked to do in
+/// one frame.
+#[cfg(test)]
+fn frame(overlay: &mut Overlay, connected: bool, toggled: bool) -> Vec<Cmd> {
+    let ctx = egui::Context::default();
+    let mut output = ctx.run(Default::default(), |ctx| {
+        overlay.update(ctx, connected, toggled);
+    });
+    let root = output.viewport_output.remove(&egui::ViewportId::ROOT);
+    root.unwrap().commands
+}
+
+/// The last wish about the window, if there is one.
+#[cfg(test)]
+fn shown(commands: &[Cmd]) -> Option<bool> {
+    commands.iter().rev().find_map(|command| match command {
+        Cmd::Visible(visible) => Some(*visible),
+        _ => None,
+    })
+}
+
+#[test]
+fn the_window_survives_every_end_of_a_game() {
+    let mut overlay = Overlay::new(false, SharedSettings::default());
+    frame(&mut overlay, false, false);
+    // Hidden or open, once and again.
+    for hidden in [true, false, true, true, false] {
+        frame(&mut overlay, true, false);
+        assert!(overlay.active);
+        overlay.hidden = hidden;
+        let commands = frame(&mut overlay, false, false);
+        assert_eq!(shown(&commands), Some(true));
+        assert!(commands.contains(&Cmd::Minimized(false)));
+        assert!(commands.contains(&Cmd::Decorations(true)));
+        assert!(commands.contains(&Cmd::WindowLevel(WindowLevel::Normal)));
+        // The end of a game is no reason to quit.
+        assert!(!commands.contains(&Cmd::Close));
+        assert!(!overlay.active && !overlay.hidden && !overlay.is_overlay());
+        // Reported late or twice, it changes nothing any more.
+        for toggled in [false, true, true, false] {
+            let commands = frame(&mut overlay, false, toggled);
+            assert_eq!(shown(&commands), None);
+            assert!(!commands.contains(&Cmd::Close) && !overlay.hidden);
+        }
+    }
+}
+
+#[test]
+fn nothing_hides_the_window_without_a_game() {
+    let mut overlay = Overlay::new(false, SharedSettings::default());
+    frame(&mut overlay, false, false);
+    // The shortcut is one for the overlay only.
+    overlay.toggle = true;
+    assert_eq!(shown(&frame(&mut overlay, false, false)), None);
+    assert!(!overlay.hidden);
+    // Left over from a game that has just ended.
+    overlay.hide_next = true;
+    assert_eq!(shown(&frame(&mut overlay, false, false)), Some(true));
+    overlay.hidden = true;
+    assert_eq!(shown(&frame(&mut overlay, false, false)), Some(true));
+    assert!(!overlay.hidden);
+    // The overlay the user opened without a game stays theirs, and a game that
+    // comes and goes ends it.
+    let ctx = egui::Context::default();
+    let _ = ctx.run(Default::default(), |ctx| overlay.toggle_overlay_mode(ctx));
+    assert!(overlay.manual && overlay.is_overlay());
+    assert_eq!(shown(&frame(&mut overlay, false, false)), None);
+    frame(&mut overlay, true, false);
+    assert!(overlay.active && !overlay.manual);
+    assert_eq!(shown(&frame(&mut overlay, false, false)), Some(true));
+    assert!(!overlay.is_overlay() && !overlay.hidden);
 }
 
 #[test]

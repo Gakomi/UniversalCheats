@@ -2,19 +2,27 @@
 //!
 //! Many games minimize themselves when another window gets the focus, Unity ones
 //! even in borderless mode ("Visible In Background" is off). So above a game of
-//! X11 or XWayland, the window opens with `override_redirect`: the window manager
-//! shows it above everything and never activates it, like a menu. Such a window
-//! gets clicks but no keys. A keyboard grab brings those while the trainer is
-//! open, and ends with it. Programs see a grab as such (`NotifyGrab`) and not as
-//! a loss of the focus. Wine also stops holding the pointer until it ends.
+//! X11 or XWayland, the window opens inside of a frame with `override_redirect`:
+//! the window manager shows it above everything and never activates it, like a
+//! menu. Such a window gets clicks but no keys. A keyboard grab brings those while
+//! the trainer is open, and ends with it. Programs see a grab as such
+//! (`NotifyGrab`) and not as a loss of the focus. Wine also stops holding the
+//! pointer until it ends.
+//!
+//! The window of the trainer must never have `override_redirect` itself. KWin
+//! listens to such a window directly, and does so for as long as it exists. Once
+//! it is a normal one again, KWin hears twice that it hid the window, takes the
+//! second time for a wish of the program and lets go of it: minimized after a
+//! game, the trainer was gone from the taskbar and Alt+Tab, but still running.
 //!
 //! A second, passive state is a small window with an empty input shape, for
 //! values and messages the player looks at while the game gets every key and
 //! click. Notification windows cannot do this: KWin shows them below a game in
 //! full screen, and gives the focus to most other types.
 //!
-//! Games that draw through Wayland are not known to X11, and Gamescope arranges
-//! windows itself. Both get the normal window.
+//! X11 does not know games that draw through Wayland. This works above them as
+//! long as the window manager names something in their place, as KWin does.
+//! Gamescope arranges windows itself and gets the normal window.
 use std::time::{Duration, Instant};
 use winit::raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
@@ -27,14 +35,17 @@ use x11rb::{
         randr::ConnectionExt as _,
         shape::{ConnectionExt as _, SK, SO},
         xproto::{
-            Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ClipOrdering,
-            ConfigureWindowAux, ConnectionExt as _, EventMask, MapState, StackMode,
+            Atom, AtomEnum, ClientMessageEvent, ClipOrdering, ConfigureWindowAux,
+            ConnectionExt as _, CreateWindowAux, EventMask, MapState, StackMode,
+            UNMAP_NOTIFY_EVENT, UnmapNotifyEvent, WindowClass,
         },
     },
     rust_connection::RustConnection,
 };
 
-/// `WM_STATE` of a minimized window.
+/// `WM_STATE` of a window that the window manager has let go of, and of a
+/// minimized one.
+const WITHDRAWN: u32 = 0;
 const ICONIC: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,6 +116,8 @@ pub struct Above {
     x: RustConnection,
     root: u32,
     window: u32,
+    /// Holds the window above a game. The window manager never takes it over.
+    frame: u32,
     active: Atom,
     work: Atom,
     state: Atom,
@@ -125,6 +138,10 @@ impl Above {
         let RawDisplayHandle::Xlib(display) = handles.display_handle().ok()?.as_raw() else {
             return None;
         };
+        Self::of(window.window as u32, display.display?.as_ptr().cast())
+    }
+
+    fn of(window: u32, display: *mut xlib::Display) -> Option<Self> {
         let (x, screen) = x11rb::connect(None).ok()?;
         let root = x.setup().roots.get(screen)?.root;
         let atom = |name: &str| {
@@ -136,14 +153,41 @@ impl Above {
                     .atom,
             )
         };
+        // Of the same kind, or the window could not be translucent in there.
+        let kind = x.get_window_attributes(window).ok()?.reply().ok()?;
+        let depth = x.get_geometry(window).ok()?.reply().ok()?.depth;
+        let frame = x.generate_id().ok()?;
+        let looks = CreateWindowAux::new()
+            .background_pixel(0)
+            .border_pixel(0)
+            .colormap(kind.colormap)
+            .override_redirect(1);
+        let class = WindowClass::INPUT_OUTPUT;
+        x.create_window(
+            depth,
+            frame,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            class,
+            kind.visual,
+            &looks,
+        )
+        .ok()?
+        .check()
+        .ok()?;
         Some(Self {
             root,
-            window: window.window as u32,
+            window,
+            frame,
             active: atom("_NET_ACTIVE_WINDOW")?,
             work: atom("_NET_WORKAREA")?,
             state: atom("WM_STATE")?,
             xlib: xlib::Xlib::open().ok()?,
-            display: display.display?.as_ptr().cast(),
+            display,
             x,
             mode: Mode::Closed,
             game: None,
@@ -161,7 +205,9 @@ impl Above {
             .unwrap_or_default()
     }
 
-    /// The window of another program that is active, if it belongs to X11.
+    /// The window of another program that is active, if it belongs to X11. For
+    /// all others, KWin names one window of its own. It will do as well, and is
+    /// how the trainer opens above a game that draws through Wayland.
     pub fn active(&self) -> Option<u32> {
         let active = self.numbers(self.root, self.active).first().copied();
         active.filter(|window| *window != 0 && *window != self.window)
@@ -178,9 +224,7 @@ impl Above {
         }
         // 2 is for tools which act for the user, so it is not refused.
         let message = ClientMessageEvent::new(32, window, self.active, [2, 0, 0, 0, 0]);
-        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
-        let _ = self.x.send_event(false, self.root, mask, message);
-        let _ = self.x.flush();
+        self.tell(message);
     }
 
     fn area(&self, window: u32) -> Option<Area> {
@@ -212,7 +256,22 @@ impl Above {
         screens
     }
 
-    /// The window manager has let go of our window, so it may change its kind.
+    /// To be called when the window is hidden. The window manager has already
+    /// done so to a minimized one and does not notice that we do it as well, so
+    /// it would stay in the taskbar. ICCCM 4.1.4 has this message for it.
+    pub fn withdraw(&self) {
+        if self.is_minimized(self.window) {
+            self.tell(UnmapNotifyEvent {
+                response_type: UNMAP_NOTIFY_EVENT,
+                sequence: 0,
+                event: self.root,
+                window: self.window,
+                from_configure: false,
+            });
+        }
+    }
+
+    /// The window manager has let go of our hidden window, so it may move.
     fn is_free(&self) -> bool {
         let free = || {
             let tree = self.x.query_tree(self.window).ok()?.reply().ok()?;
@@ -220,7 +279,15 @@ impl Above {
             let window = window.reply().ok()?;
             Some(tree.parent == self.root && window.map_state == MapState::UNMAPPED)
         };
-        free() == Some(true)
+        let state = self.numbers(self.window, self.state).first().copied();
+        free() == Some(true) && state.is_none_or(|state| state == WITHDRAWN)
+    }
+
+    /// Sends a message to the window manager.
+    fn tell(&self, message: impl Into<[u8; 32]>) {
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        let _ = self.x.send_event(false, self.root, mask, message);
+        let _ = self.x.flush();
     }
 
     fn exists(&self, window: u32) -> bool {
@@ -281,8 +348,7 @@ impl Above {
 
     fn show(&mut self, area: Area, mode: Mode) -> bool {
         let done = self
-            .managed(false)
-            .and_then(|()| self.clickable(mode == Mode::Used))
+            .clickable(mode == Mode::Used)
             .and_then(|()| self.arrange(area));
         // Also makes `close` clean up after an error.
         self.mode = mode;
@@ -303,7 +369,7 @@ impl Above {
                 (self.xlib.XFlush)(self.display);
             }
         }
-        if let Err(e) = self.managed(true).and_then(|()| self.clickable(true)) {
+        if let Err(e) = self.release() {
             eprintln!("The overlay stays above other windows: {e}");
         }
         true
@@ -349,35 +415,47 @@ impl Above {
     // All of these wait for the answer. The next request comes from winit, whose
     // connection the server could otherwise serve first.
 
-    fn managed(&self, managed: bool) -> Result<(), ReplyError> {
-        let change = ChangeWindowAttributesAux::new().override_redirect(u32::from(!managed));
-        self.x
-            .change_window_attributes(self.window, &change)?
-            .check()
-    }
-
     fn clickable(&self, clickable: bool) -> Result<(), ReplyError> {
         let (set, input) = (SO::SET, SK::INPUT);
         if clickable {
             self.x
-                .shape_mask(set, input, self.window, 0, 0, x11rb::NONE)?
+                .shape_mask(set, input, self.frame, 0, 0, x11rb::NONE)?
                 .check()
         } else {
             let order = ClipOrdering::UNSORTED;
             self.x
-                .shape_rectangles(set, input, order, self.window, 0, 0, &[])?
+                .shape_rectangles(set, input, order, self.frame, 0, 0, &[])?
                 .check()
         }
     }
 
+    /// Shows the frame at this place, and in it our window once winit shows it.
     fn arrange(&self, area: Area) -> Result<(), ReplyError> {
-        let place = ConfigureWindowAux::new()
-            .x(area.x)
-            .y(area.y)
+        let size = ConfigureWindowAux::new()
             .width(area.width as u32)
-            .height(area.height as u32)
-            .stack_mode(StackMode::ABOVE);
-        self.x.configure_window(self.window, &place)?.check()
+            .height(area.height as u32);
+        let place = size.x(area.x).y(area.y).stack_mode(StackMode::ABOVE);
+        self.x.configure_window(self.frame, &place)?.check()?;
+        if self.mode == Mode::Closed {
+            self.x
+                .reparent_window(self.window, self.frame, 0, 0)?
+                .check()?;
+        }
+        // Only in there, as the window manager would answer it otherwise.
+        self.x.configure_window(self.window, &size)?.check()?;
+        self.x.map_window(self.frame)?.check()
+    }
+
+    /// Takes our window out of the frame, hidden. The window manager would take
+    /// over a visible one before winit hides it.
+    fn release(&self) -> Result<(), ReplyError> {
+        let at = self.area(self.frame);
+        let (x, y) = at.map_or((0, 0), |at| (at.x as i16, at.y as i16));
+        self.x.unmap_window(self.frame)?.check()?;
+        self.x.unmap_window(self.window)?.check()?;
+        self.x
+            .reparent_window(self.window, self.root, x, y)?
+            .check()
     }
 }
 
@@ -410,4 +488,103 @@ fn the_trainer_opens_on_the_screen_of_the_game() {
         area(1920 + 2560 - 428, 28, 400, 300)
     );
     assert!(screens[1].covers(&corner(screens[1], 9000, 9000)));
+}
+
+/// Plays the parts of winit, a game and the user in front of a real window
+/// manager. Only KWin is known to lose windows that had `override_redirect`.
+#[test]
+#[ignore = "requires X11 or XWayland with a window manager"]
+fn the_window_stays_managed_after_a_game() {
+    let (x, screen) = x11rb::connect(None).unwrap();
+    let root = x.setup().roots[screen].root;
+    let atom = |name: &str| {
+        let atom = x.intern_atom(false, name.as_bytes()).unwrap();
+        atom.reply().unwrap().atom
+    };
+    let (clients, change) = (atom("_NET_CLIENT_LIST"), atom("WM_CHANGE_STATE"));
+    let create = || {
+        let window = x.generate_id().unwrap();
+        let (class, looks) = (WindowClass::INPUT_OUTPUT, CreateWindowAux::new());
+        x.create_window(0, window, root, 0, 0, 400, 300, 0, class, 0, &looks)
+            .unwrap()
+            .check()
+            .unwrap();
+        window
+    };
+    let map = |window| x.map_window(window).unwrap().check().unwrap();
+    let unmap = |window| x.unmap_window(window).unwrap().check().unwrap();
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let window = create();
+    let library = xlib::Xlib::open().unwrap();
+    // SAFETY: stays open until the end of the process.
+    let display = unsafe { (library.XOpenDisplay)(std::ptr::null()) };
+    let mut above = Above::of(window, display).unwrap();
+    const NORMAL: u32 = 1;
+    fn has(above: &Above, window: u32, state: u32) -> bool {
+        above.numbers(window, above.state).first() == Some(&state)
+    }
+    let managed = |above: &Above| above.numbers(root, clients).contains(&window);
+    let minimize = |above: &Above| {
+        above.tell(ClientMessageEvent::new(32, window, change, [3, 0, 0, 0, 0]));
+        wait("minimized", &|| has(above, window, ICONIC));
+    };
+
+    map(window);
+    wait("shown", &|| has(&above, window, NORMAL));
+    // The user may have minimized the trainer before the game hides it.
+    for minimized in [false, true, false] {
+        let game = create();
+        map(game);
+        wait("game", &|| has(&above, game, NORMAL));
+        above.tell(ClientMessageEvent::new(
+            32,
+            game,
+            above.active,
+            [2, 0, 0, 0, 0],
+        ));
+        wait("game is active", &|| above.active() == Some(game));
+        if minimized {
+            minimize(&above);
+        }
+        above.withdraw();
+        unmap(window);
+        // The overlay, a message, and the overlay again.
+        for round in 0..3 {
+            if round == 1 {
+                let start = Instant::now();
+                while !above.watch(200, 50) {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            } else {
+                assert!(above.open());
+            }
+            map(window);
+            let kind = x.get_window_attributes(window).unwrap().reply().unwrap();
+            assert!(kind.map_state == MapState::VIEWABLE && !kind.override_redirect);
+            assert!(above.keep() && above.active() == Some(game));
+            assert!(!managed(&above));
+            assert!(above.close() && !above.close());
+            unmap(window);
+        }
+        x.destroy_window(game).unwrap().check().unwrap();
+        map(window);
+        wait("back after the game", &|| has(&above, window, NORMAL));
+        for _ in 0..2 {
+            minimize(&above);
+            // Time for a second notice.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(managed(&above), "the window manager let go of the window");
+            assert!(has(&above, window, ICONIC));
+            above.restore(window);
+            wait("restored", &|| has(&above, window, NORMAL));
+            assert!(managed(&above));
+        }
+    }
 }
