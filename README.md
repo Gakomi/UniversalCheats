@@ -581,7 +581,7 @@ If you cancel or the phone restarts between uninstalling and installing, the gam
 - Localized texts (`Text`), soft and weak references are only shown. Arrays, maps and sets cannot get more or fewer entries.
 - Changes are made between two frames, on the game's own thread, and only if the object still exists.
 - **Functions** of an object can be called with parameters. This is experimental and can crash the game or damage a save. Functions for the network, events and functions which take a while are refused.
-- Load a save or start a level first. The first connection takes a few seconds, as the trainer looks through the game's memory.
+- Load a save or start a level first. Connecting usually takes 5 to 15 seconds, as the trainer looks through the game's memory.
 - Tested with games made with Unreal Engine 4.20, 4.23, 4.24, 4.26, 4.27, 5.4, 5.7 and 5.9. See [what was tested](#what-was-tested-with-unreal-on-android). Other versions can work, and the trainer says so if it does not understand one.
 
 What cannot be patched:
@@ -612,13 +612,22 @@ Android protects released games from all other apps and from `adb`. Without root
 
 **Patched copies:** **Make Patched Copy** copies the game to the computer and adds the bridge there. The phone does not change until you choose **Install Patched Copy**. Android refuses it while the original is installed, because the signature differs. UniversalCheats never uninstalls a game by itself: back up your saves, uninstall the original on the phone and install the copy again. **Uninstalling deletes the saves.** Extra data files (OBB) are saved on the computer and put back. **Restore the original game** works in the same way.
 
-Some phones ask on their screen before `adb` may install something. Xiaomi phones also need **Install via USB** in the developer options.
+Some phones ask on their screen before `adb` may install something. Xiaomi phones also need **Install via USB** in the developer options. Google Play Protect can ask as well, because it does not know the signature of a patched copy.
 
 The connection runs through `adb` and is only open while you are connected. Both sides prove that they know a secret of this session or copy, so no other app can use it.
 
 ### What was tested with Unreal on Android
 
-All tests used offline games whose source code is public. Most ran in Android emulators (Android 11 and 14) that translate ARM code, with the graphics turned off:
+All tests used offline games whose source code is public.
+
+On a 64-bit phone with Android 16 that is not rooted, from a computer:
+
+| Unreal Engine | Connected as | Result |
+| --- | --- | --- |
+| 5.9 | Library loaded by Android, helper with the game's own rights | Works: world, editing, locks, search, speed, and functions with the first way. It connected again after the game was restarted |
+| 4.27 | Library loaded by Android, patched copy | Works: world, search, speed, functions, changing and restarting levels, and more than five minutes of play |
+
+In Android emulators (Android 11 and 14), which translate the ARM code of the games, with the graphics turned off:
 
 | Unreal Engine | Architecture | Connected as | Result |
 | --- | --- | --- | --- |
@@ -629,12 +638,11 @@ All tests used offline games whose source code is public. Most ran in Android em
 | 4.27 | 64-bit | Patched copy, own rights, root | Works, with functions in the patched copy |
 | 5.4 | 64-bit | Patched copy | Works, with functions |
 | 5.7 | 64-bit | Patched copy | Works, with functions |
-| 5.9 | 64-bit | Patched copy (made by the Android app), root | Works, with functions |
+| 5.9 | 64-bit | Patched copy, root | Works, with functions in the patched copy. The Android app made the copy, installed it and connected on the emulator |
 
-**Library loaded by Android** was only tested with a small app of our own, not with an Unreal game.
+Not tested yet: 32-bit games and root on a real phone, and patching an Unreal game with the Android app on a real phone.
 
 What cannot work: online games and games with anti-cheat (blocked), games whose values are kept on a server, and games with encrypted or changed Unreal structures.
-
 
 ### Windows Games (Wine / Proton)
 

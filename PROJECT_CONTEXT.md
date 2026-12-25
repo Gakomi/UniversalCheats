@@ -603,6 +603,11 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   - Never add a second bridge to a patched game.
   - The agent gets the token through standard input, as arguments are public.
   - `am attach-agent` shows the token to nobody but the game and the shell.
+  - Verified on a phone with Android 16 without root (4.27 and 5.9, all ways but
+    root) and in emulators (4.20 to 5.9, see the README). Games of Unreal ask for
+    storage access at the start or quit without it, and Android shows notices above
+    old ones. The engine only starts after that, so its list of objects is empty.
+  - Emulators need `-nullrhi` in the command line of the game, as rendering crashes.
 - Floating Overlay Bubble ("Display over other apps", `SYSTEM_ALERT_WINDOW`):
   `OverlayBubbleService.java` owns two `TYPE_APPLICATION_OVERLAY` windows, the
   56dp bubble and the panel. `src/android/bubble.rs` draws the panel on its own

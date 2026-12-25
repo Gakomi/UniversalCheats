@@ -127,6 +127,14 @@ fn explain(error: &str) -> String {
             "The phone refused the installation. Allow \"Install via USB\" in its developer options and confirm the installation on its screen.",
         ),
         (
+            "VERIFICATION_FAILURE",
+            "Google Play Protect stopped the installation, as it does not know this copy. If you trust the game, open \"More details\" in its window on the phone and choose \"Install anyway\".",
+        ),
+        (
+            "PARSE_FAILED",
+            "This game does not fit the phone's version of Android.",
+        ),
+        (
             "INSUFFICIENT_STORAGE",
             "The phone has not enough free storage.",
         ),
@@ -574,6 +582,14 @@ pub mod tests {
             (
                 "Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]",
                 "Install via USB",
+            ),
+            (
+                "Failure [INSTALL_FAILED_VERIFICATION_FAILURE: Install not allowed for file:///data/app/x.tmp]",
+                "Play Protect",
+            ),
+            (
+                "Failure [INSTALL_PARSE_FAILED_MANIFEST_MALFORMED: Failed parse during installPackageLI]",
+                "version of Android",
             ),
             (
                 "adb: error: cannot bind listener: Address already in use",
