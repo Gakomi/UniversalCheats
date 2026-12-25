@@ -28,6 +28,9 @@ struct About {
     own_begin: u64,
     own_end: u64,
     wide: bool,
+    /// Whether it can also work on the game's own thread.
+    #[serde(default)]
+    hook: bool,
 }
 
 pub(in crate::bridges) struct Remote {
@@ -36,6 +39,7 @@ pub(in crate::bridges) struct Remote {
     image: Option<route::Image>,
     /// Where the library copies to, which is no part of the game.
     own: Range<u64>,
+    pub hook: bool,
 }
 
 fn line(stream: &mut TcpStream) -> io::Result<String> {
@@ -87,6 +91,7 @@ impl Remote {
             alive: AtomicBool::new(true),
             image: None,
             own: about.own_begin..about.own_end,
+            hook: about.hook,
         };
         // The file's header tells versions of the game apart.
         let mut header = [0; 4096];
@@ -160,12 +165,81 @@ impl Remote {
     }
 
     fn speed(&self, speed: f32) -> bool {
-        let mut request = vec![b's'];
-        request.extend(speed.to_le_bytes());
+        self.confirm(&[&b"s"[..], &speed.to_le_bytes()].concat())
+    }
+
+    /// Asks something that is answered with one byte, which is 1 for yes.
+    pub fn confirm(&self, request: &[u8]) -> bool {
         let mut answer = [0];
-        self.ask(&request, |stream| stream.read_exact(&mut answer))
+        self.ask(request, |stream| stream.read_exact(&mut answer))
             .is_ok()
             && answer == [1]
+    }
+
+    pub fn numbers<const N: usize>(&self, request: &[u8]) -> Option<[u32; N]> {
+        let mut answer = vec![0; 4 * N];
+        self.ask(request, |stream| stream.read_exact(&mut answer))
+            .ok()?;
+        Some(std::array::from_fn(|i| {
+            u32::from_le_bytes(answer[4 * i..][..4].try_into().unwrap())
+        }))
+    }
+
+    /// Sends text of any length and gets one byte and text back.
+    pub fn exchange(&self, what: u8, text: &[u8]) -> Option<(u8, Vec<u8>)> {
+        let request = [&[what][..], &(text.len() as u32).to_le_bytes(), text].concat();
+        self.ask(&request, |stream| {
+            let mut head = [0; 5];
+            stream.read_exact(&mut head)?;
+            let size = u32::from_le_bytes(head[1..].try_into().unwrap());
+            if size > 1 << 20 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut out = vec![0; size as usize];
+            stream.read_exact(&mut out)?;
+            Ok((head[0], out))
+        })
+        .ok()
+    }
+
+    /// Everything that is mapped into the game, as Linux lists it.
+    pub fn text(&self) -> io::Result<String> {
+        let maps = self.ask(b"m", |stream| {
+            let mut size = [0; 4];
+            stream.read_exact(&mut size)?;
+            let mut maps = Vec::new();
+            let size = u32::from_le_bytes(size).into();
+            if stream.take(size).read_to_end(&mut maps)? as u64 != size {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(maps)
+        })?;
+        Ok(String::from_utf8_lossy(&maps).into_owned())
+    }
+
+    /// Copies many parts behind each other and tells which ones are complete.
+    /// What the game does not have is zero.
+    pub fn gather(&self, parts: &[(u64, usize)]) -> (Vec<u8>, Vec<bool>) {
+        let mut data = vec![0; parts.iter().map(|(_, size)| size).sum()];
+        let mut done = Vec::with_capacity(parts.len());
+        let mut at = 0;
+        for parts in parts.chunks(READS) {
+            let read = self.ask(&Self::request(parts), |stream| {
+                // Nothing follows this answer, so it cannot take too much.
+                let mut stream = BufReader::with_capacity(PART, stream);
+                for (_, size) in parts {
+                    let count = Self::receive(&mut stream, &mut data[at..at + size])?;
+                    done.push(count == *size);
+                    at += size;
+                }
+                Ok(())
+            });
+            if read.is_err() {
+                break;
+            }
+        }
+        done.resize(parts.len(), false);
+        (data, done)
     }
 }
 
@@ -215,18 +289,9 @@ fn parse(maps: &str, image: Option<&Range<u64>>, own: &Range<u64>) -> Vec<Range<
 
 impl route::Memory for Remote {
     fn regions(&self) -> io::Result<Vec<Range<u64>>> {
-        let maps = self.ask(b"m", |stream| {
-            let mut size = [0; 4];
-            stream.read_exact(&mut size)?;
-            let mut maps = Vec::new();
-            let size = u32::from_le_bytes(size).into();
-            if stream.take(size).read_to_end(&mut maps)? as u64 != size {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            Ok(maps)
-        })?;
+        let maps = self.text()?;
         let image = self.image.as_ref().map(|image| &image.range);
-        Ok(parse(&String::from_utf8_lossy(&maps), image, &self.own))
+        Ok(parse(&maps, image, &self.own))
     }
 
     fn read(&self, address: u64, buffer: &mut [u8]) -> usize {

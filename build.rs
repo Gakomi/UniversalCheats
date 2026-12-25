@@ -36,8 +36,13 @@ fn main() {
         std::fs::write(out.join(format!("{name}.dll")), bytes).unwrap();
     }
     let android = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android");
-    // Built by build.sh in android/unity_bridge_native and cocos_bridge_native.
+    // Built by build.sh in android/unity_bridge_native, cocos_bridge_native and
+    // unreal_bridge_native.
     for (abi, name, library) in [
+        ("arm64-v8a", "unreal-agent", "agent"),
+        ("armeabi-v7a", "unreal-agent", "agent"),
+        ("x86_64", "unreal-agent", "agent"),
+        ("x86_64", "unreal", "libuniversalcheats_unreal"),
         ("arm64-v8a", "unity", "libuniversalcheats_unity"),
         ("arm64-v8a", "unity-main", "libmain"),
         ("armeabi-v7a", "unity", "libuniversalcheats_unity"),
@@ -46,9 +51,14 @@ fn main() {
         ("arm64-v8a", "cocos-main", "libforwarder"),
         ("armeabi-v7a", "cocos", "libuniversalcheats_cocos"),
         ("armeabi-v7a", "cocos-main", "libforwarder"),
+        ("arm64-v8a", "unreal", "libuniversalcheats_unreal"),
+        ("arm64-v8a", "unreal-main", "libforwarder"),
+        ("armeabi-v7a", "unreal", "libuniversalcheats_unreal"),
+        ("armeabi-v7a", "unreal-main", "libforwarder"),
     ] {
-        let engine = name.trim_end_matches("-main");
-        let path = format!("target/{engine}-native/{abi}/{library}.so");
+        let engine = name.split('-').next().unwrap();
+        let end = if library == "agent" { "" } else { ".so" };
+        let path = format!("target/{engine}-native/{abi}/{library}{end}");
         println!("cargo:rerun-if-changed={path}");
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,

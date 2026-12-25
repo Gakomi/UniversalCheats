@@ -305,6 +305,73 @@ pub struct UnityState {
     /// By the ID of a pinned address, or by path if it is outdated.
     #[serde(default)]
     pub routes: BTreeMap<String, RouteState>,
+    /// Unreal games on Android only.
+    #[serde(default)]
+    pub world: Option<World>,
+}
+
+/// What an Unreal game consists of right now.
+#[derive(Default, Deserialize, Serialize)]
+pub struct World {
+    pub name: String,
+    pub levels: Vec<String>,
+    /// All actors, and the ones which the filter leaves.
+    pub actors: usize,
+    pub matching: usize,
+    /// The first of them.
+    pub parts: Vec<Part>,
+    pub open: Option<Opened>,
+    /// How many objects the game has.
+    pub objects: usize,
+    pub access: Access,
+}
+
+/// How changes reach an Unreal game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    /// Straight into its memory, from outside or at any time.
+    #[default]
+    Memory,
+    /// The place between two frames is being looked for.
+    Learning,
+    /// Between two frames, on the game's own thread.
+    Frames,
+    /// The same, and functions can be called.
+    Calls,
+}
+
+/// An actor or one of its components.
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Part {
+    pub number: i64,
+    pub name: String,
+    pub class: String,
+    pub level: String,
+}
+
+/// The object whose values and functions are shown.
+#[derive(Default, Deserialize, Serialize)]
+pub struct Opened {
+    pub part: Part,
+    /// The classes it is based on, starting with its own.
+    pub bases: Vec<String>,
+    /// The object it belongs to.
+    pub outer: Option<Part>,
+    pub components: Vec<Part>,
+    pub functions: Vec<Method>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Method {
+    pub name: String,
+    /// The class that has it.
+    pub class: String,
+    /// Name and type of every single value that it takes.
+    pub inputs: Vec<(String, String)>,
+    pub outputs: Vec<(String, String)>,
+    /// Why it cannot be called, or nothing.
+    pub problem: String,
 }
 
 #[derive(Default, Deserialize, Serialize)]

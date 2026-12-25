@@ -5,7 +5,7 @@
 
 <img src="assets/logo.png" alt="UniversalCheats" height="96">
 
-Live trainer and overlay for offline games on Linux, Steam Deck and Windows, with experimental Android support. Works with RPG Maker, Ren'Py, Unity, Unreal, Godot and WOLF RPG Editor, and searches the memory of other games on desktop and of Cocos2d-x games on Android. Includes live search, value locks, a saved list of favorite values per game, CJK fonts and optional English translation.
+Live trainer and overlay for offline games on Linux, Steam Deck and Windows, with experimental Android support. Works with RPG Maker, Ren'Py, Unity, Unreal (also Android games), Godot and WOLF RPG Editor, and searches the memory of other games on desktop and of Cocos2d-x games on Android. Includes live search, value locks, a saved list of favorite values per game, CJK fonts and optional English translation.
 
 **Contents:** [Quick Start](#quick-start) · [Opening the overlay](#opening-the-overlay) · [Install and update](#install-and-update) · [Engine support](#engine-support) · [Steam, Epic Games and Heroic](#steam-epic-games-and-heroic) · [Search by Value](#search-by-value) · [★ Quick tab](#-quick-tab) · [Speed Hack](#speed-hack) · [Android](#android-arm64-android-11)
 
@@ -113,7 +113,7 @@ Desktop updates replace the running copy in its current directory and relaunch i
 | RPG Maker | XP/VX/VX Ace with accessible RGSS scripts; MV/MZ with unpacked JavaScript |
 | Ren'Py | Live store variables and boolean flags |
 | Unity | Experimental Mono and IL2CPP inspector. On desktop, BepInEx is installed temporarily if missing. Android apps get a native bridge |
-| Unreal Engine 4/5 | Experimental Win64 shipping builds; UE4SS is installed temporarily if missing |
+| Unreal Engine 4/5 | Experimental Win64 shipping builds; UE4SS is installed temporarily if missing. Android games get a native bridge, on the phone or [from a computer](#unreal-games-on-a-phone-from-a-computer) |
 | Godot (3.x / 4.x) | GDScript and C# games on desktop; no loader needed |
 | WOLF RPG Editor | Value search, edit and lock in the running game on desktop, packed or unpacked; no files are added |
 | Generic / Memory Trainer | Unknown or custom offline Windows games and native Linux ELF games on desktop |
@@ -497,7 +497,7 @@ Install `universal_cheats-android-arm64.apk`. The app has two separate tabs:
 
 | Tab | Use it for | Engines |
 | --- | --- | --- |
-| **Native Android Apps** | Games already installed on the phone, or an `.apk` file | RPG Maker MV/MZ, Ren'Py, Unity, Godot 3/4, Cocos2d-x |
+| **Native Android Apps** | Games already installed on the phone, or an `.apk` file | RPG Maker MV/MZ, Ren'Py, Unity, Unreal Engine 4/5, Godot 3/4, Cocos2d-x |
 | **Windows Games (Wine / Proton)** | Unpacked Windows games run by GameNative or Winlator | RPG Maker MV/MZ, XP/VX/VX Ace, Ren'Py, Godot 3/4 |
 
 ### Floating Overlay Bubble
@@ -573,14 +573,68 @@ If you cancel or the phone restarts between uninstalling and installing, the gam
 - The game's licence check is not touched. The patched copy passed it in our test.
 - Tested with the real game on one phone with Android 16, including a battle, a restart and restoring the original.
 
+**Unreal Engine 4 and 5 games** (experimental) get the library `libuniversalcheats_unreal.so`, which connects in the same way. No UE4SS and no root is needed. The trainer finds the names, objects and types of the running game by itself, so it does not depend on a list of known games:
+
+- **World** shows the current world with its levels, actors and components. Search by name or class, open an actor and change, lock or pin its values. **→** opens the object that a value refers to.
+- **Globals**, **Object & Property Inspector**, **Search by Value**, **★ Quick**, 🔒 locks and **Speed & TimeScale** work as in [Unreal games on desktop](#unreal-engine-45-desktop), with names such as `BP_Hero_C.Health`.
+- You can edit whole numbers, decimals, booleans, enums, names that the game already knows, texts of the type `String` up to the length that the game has reserved, and references to a fitting object. Vectors, rotators, transforms and other structs are shown as their single values, also inside arrays, maps and sets.
+- Localized texts (`Text`), soft and weak references are only shown. Arrays, maps and sets cannot get more or fewer entries.
+- Changes are made between two frames, on the game's own thread, and only if the object still exists.
+- **Functions** of an object can be called with parameters. This is experimental and can crash the game or damage a save. Functions for the network, events and functions which take a while are refused.
+- Load a save or start a level first. The first connection takes a few seconds, as the trainer looks through the game's memory.
+- Tested with games made with Unreal Engine 4.20, 4.23, 4.24, 4.26, 4.27, 5.4, 5.7 and 5.9. See [what was tested](#what-was-tested-with-unreal-on-android). Other versions can work, and the trainer says so if it does not understand one.
+
 What cannot be patched:
 
 - **Anti-cheat or multiplayer:** apps with a recognized marker are blocked. No marker does not prove that a game is offline or safe to modify.
 - **Google Play protection:** apps with `libpairipcore.so` do not start with another signature. Other games can have their own signature check, which is only noticed when the patched copy does not start.
-- **Extra data files (OBB):** Android would delete them with the original, so UniversalCheats stops before uninstalling.
+- **Extra data files (OBB):** Android would delete them with the original, so UniversalCheats stops before uninstalling. For Unreal games, use [a computer](#unreal-games-on-a-phone-from-a-computer), which saves them.
 - **Locked Ren'Py scripts** and games that were already patched on another device.
 - **Unity games without a known starter library** (`libmain.so`, or `libgame.so` in newer games).
-- **Unity and Cocos2d-x games built only for x86.**
+- **Unity, Unreal and Cocos2d-x games built only for x86.**
+
+### Unreal games on a phone from a computer
+
+The desktop version can also change Unreal games while they run on a phone that is connected with a cable. The trainer stays on the computer, so nothing covers the game. Phones with Android 7 or newer work.
+
+1. Turn on **USB debugging** in the phone's developer options, connect the cable and allow the computer on the phone. `adb` has to be installed (Android platform tools). UniversalCheats finds it in the usual places, or use **Choose adb…**.
+2. Open the tab **Unreal Games on a Phone** and choose a game. The page shows its version of Unreal, its architecture and every way to connect, with the reason if one is not possible.
+3. Choose **Launch & Connect** and keep the game visible on the phone.
+
+| Way | Needs | Gives |
+| --- | --- | --- |
+| **Patched copy** | Nothing. For all other games | Everything |
+| **Library loaded by Android** | A game that its developer left debuggable, Android 8+ | Everything. The installed game is not changed |
+| **Helper with the game's own rights** | A debuggable game | Values, locks, search, world and speed. No functions |
+| **Helper with root** | A phone that is already rooted | Values, locks, search, world and speed. No functions |
+
+Android protects released games from all other apps and from `adb`. Without root, a patched copy is the only way into them. UniversalCheats does not root phones and does not get around this protection.
+
+**Patched copies:** **Make Patched Copy** copies the game to the computer and adds the bridge there. The phone does not change until you choose **Install Patched Copy**. Android refuses it while the original is installed, because the signature differs. UniversalCheats never uninstalls a game by itself: back up your saves, uninstall the original on the phone and install the copy again. **Uninstalling deletes the saves.** Extra data files (OBB) are saved on the computer and put back. **Restore the original game** works in the same way.
+
+Some phones ask on their screen before `adb` may install something. Xiaomi phones also need **Install via USB** in the developer options.
+
+The connection runs through `adb` and is only open while you are connected. Both sides prove that they know a secret of this session or copy, so no other app can use it.
+
+### What was tested with Unreal on Android
+
+All tests used offline games whose source code is public. Most ran in Android emulators (Android 11 and 14) that translate ARM code, with the graphics turned off:
+
+| Unreal Engine | Architecture | Connected as | Result |
+| --- | --- | --- | --- |
+| 4.20 | 32-bit | Patched copy, root | Works |
+| 4.23 | 32-bit | Patched copy | Works, with functions |
+| 4.24 | 32-bit | Patched copy | Works, with functions |
+| 4.26 | 32-bit | Root | Works |
+| 4.27 | 64-bit | Patched copy, own rights, root | Works, with functions in the patched copy |
+| 5.4 | 64-bit | Patched copy | Works, with functions |
+| 5.7 | 64-bit | Patched copy | Works, with functions |
+| 5.9 | 64-bit | Patched copy (made by the Android app), root | Works, with functions |
+
+**Library loaded by Android** was only tested with a small app of our own, not with an Unreal game.
+
+What cannot work: online games and games with anti-cheat (blocked), games whose values are kept on a server, and games with encrypted or changed Unreal structures.
+
 
 ### Windows Games (Wine / Proton)
 
@@ -610,6 +664,13 @@ On Linux x86_64 install JDK 17+, Android SDK platform 35, build-tools 35.0.0, ND
 ```sh
 rustup target add aarch64-linux-android
 bash android/build.sh
+```
+
+The desktop versions contain the Unreal bridge for phones as well. Without it they work, but the page **Unreal Games on a Phone** cannot connect. Build it before the desktop version, with `ANDROID_NDK_ROOT` set:
+
+```sh
+bash android/unreal_bridge_native/build.sh
+cargo build --release --locked
 ```
 
 Output: `target/release/apk/universal_cheats.apk`. The build fetches a SHA-256-pinned AndroidX Core archive for FileProvider. Release builds require GitHub Actions secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD`. Keep the same signing key across releases and back it up securely. The v0.3.3 and v0.3.4 APKs used different certificates. Updating either in place requires its original key.

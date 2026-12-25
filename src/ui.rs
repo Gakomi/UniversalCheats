@@ -15,6 +15,8 @@ mod bulk;
 mod launcher;
 #[cfg(target_os = "android")]
 mod native;
+#[cfg(not(target_os = "android"))]
+mod phone;
 mod quick;
 mod ram;
 mod renpy;
@@ -29,6 +31,7 @@ mod toast;
 mod unity;
 pub(crate) mod widgets;
 mod wolfrpg;
+mod world;
 
 fn change_speed(session: &Session, state: &mut GameState, speed: f32, message: &mut String) {
     if let Err(error) = session.set_speed(speed) {
@@ -122,6 +125,11 @@ pub struct Trainer {
     #[cfg(target_os = "android")]
     minimizing: bool,
     #[cfg(not(target_os = "android"))]
+    phones: phone::Phones,
+    /// The games of a phone are shown, not those of this computer.
+    #[cfg(not(target_os = "android"))]
+    phone_tab: bool,
+    #[cfg(not(target_os = "android"))]
     library: Vec<crate::launchers::App>,
     #[cfg(not(target_os = "android"))]
     scanning: Option<std::sync::mpsc::Receiver<Vec<crate::launchers::App>>>,
@@ -199,6 +207,10 @@ impl Trainer {
             panel: None,
             #[cfg(target_os = "android")]
             minimizing: false,
+            #[cfg(not(target_os = "android"))]
+            phones: Default::default(),
+            #[cfg(not(target_os = "android"))]
+            phone_tab: false,
             #[cfg(not(target_os = "android"))]
             library: Vec::new(),
             #[cfg(not(target_os = "android"))]
@@ -355,7 +367,10 @@ impl Trainer {
                 EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos => {
                     self.wolf.tabs(ui, quick)
                 }
-                _ => self.unity.tabs(ui, quick, engine),
+                _ => {
+                    let world = self.state.lock().unwrap().unity.world.is_some();
+                    self.unity.tabs(ui, quick, engine, world)
+                }
             }
         });
         ui.separator();
@@ -373,7 +388,8 @@ impl Trainer {
         }
         let bar = &mut self.search;
         // Only a game that was started from here lets us read its memory.
-        let has_ram = engine == EngineKind::Unreal && session.is_some();
+        let here = game.executable.is_some();
+        let has_ram = engine == EngineKind::Unreal && session.is_some() && here;
         if has_ram && self.ram.on && self.unity.searching() {
             return self.ram.show(ui, game, bar, quick, translator, message);
         }

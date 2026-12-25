@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.6
+# UniversalCheats · v0.4.7
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -25,7 +25,9 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - `src/ui.rs` holds `Trainer`, the header, speed bar, tab bar and render loop.
   `src/ui/` has one module per page or task: `launcher.rs` (home screen, recent
   games), `quick.rs`, `scan.rs`, `rpgmaker.rs`, `renpy.rs`, `unity.rs` (also
-  Unreal and Godot), `wolfrpg.rs` (also generic), `native.rs` (Android apps),
+  Unreal and Godot), `world.rs` (world inspector of Unreal on Android),
+  `wolfrpg.rs` (also generic), `native.rs` (Android apps), `phone.rs` (Unreal games
+  on a phone at this computer),
   `bulk.rs` (whole lists), `ram.rs` (Process RAM for Unreal) and `share.rs`
   (list files).
 - Take every color from `theme.rs` and every shared control from `widgets.rs`.
@@ -575,6 +577,32 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `rpgmaker.rs`) with nine stats. Entries with `read_only` get no editor or lock.
   Verified with the real game on a phone. Any other real Cocos2d-x game, and 32-bit
   ones, have not been tried yet.
+- Unreal on Android (`EngineKind::Unreal`, `Mode::UnrealApp`): the library or the
+  agent in `android/unreal_bridge_native/` only copies memory and runs small jobs
+  between two frames. `src/bridges/unreal_android/` finds everything else in the
+  running game. There are no offsets per version, so keep looking for a pattern:
+  - `memory.rs`: reads in batches, the game's library and its symbols, the hook.
+    `Source` is what `mock.rs` replaces.
+  - `names.rs`: `FNamePool`, or `TNameEntryArray` before 4.23.
+  - `objects.rs`: `GUObjectArray` in its forms (fixed, chunked, 5.9), classes and
+    serial numbers. An `Object` is only valid with its serial number.
+  - `types.rs`: the layout of `UStruct`, `FProperty` or `UProperty` (before 4.25),
+    learned from classes that every game has. `Layout` holds all of it.
+  - `values.rs`: walks properties, lists, sets, maps and structs, reads, shows and
+    checks edits. `world.rs`: worlds, levels, actors, ranks for the search.
+  - `calls.rs`: `ProcessEvent` by symbol, or by its code on ARM64, and which
+    functions are safe. `run.rs`: the session with its commands, locks and rows.
+  - `mock.rs` is a simulated engine with the layouts of 4.22, 4.27, 5.7 and 5.9.
+    Add a layout there if a new version differs. The ignored tests in `tests.rs`
+    drive a real game: `explore` shows what was found, `drive` runs commands.
+- Unreal games on a phone at a computer: `adb.rs` (transport), `strategy.rs` (which
+  way is open and why others are not), `link.rs` (injects, supervises and
+  reconnects), `copies.rs` and `signer.rs` (patched copies). The port of the trainer
+  reaches the phone through `adb reverse` only during a session.
+  - Never uninstall a game from the computer. The user does it on the phone.
+  - Never add a second bridge to a patched game.
+  - The agent gets the token through standard input, as arguments are public.
+  - `am attach-agent` shows the token to nobody but the game and the shell.
 - Floating Overlay Bubble ("Display over other apps", `SYSTEM_ALERT_WINDOW`):
   `OverlayBubbleService.java` owns two `TYPE_APPLICATION_OVERLAY` windows, the
   56dp bubble and the panel. `src/android/bubble.rs` draws the panel on its own
@@ -649,6 +677,11 @@ tests/unity_native/run.sh
 tests/cocos_native/run.sh
 tests/cocos_native/run.sh device [/path/to/libchrono.so]
 tests/cocos_native/run.sh app
+# Real Unreal game on a connected phone or emulator. `list` only looks, `drive`
+# starts the game and runs the commands in DO (see `tests.rs`):
+UNREAL_DEVICE=SERIAL cargo test --locked --lib unreal_android::tests::list -- --ignored --nocapture
+UNREAL_DEVICE=SERIAL UNREAL_PACKAGE=com.example.game DO="wait 3;view world;world;status" \
+  cargo test --locked --lib unreal_android::tests::drive -- --ignored --nocapture
 CHRONO_APKS=/path/to/folder cargo test --locked --lib chrono_trigger_starts -- --ignored
 # Optional real Unity APK on a connected device or emulator. Patches, installs and
 # drives a copy, then removes it. The game must not be installed:

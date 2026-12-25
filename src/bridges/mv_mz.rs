@@ -18,7 +18,6 @@ const REGISTER: &str = r#"
 
 /// The plugin for a patched Android game, which connects again after each
 /// session because nothing removes it.
-#[cfg(any(target_os = "android", test))]
 pub(super) fn permanent(url: &str) -> String {
     PLUGIN
         .replacen("(function () {", "(function connect() {", 1)

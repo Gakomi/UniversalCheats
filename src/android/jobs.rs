@@ -43,6 +43,7 @@ pub struct Job {
 }
 
 /// What Android reports about one installed app.
+#[cfg(any(target_os = "android", test))]
 #[derive(Clone, Debug, Deserialize)]
 pub struct App {
     pub package: String,
@@ -152,6 +153,7 @@ impl Folders {
         result
     }
 
+    #[cfg(any(target_os = "android", test))]
     /// Rebuild the original APKs from an installed patched game, or from a
     /// patched copy that was never installed.
     pub fn undo(
@@ -229,11 +231,19 @@ impl Folders {
         Ok(())
     }
 
+    /// A finished job whose APKs were not installed yet.
+    #[cfg(not(target_os = "android"))]
+    pub fn waiting(&self, package: &str) -> Option<Job> {
+        read::<Job>(&self.cache.join(package).join("job.json"))
+            .filter(|job| job.package == package && job.files.iter().all(|p| p.is_file()))
+    }
+
     pub fn discard(&self, package: &str) {
         let _ = fs::remove_dir_all(self.cache.join(package));
         let _ = fs::remove_dir_all(self.staged(package));
     }
 
+    #[cfg(any(target_os = "android", test))]
     /// Clean up after an interrupted session. Returns the jobs whose game is
     /// not installed, so these files can be its only copy.
     pub fn settle(&self, apps: &[App]) -> Vec<Job> {

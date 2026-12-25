@@ -133,7 +133,10 @@ fn offline_game_launch_attach_and_exit() {
     let _guard = crate::bridges::tests::PORT_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("TestGame");
-    std::fs::copy("/bin/sleep", &exe).unwrap();
+    // Not written by this process: a program that another test starts meanwhile
+    // would keep the file open, and Linux refuses to run it then.
+    let mut copy = std::process::Command::new("cp");
+    assert!(copy.arg("/bin/sleep").arg(&exe).status().unwrap().success());
     let game = crate::detector::detect(&exe).unwrap();
     let state = SharedState::default();
     let marker = dir.path().join("BattlEye");
@@ -384,10 +387,33 @@ async fn scans_edits_and_locks_every_type() {
     }
 }
 
+/// Only some of the memory of this process, as other tests change the rest.
+struct Part(Process, Vec<Range<u64>>);
+
+impl route::Memory for Part {
+    fn regions(&self) -> io::Result<Vec<Range<u64>>> {
+        Ok(self.1.clone())
+    }
+    fn read(&self, address: u64, bytes: &mut [u8]) -> usize {
+        self.0.read(address, bytes)
+    }
+}
+
+impl Access for Part {
+    fn write(&self, address: u64, bytes: &[u8]) -> bool {
+        self.0.write(address, bytes)
+    }
+    fn alive(&self) -> bool {
+        true
+    }
+    fn image(&self) -> Option<route::Image> {
+        None
+    }
+}
+
 #[test]
 fn values_across_chunks_are_found_once() {
     let exe = std::env::current_exe().unwrap();
-    let mut engine = Engine::new(Process::open(std::process::id(), &exe).unwrap(), false);
     let value = 0x1122_3344_5566_7788_i64;
     // Every third word starts a value, so some cross each chunk border.
     let words = 3 * CHUNK / 4 / 3 * 3;
@@ -403,11 +429,21 @@ fn values_across_chunks_are_found_once() {
         let found = matches.iter().filter(|a| (start..end).contains(*a));
         found.copied().collect()
     };
-    let finish = |engine: &mut Engine<Process>| {
+    let finish = |engine: &mut Engine<Part>| {
         while engine.searching() {
             engine.step();
         }
     };
+    // Where `Unchanged` keeps too much for a list.
+    let ballast = vec![1u32; MAX_MATCHES + MAX_MATCHES / 4];
+    let from = ballast.as_ptr() as u64;
+    let mut parts = vec![
+        start..start + words as u64 * 4,
+        from..from + ballast.len() as u64 * 4,
+    ];
+    parts.sort_by_key(|part| part.start);
+    let process = Process::open(std::process::id(), &exe).unwrap();
+    let mut engine = Engine::new(Part(process, parts), false);
     engine.first("Long", &value.to_string()).unwrap();
     finish(&mut engine);
     assert_eq!(inside(&engine.searches[0].matches.addresses), expected);
@@ -415,8 +451,7 @@ fn values_across_chunks_are_found_once() {
     finish(&mut engine);
     assert_eq!(inside(&engine.searches[0].matches.addresses), expected);
 
-    // The same from a copy, where `Unchanged` keeps too much for a list.
-    let ballast = vec![1u32; MAX_MATCHES + MAX_MATCHES / 4];
+    // The same from a copy.
     engine.first("Long", "").unwrap();
     finish(&mut engine);
     engine.next("unchanged", "");

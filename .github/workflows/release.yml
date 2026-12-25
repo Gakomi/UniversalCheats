@@ -4,13 +4,33 @@ on:
   push:
     tags:
       - "v*"
+  # Builds everything without publishing it.
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  # The desktop versions bring the bridge for Unreal games on a phone along.
+  native:
+    name: Build Android bridges
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.3.13750724"
+          test -d "$ANDROID_NDK_ROOT"
+          bash android/unreal_bridge_native/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unreal-native
+          path: target/unreal-native
+          if-no-files-found: error
+
   build:
     name: Build ${{ matrix.name }}
+    needs: native
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -56,6 +76,18 @@ jobs:
           dotnet-version: 8.0.x
       - name: Build Unity plugins
         run: dotnet build bridges_src/unity -c Release
+      - uses: actions/download-artifact@v4
+        with:
+          name: unreal-native
+          path: target/unreal-native
+      - name: Check Android bridges
+        shell: bash
+        run: |
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            for file in agent libforwarder.so libuniversalcheats_unreal.so; do
+              test -s "target/unreal-native/$abi/$file"
+            done
+          done
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Verify Windows icon
@@ -81,6 +113,7 @@ jobs:
 
   android:
     name: Build Android ARM64
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -134,13 +167,20 @@ jobs:
 
   release:
     name: Publish GitHub Release
+    if: github.ref_type == 'tag'
     needs: [build, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: universal_cheats-*
           merge-multiple: true
+
+      - name: Write checksums
+        run: |
+          cd dist
+          sha256sum universal_cheats-* | tee SHA256SUMS.txt
 
       - name: Create Release and attach binaries
         uses: softprops/action-gh-release@v2
@@ -149,5 +189,6 @@ jobs:
             dist/universal_cheats-linux-x86_64
             dist/universal_cheats-windows-x86_64.exe
             dist/universal_cheats-android-arm64.apk
+            dist/SHA256SUMS.txt
           generate_release_notes: true
           fail_on_unmatched_files: true

@@ -1,12 +1,18 @@
 //! Read-only engine detection for APK files, including split installs.
+use super::axml;
 use crate::detector::{Engine, EngineKind, UnityBackend};
 use std::{
     fs::File,
     io::{Read, Seek},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
-pub type Zip = zip::ZipArchive<File>;
+/// An APK here, or one on a phone.
+pub trait Source: Read + Seek + Send {}
+impl<T: Read + Seek + Send> Source for T {}
+
+pub type Zip = zip::ZipArchive<Box<dyn Source>>;
+type Open<'a> = &'a dyn Fn(&Path) -> Result<Zip, String>;
 
 pub const BLOCKED: &str = "Blocked: anti-cheat or multiplayer marker found.";
 pub const PROTECTED: &str =
@@ -16,8 +22,6 @@ fn restricted(text: &str) -> bool {
     [
         "libanogs.so",
         "libtersafe.so",
-        "com.epicgames.ue4",
-        "com/epicgames/ue4",
         "photonunitynetworking",
         "photonrealtime",
         "photon.pun",
@@ -26,6 +30,15 @@ fn restricted(text: &str) -> bool {
         "unity.netcode",
         "playfabmultiplayer",
         "libagora-rtc",
+        "libgmesdk",
+        "libeossdk",
+        "libvivox",
+        "libxigncode",
+        "libappguard",
+        "libgameguard",
+        "libnethtprotect",
+        "libtprt.so",
+        "libtp2.so",
     ]
     .iter()
     .any(|key| text.contains(key))
@@ -51,9 +64,52 @@ impl Kind {
     }
 }
 
+/// What an APK tells about an Unreal game.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unreal {
+    /// Such as 5.4.4. Empty if the game does not say it.
+    pub version: String,
+    pub major: Option<u32>,
+    /// `Shipping` for released games, `Development` for test versions.
+    pub configuration: String,
+    pub debuggable: bool,
+    /// It already contains our bridge.
+    pub patched: bool,
+    /// Where its files are, such as `pak`.
+    pub containers: Vec<&'static str>,
+    pub abis: Vec<String>,
+    /// What it was recognized by.
+    pub signs: Vec<&'static str>,
+}
+
+impl Unreal {
+    pub fn label(&self) -> String {
+        let version = match (&*self.version, self.major) {
+            ("", Some(major)) => format!(" {major}"),
+            ("", None) => String::new(),
+            (version, _) => format!(" {version}"),
+        };
+        let configuration = match &*self.configuration {
+            "" => String::new(),
+            configuration => format!(" · {configuration}"),
+        };
+        format!(
+            "Unreal Engine{version}{configuration} · {}",
+            self.abis.join(", ")
+        )
+    }
+
+    fn sign(&mut self, sign: &'static str) {
+        if !self.signs.contains(&sign) {
+            self.signs.push(sign);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Report {
     pub kind: Kind,
+    pub unreal: Option<Unreal>,
     /// Which APK holds the RPG Maker plugin list, and its name inside.
     pub registry: Option<(usize, String)>,
     /// The library that starts a Unity or Cocos2d-x game: its APK, ABI and
@@ -64,6 +120,9 @@ pub struct Report {
 /// Unity loads the first one before anything else. Games with the newer
 /// `GameActivity` can come without it and start with the second one.
 const STARTERS: [&str; 2] = ["libmain.so", "libgame.so"];
+
+/// The libraries with Unreal Engine 5 and 4.
+const UNREAL: [&str; 2] = ["libUnreal.so", "libUE4.so"];
 
 /// The build ID of Chrono Trigger 2.1.5. chrono_trigger.cpp checks it again.
 const CHRONO_BUILD: [u8; 20] = [
@@ -89,7 +148,7 @@ const MOST_HEADS: u64 = 12;
 /// The engine alone is larger than this.
 const SMALLEST_ENGINE: u64 = 1024 * 1024;
 
-fn head(paths: &[PathBuf], (index, abi, name, _): &Library) -> Option<Vec<u8>> {
+fn head(open: Open, paths: &[PathBuf], (index, abi, name, _): &Library) -> Option<Vec<u8>> {
     let mut zip = open(&paths[*index]).ok()?;
     let entry = zip.by_name(&format!("lib/{abi}/{name}")).ok()?;
     let mut head = Vec::new();
@@ -103,7 +162,11 @@ fn contains(bytes: &[u8], part: &[u8]) -> bool {
 
 /// The library with the engine in each ABI, and whether it is the known build
 /// of Chrono Trigger.
-fn cocos(paths: &[PathBuf], mut libraries: Vec<Library>) -> Option<(Vec<Library>, bool)> {
+fn cocos(
+    open: Open,
+    paths: &[PathBuf],
+    mut libraries: Vec<Library>,
+) -> Option<(Vec<Library>, bool)> {
     libraries.retain(|(_, abi, _, size)| abi.starts_with("arm") && *size >= SMALLEST_ENGINE);
     // The same names are in every ABI, so one of them tells enough.
     let abi = libraries.iter().map(|(_, abi, ..)| abi).min()?.clone();
@@ -111,7 +174,7 @@ fn cocos(paths: &[PathBuf], mut libraries: Vec<Library>) -> Option<(Vec<Library>
     own.sort_by_key(|(.., name, size)| (!name.contains("cocos"), std::cmp::Reverse(*size)));
     let mut best: Option<(usize, &Library, Vec<u8>)> = None;
     for library in own.into_iter().take(MOST_HEADS as usize) {
-        let Some(head) = head(paths, library) else {
+        let Some(head) = head(open, paths, library) else {
             continue;
         };
         let sign = COCOS.iter().position(|sign| contains(&head, sign));
@@ -131,9 +194,56 @@ fn cocos(paths: &[PathBuf], mut libraries: Vec<Library>) -> Option<(Vec<Library>
     Some((libraries, known))
 }
 
-pub fn open(path: &std::path::Path) -> Result<Zip, String> {
-    let file = File::open(path).map_err(|e| format!("Cannot open APK: {e}"))?;
-    zip::ZipArchive::new(file).map_err(|e| format!("Cannot read APK: {e}"))
+/// The branch that the engine was built from, which it carries as a text. Only
+/// needed for games whose manifest was cleaned.
+fn unreal_version(
+    open: Open,
+    paths: &[PathBuf],
+    (index, abi, name): &(usize, String, String),
+    major: u32,
+) -> Option<String> {
+    let mut zip = open(&paths[*index]).ok()?;
+    let mut entry = zip.by_name(&format!("lib/{abi}/{name}")).ok()?;
+    let plain = format!("++UE{major}+Release-{major}.");
+    let wide: Vec<u8> = plain.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    const OVERLAP: usize = 128;
+    let mut part = vec![0; 1 << 20];
+    let mut kept = 0;
+    loop {
+        let mut size = kept;
+        while size < part.len() {
+            match entry.read(&mut part[size..]).ok()? {
+                0 => break,
+                read => size += read,
+            }
+        }
+        for (text, step) in [(plain.as_bytes(), 1), (&wide[..], 2)] {
+            if let Some(at) = part[..size].windows(text.len()).position(|w| w == text) {
+                let rest = part[at + text.len()..size].iter().step_by(step);
+                let digits: String = rest
+                    .take(3)
+                    .map(|b| char::from(*b))
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                if !digits.is_empty() {
+                    return Some(format!("{major}.{digits}"));
+                }
+            }
+        }
+        if size < part.len() {
+            return None;
+        }
+        kept = OVERLAP;
+        part.copy_within(size - OVERLAP.., 0);
+    }
+}
+
+pub fn open(path: &Path) -> Result<Zip, String> {
+    archive(File::open(path).map_err(|e| format!("Cannot open APK: {e}"))?)
+}
+
+pub fn archive(source: impl Source + 'static) -> Result<Zip, String> {
+    zip::ZipArchive::new(Box::new(source) as _).map_err(|e| format!("Cannot read APK: {e}"))
 }
 
 pub fn read<R: Read + Seek>(
@@ -164,10 +274,16 @@ fn pack_major(zip: &mut Zip, name: &str) -> Option<u32> {
 
 /// Inspect every APK of one app. Any marker blocks the whole app.
 pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
+    inspect_with(paths, &open)
+}
+
+/// The same for APKs that are somewhere else.
+pub fn inspect_with(paths: &[PathBuf], open: Open) -> Result<Report, String> {
     let (mut registry, mut mz, mut renpy) = (None, false, false);
     let (mut godot, mut major, mut project) = (false, None, None);
     let (mut unity, mut data, mut il2cpp, mut mono) = (false, false, false, false);
     let mut starters = Vec::new();
+    let mut unreal = Unreal::default();
     // Reading all libraries takes a while, so only with a reason to.
     let (mut libraries, mut maybe_cocos): (Vec<Library>, _) = (Vec::new(), false);
     for (index, path) in paths.iter().enumerate() {
@@ -212,6 +328,19 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
                     major = Some(3);
                 }
                 data |= asset.starts_with("bin/data/");
+                // Without them it can still be another engine with such files.
+                match asset {
+                    "uecommandline.txt" | "ue4commandline.txt" => unreal.sign("command line"),
+                    "main.obb.png" => unreal.sign("packed data"),
+                    _ => (),
+                }
+                for end in ["pak", "utoc", "ucas"] {
+                    if asset.strip_suffix(end).is_some_and(|p| p.ends_with('.'))
+                        && !unreal.containers.contains(&end)
+                    {
+                        unreal.containers.push(end);
+                    }
+                }
                 maybe_cocos |= [".plist", ".ccz", ".csb", ".fnt", ".jsc", ".luac"]
                     .iter()
                     .any(|end| asset.ends_with(end));
@@ -221,6 +350,17 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
                 if let Some(starter) = STARTERS.into_iter().find(|name| *name == library) {
                     starters.push((index, abi.to_owned(), starter.to_owned()));
                 }
+                if let Some(engine) = UNREAL.iter().find(|n| n.eq_ignore_ascii_case(library)) {
+                    unreal.major = Some(if *engine == UNREAL[0] { 5 } else { 4 });
+                    unreal.sign("engine library");
+                    if !unreal.abis.iter().any(|known| known == abi) {
+                        unreal.abis.push(abi.to_owned());
+                    }
+                    if abi.starts_with("arm") {
+                        starters.push((index, abi.to_owned(), (*engine).to_owned()));
+                    }
+                }
+                unreal.patched |= library == "libuniversalcheats_unreal.so";
                 maybe_cocos |= library.contains("cocos") || library.contains("game");
                 unity |= library == "libunity.so";
                 il2cpp |= library == "libil2cpp.so";
@@ -235,6 +375,23 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
         }
         // Binary XML string pools may use UTF-8 or UTF-16LE.
         let mut bytes = read(&mut zip, "AndroidManifest.xml", 4 * 1024 * 1024)?;
+        if let Ok(facts) = axml::facts(&bytes) {
+            unreal.debuggable |= facts.debuggable;
+            for (name, value) in facts.notes {
+                if let Some(name) = name
+                    .strip_prefix("com.epicgames.")
+                    .and_then(|name| name.split_once(".GameActivity."))
+                    .map(|(_, name)| name)
+                {
+                    match name {
+                        "EngineVersion" => unreal.version = value,
+                        "BuildConfiguration" => unreal.configuration = value,
+                        _ => (),
+                    }
+                    unreal.sign("manifest");
+                }
+            }
+        }
         bytes.retain(|b| *b != 0);
         bytes.make_ascii_lowercase();
         let manifest = String::from_utf8_lossy(&bytes);
@@ -263,9 +420,33 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
         major = Some(if four { 4 } else { 3 });
     }
     let none = registry.is_none() && !renpy && !godot && !(unity && data);
+    // Its library is the one sign that no game can do without.
+    if none && let Some(major) = unreal.major {
+        unreal.abis.sort();
+        starters.retain(|(.., name)| UNREAL.contains(&&**name));
+        if unreal.version.is_empty() {
+            unreal.version = starters
+                .first()
+                .and_then(|library| unreal_version(open, paths, library, major))
+                .unwrap_or_default();
+        } else {
+            let first = unreal.version.split('.').next();
+            unreal.major = first.and_then(|n| n.parse().ok()).or(unreal.major);
+        }
+        return Ok(Report {
+            kind: if starters.is_empty() {
+                Kind::Detected(EngineKind::Unreal)
+            } else {
+                Kind::Supported(EngineKind::Unreal)
+            },
+            unreal: Some(unreal),
+            registry,
+            starters,
+        });
+    }
     if none
         && maybe_cocos
-        && let Some((found, known)) = cocos(paths, libraries)
+        && let Some((found, known)) = cocos(open, paths, libraries)
     {
         let starters = found.into_iter().map(|(i, abi, name, _)| (i, abi, name));
         return Ok(Report {
@@ -274,11 +455,13 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
             } else {
                 EngineKind::Cocos
             }),
+            unreal: None,
             registry,
             starters: starters.collect(),
         });
     }
     let kind = match (registry.is_some(), renpy, godot, unity && data) {
+        _ if unreal.major.is_some() => Kind::Mixed,
         (true, false, false, false) => Kind::Supported(EngineKind::RpgMaker(if mz {
             Engine::MZ
         } else {
@@ -320,6 +503,7 @@ pub fn inspect(paths: &[PathBuf]) -> Result<Report, String> {
     };
     Ok(Report {
         kind,
+        unreal: None,
         registry,
         starters,
     })
@@ -415,6 +599,63 @@ mod tests {
     }
 
     #[test]
+    fn unreal_games_tell_their_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, split) = (dir.path().join("base.apk"), dir.path().join("split.apk"));
+        let inspect = |notes: &[(&str, &str)], debuggable, files: &[(&str, &[u8])]| {
+            let manifest = axml::unreal_sample(debuggable, notes);
+            apk(
+                &base,
+                &[
+                    ("AndroidManifest.xml", &manifest),
+                    ("assets/UECommandLine.txt", b"x"),
+                ],
+            );
+            let mut files = files.to_vec();
+            files.push(("AndroidManifest.xml", b"x"));
+            apk(&split, &files);
+            inspect(&[base.clone(), split.clone()]).unwrap()
+        };
+        let notes = [
+            ("com.epicgames.unreal.GameActivity.EngineVersion", "5.4.4"),
+            (
+                "com.epicgames.unreal.GameActivity.BuildConfiguration",
+                "Shipping",
+            ),
+        ];
+        let library = ("lib/arm64-v8a/libUnreal.so", &b"\x7fELF"[..]);
+        let report = inspect(&notes, true, &[library, ("assets/a/pakchunk0.utoc", b"x")]);
+        assert_eq!(report.kind, Kind::Supported(EngineKind::Unreal));
+        assert_eq!(
+            report.starters,
+            [(1, "arm64-v8a".into(), "libUnreal.so".into())]
+        );
+        let unreal = report.unreal.unwrap();
+        assert_eq!(unreal.label(), "Unreal Engine 5.4.4 · Shipping · arm64-v8a");
+        assert!(unreal.debuggable && unreal.major == Some(5));
+        assert_eq!(unreal.containers, ["utoc"]);
+        assert_eq!(unreal.signs, ["command line", "manifest", "engine library"]);
+        // A manifest without notes leaves the text in the library, even where it
+        // crosses the parts in which it is read.
+        for (text, step) in [("++UE4+Release-4.27", 1), ("++UE4+Release-4.27", 2)] {
+            let mut bytes = vec![0; (1 << 20) - 7];
+            bytes.extend(text.bytes().flat_map(|b| [b, 0].into_iter().take(step)));
+            bytes.resize(3 << 20, 0);
+            let report = inspect(&[], false, &[("lib/armeabi-v7a/libUE4.so", &bytes)]);
+            let unreal = report.unreal.unwrap();
+            assert_eq!((&*unreal.version, unreal.major), ("4.27", Some(4)));
+            assert!(!unreal.debuggable && unreal.configuration.is_empty());
+        }
+        // Its files alone are no reason to call a game Unreal.
+        let report = inspect(&notes, true, &[("assets/a.pak", b"x")]);
+        assert_eq!(report.kind, Kind::Unknown);
+        let report = inspect(&notes, true, &[("lib/x86_64/libUnreal.so", b"x")]);
+        assert_eq!(report.kind, Kind::Detected(EngineKind::Unreal));
+        let report = inspect(&notes, true, &[library, ("assets/js/plugins.js", b"x")]);
+        assert_eq!(report.kind, Kind::Mixed);
+    }
+
+    #[test]
     fn cocos_games_are_found_by_their_library() {
         let dir = tempfile::tempdir().unwrap();
         let check = |files: &[(&str, &[u8])]| {
@@ -479,16 +720,19 @@ mod tests {
             "libEasyAntiCheat.so",
             "PhotonRealtime.dll",
             "BattlEye",
+            "libgmesdk.so",
+            "libEOSSDK.so",
         ] {
             let library = format!("lib/arm64-v8a/{marker}");
             for entries in [
                 ["assets/project.binary", &library],
                 [&library, "assets/project.binary"],
+                ["lib/arm64-v8a/libUnreal.so", &library],
             ] {
                 assert_eq!(check(&entries, b"fixture").unwrap_err(), BLOCKED);
             }
         }
-        let manifest: Vec<_> = "com.epicgames.ue4"
+        let manifest: Vec<_> = "com.epicgames.ue4 PhotonRealtime"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();

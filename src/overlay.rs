@@ -277,7 +277,11 @@ impl Overlay {
         let (tx, pad_init) = std::sync::mpsc::channel();
         #[cfg(target_os = "linux")]
         std::thread::spawn(move || {
-            let _ = tx.send(Gilrs::new().map_err(|e| e.to_string()));
+            // It never ends the thread that waits for controllers, and tests
+            // make a trainer for each screen.
+            if !cfg!(test) {
+                let _ = tx.send(Gilrs::new().map_err(|e| e.to_string()));
+            }
         });
         let mut overlay = Self {
             gamescope: *crate::GAMESCOPE,

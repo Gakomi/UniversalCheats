@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     detector::{Engine, UnityBackend},
     launchers::App,
-    state::{Actor, Named, UnityRow},
+    state::{Access, Actor, Method, Named, Opened, Part, UnityRow, World},
 };
 
 /// Draws the trainer on a Steam Deck. Returns every visible text with its
@@ -825,6 +825,32 @@ fn screens() -> Vec<Screen> {
         ),
         ("godot", godot, Scripts::Godot, &["Autoloads & Globals"]),
         (
+            "world",
+            EngineKind::Unreal,
+            Scripts::Unavailable,
+            &["World"],
+        ),
+        (
+            "world-actor",
+            EngineKind::Unreal,
+            Scripts::Unavailable,
+            &["World"],
+        ),
+        (
+            "world-functions",
+            EngineKind::Unreal,
+            Scripts::Unavailable,
+            &["World", "Functions (3) · experimental", "Choose"],
+        ),
+        ("devices", mv, Scripts::Unavailable, &[]),
+        (
+            "devices-game",
+            mv,
+            Scripts::Unavailable,
+            &["Ways to connect"],
+        ),
+        ("devices-patch", mv, Scripts::Unavailable, &[]),
+        (
             "memory",
             EngineKind::GenericMemory,
             Scripts::Memory,
@@ -865,6 +891,116 @@ fn screens() -> Vec<Screen> {
     ]
 }
 
+/// What a screen needs beside the usual values.
+fn prepare(name: &str, trainer: &mut Trainer) {
+    if name.starts_with("devices") {
+        trainer.session = None;
+        trainer.game = None;
+        trainer.phone_tab = true;
+        trainer.phones = phone::Phones::test(name);
+    }
+    if !name.starts_with("world") {
+        return;
+    }
+    let part = |number: i64, name: &str, class: &str| Part {
+        number,
+        name: name.into(),
+        class: class.into(),
+        level: "PersistentLevel".into(),
+    };
+    let method = |name: &str, inputs: &[(&str, &str)], problem: &str| Method {
+        name: name.into(),
+        class: "BP_ThirdPersonCharacter_C".into(),
+        inputs: inputs
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
+        outputs: vec![("ReturnValue".into(), "Bool".into())],
+        problem: problem.into(),
+    };
+    let actor = part(
+        7,
+        "BP_ThirdPersonCharacter_C_0",
+        "BP_ThirdPersonCharacter_C",
+    );
+    let mut world = World {
+        name: "ThirdPersonExampleMap".into(),
+        levels: vec!["PersistentLevel".into()],
+        actors: 512,
+        matching: 512,
+        parts: vec![actor.clone(); 200],
+        open: None,
+        objects: 61_204,
+        access: Access::Calls,
+    };
+    if name != "world" {
+        world.open = Some(Opened {
+            part: actor.clone(),
+            bases: [
+                "BP_ThirdPersonCharacter_C",
+                "Character",
+                "Pawn",
+                "Actor",
+                "Object",
+            ]
+            .map(String::from)
+            .into(),
+            outer: Some(part(3, "PersistentLevel", "Level")),
+            components: (0..7)
+                .map(|i| {
+                    part(
+                        20 + i,
+                        "CharacterMovementComponent",
+                        "CharacterMovementComponent",
+                    )
+                })
+                .collect(),
+            functions: vec![
+                method(
+                    "K2_SetActorLocation",
+                    &[("X", "Double"), ("bSweep", "Bool"), ("Target", "List")],
+                    "",
+                ),
+                method(
+                    "ServerMove",
+                    &[("X", "Float")],
+                    "It belongs to online play.",
+                ),
+                method("Jump", &[], ""),
+            ],
+        });
+    }
+    let mut state = trainer.state.lock().unwrap();
+    state.unity.world = Some(world);
+    let mut rows = Vec::new();
+    for (id, name, kind, value) in [
+        ("a", "Health", "Float", "86.5"),
+        ("b", "CharacterMovement", "Object", "CharMoveComp"),
+        ("c", "RelativeLocation.X", "Double", "-1210.25"),
+        ("d", "MovementMode", "Enum", "MOVE_Walking"),
+        ("e", "Tag", "Name", "Player"),
+        (
+            "f",
+            "Title",
+            "Text",
+            "The hero of a rather long story that does not end",
+        ),
+    ] {
+        rows.push(UnityRow {
+            id: id.into(),
+            group: "world".into(),
+            owner: actor.name.clone(),
+            class_name: actor.class.clone(),
+            instance: 7,
+            name: name.into(),
+            kind: kind.into(),
+            value: value.into(),
+            previous: None,
+        });
+    }
+    state.unity.rows.extend(rows);
+}
+
 /// The window above a game on a small and a usual phone, held either way.
 #[test]
 fn everything_fits_above_a_game() {
@@ -877,6 +1013,7 @@ fn everything_fits_above_a_game() {
         for size in [[340., 480.], [370., 685.], [480., 324.], [685., 370.]] {
             let ctx = egui::Context::default();
             let mut trainer = demo(engine, "Star Voyage", scripts.clone());
+            prepare(name, &mut trainer);
             trainer.install_style(&ctx);
             shapes(&ctx, &mut trainer, egui::vec2(411., 860.), 2., clicks);
             let (shapes, _) = shapes(&ctx, &mut trainer, size.into(), 2., &[]);
@@ -909,14 +1046,15 @@ fn draw_screens() {
     let only = std::env::var("UNIVERSALCHEATS_SHOT").unwrap_or_default();
     for (size, scale, device) in [desktop, deck, phone] {
         for (name, engine, scripts, clicks) in screens() {
-            let name = format!("{device}-{name}");
-            if !name.contains(&only) {
+            let file = format!("{device}-{name}");
+            if !file.contains(&only) {
                 continue;
             }
             let ctx = egui::Context::default();
             let mut trainer = demo(engine, "Star Voyage", scripts);
+            prepare(name, &mut trainer);
             trainer.install_style(&ctx);
-            if matches!(clicks, [] | ["Settings"]) {
+            if ["home", "settings"].contains(&name) {
                 trainer.session = None;
                 trainer.library = App::samples("Star Voyage");
                 trainer.recent.games = [
@@ -941,7 +1079,7 @@ fn draw_screens() {
                 height: image.size[1] as u32,
                 rgba: image.as_raw().to_vec(),
             };
-            let file = folder.join(name + ".png");
+            let file = folder.join(file + ".png");
             std::fs::write(file, data.to_png_bytes().unwrap()).unwrap();
         }
     }

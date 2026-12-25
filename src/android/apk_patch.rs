@@ -323,6 +323,7 @@ fn hex(sha: Sha256) -> String {
     sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(any(target_os = "android", test))]
 /// Rebuild the original APK, byte for byte, from a patched one.
 pub fn restore(
     patched: &Path,

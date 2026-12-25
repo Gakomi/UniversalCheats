@@ -31,7 +31,6 @@ mod memory;
 #[cfg(target_os = "windows")]
 #[path = "wolfrpg/windows.rs"]
 mod memory;
-#[cfg(any(target_os = "android", test))]
 pub(super) mod remote;
 mod route;
 #[cfg(not(target_os = "android"))]
@@ -109,7 +108,10 @@ const CHUNK: usize = 1024 * 1024;
 const SHOWN: usize = 500;
 const MAX_MATCHES: usize = 5_000_000;
 /// Largest copy of a game's memory made to search for an unknown value.
-const MAX_COPY: u64 = if cfg!(target_os = "android") {
+const MAX_COPY: u64 = if cfg!(test) {
+    // Tests search their own process, in which all the others run as well.
+    8192
+} else if cfg!(target_os = "android") {
     512
 } else {
     1024
@@ -136,7 +138,6 @@ pub(super) enum Role {
     /// A game that has a bridge as well, which decides when the session ends.
     Beside,
     /// An Android app with a bridge that only passes its memory on.
-    #[cfg(any(target_os = "android", test))]
     App,
 }
 
@@ -338,8 +339,7 @@ fn stamp(header: &[u8]) -> u32 {
 }
 
 /// Addresses, access and file of one line of `/proc/<pid>/maps`.
-#[cfg(any(not(target_os = "windows"), test))]
-fn mapping(line: &str) -> Option<(Range<u64>, &str, &str)> {
+pub(super) fn mapping(line: &str) -> Option<(Range<u64>, &str, &str)> {
     let mut fields = line.splitn(6, ' ');
     let (start, end) = fields.next()?.split_once('-')?;
     let access = fields.next()?;

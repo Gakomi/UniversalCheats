@@ -10,6 +10,7 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 # Embedded in the trainer, which adds them to games.
 bash android/unity_bridge_native/build.sh
 bash android/cocos_bridge_native/build.sh
+bash android/unreal_bridge_native/build.sh
 cargo build --locked --release --lib --target aarch64-linux-android
 out=target/release/apk
 mkdir -p "$out"

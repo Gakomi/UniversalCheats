@@ -255,6 +255,30 @@ pub struct Session {
     status: watch::Receiver<Status>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<io::Result<String>>>,
+    /// Works beside the session and ends after it.
+    #[cfg(not(target_os = "android"))]
+    companion: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// Tells the user how far a game is that is still on its way here.
+#[cfg(not(target_os = "android"))]
+pub struct Reporter(watch::Sender<Status>);
+
+#[cfg(not(target_os = "android"))]
+impl Reporter {
+    pub fn connected(&self) -> bool {
+        self.0.borrow().connected
+    }
+
+    pub fn say(&self, text: &str) {
+        self.0.send_if_modified(|status| {
+            let new = !status.connected && status.text != text;
+            if new {
+                status.text = text.into();
+            }
+            new
+        });
+    }
 }
 
 impl Session {
@@ -283,6 +307,8 @@ impl Session {
             status,
             stop: Some(stop),
             worker: Some(worker),
+            #[cfg(not(target_os = "android"))]
+            companion: None,
         };
         (session, sent)
     }
@@ -370,12 +396,19 @@ impl Session {
         if let Some(tx) = self.stop.take() {
             let _ = tx.send(());
         }
-        match self.worker.take() {
+        let result = match self.worker.take() {
             Some(w) => w
                 .join()
                 .map_err(|_| io::Error::other("Bridge worker stopped unexpectedly."))?,
             None => Ok("Disconnected".into()),
-        }
+        };
+        #[cfg(not(target_os = "android"))]
+        drop(self.companion.take());
+        result
+    }
+    #[cfg(not(target_os = "android"))]
+    pub fn accompany(&mut self, companion: impl std::any::Any + Send) {
+        self.companion = Some(Box::new(companion));
     }
 }
 
@@ -392,8 +425,10 @@ pub(super) enum Mode {
     #[cfg(not(target_os = "android"))]
     Memory,
     /// A game whose bridge only passes its memory on.
-    #[cfg(any(target_os = "android", test))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     App,
+    /// The same for Unreal games on Android, whose objects the trainer knows.
+    UnrealApp,
     Godot,
     Unreal,
     Unity,
@@ -478,8 +513,9 @@ pub(super) fn launch_and_connect(
             Installation::Files(unity::install(game, &path)?)
         }
         Mode::Godot => Installation::Files(godot::install(game, &path)?),
-        #[cfg(any(target_os = "android", test))]
-        Mode::App => return Err(io::Error::other("This game is not started here.")),
+        Mode::App | Mode::UnrealApp => {
+            return Err(io::Error::other("This game is not started here."));
+        }
         #[cfg(not(target_os = "android"))]
         Mode::Memory => {
             #[cfg(target_os = "linux")]
@@ -640,6 +676,8 @@ pub(super) fn launch_and_connect(
         status,
         stop: Some(stop),
         worker: Some(worker),
+        #[cfg(not(target_os = "android"))]
+        companion: None,
     })
 }
 
@@ -672,6 +710,8 @@ pub(super) fn attach(
         status,
         stop: Some(stop),
         worker: Some(worker),
+        #[cfg(not(target_os = "android"))]
+        companion: None,
     })
 }
 
@@ -701,16 +741,42 @@ pub(super) fn beside(exe: std::path::PathBuf, state: SharedState) -> io::Result<
         status,
         stop: Some(stop),
         worker: Some(worker),
+        #[cfg(not(target_os = "android"))]
+        companion: None,
     })
 }
 
 /// Serve a game that already contains its bridge and is started separately.
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 pub(super) fn listen(
     mode: Mode,
     token: &str,
     state: SharedState,
     settings: SharedSettings,
+) -> io::Result<Session> {
+    let (tx, status) = watch::channel(Status::new("Waiting for game…"));
+    listen_as(mode, token, state, settings, tx, status)
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn listen_with_reporter(
+    mode: Mode,
+    token: &str,
+    state: SharedState,
+    settings: SharedSettings,
+) -> io::Result<(Session, Reporter)> {
+    let (tx, status) = watch::channel(Status::new("Waiting for game…"));
+    let session = listen_as(mode, token, state, settings, tx.clone(), status)?;
+    Ok((session, Reporter(tx)))
+}
+
+fn listen_as(
+    mode: Mode,
+    token: &str,
+    state: SharedState,
+    settings: SharedSettings,
+    tx: watch::Sender<Status>,
+    status: watch::Receiver<Status>,
 ) -> io::Result<Session> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -720,7 +786,6 @@ pub(super) fn listen(
         .block_on(TcpListener::bind(("127.0.0.1", port)))
         .map_err(|e| io::Error::other(format!("Cannot bind 127.0.0.1:{port}: {e}")))?;
     let (stop, stopped) = oneshot::channel();
-    let (tx, status) = watch::channel(Status::new("Waiting for game…"));
     *state.lock().unwrap() = GameState::default();
     let token = token.to_owned();
     let worker = thread::Builder::new()
@@ -730,8 +795,8 @@ pub(super) fn listen(
                 tokio::select! {
                     _ = stopped => Ok("Disconnected. The game can keep running.".into()),
                     result = async {
-                        if mode == Mode::App {
-                            return serve_app(listener, token, state, tx).await;
+                        if matches!(mode, Mode::App | Mode::UnrealApp) {
+                            return serve_app(listener, token, state, tx, mode).await;
                         }
                         serve(listener, token, state, tx, mode, settings).await
                     } => result,
@@ -743,6 +808,8 @@ pub(super) fn listen(
         status,
         stop: Some(stop),
         worker: Some(worker),
+        #[cfg(not(target_os = "android"))]
+        companion: None,
     })
 }
 
@@ -819,19 +886,24 @@ fn forget_addresses(state: &SharedState) {
 }
 
 /// Works on the memory of an app until it closes, again and again.
-#[cfg(any(target_os = "android", test))]
 async fn serve_app(
     listener: TcpListener,
     token: String,
     state: SharedState,
     status: watch::Sender<Status>,
+    mode: Mode,
 ) -> io::Result<String> {
-    use super::generic_memory::{remote::Remote, run};
+    use super::{
+        generic_memory::{remote::Remote, run},
+        unreal_android,
+    };
     use tokio_util::codec::{Framed, LinesCodec};
-    /// Ends a read which waits for a game that Android has stopped.
-    struct HangUp(std::net::TcpStream);
+    /// Ends a read which waits for a game that Android has stopped. Before that,
+    /// the other thread has a moment to leave the game as it was.
+    struct HangUp(std::net::TcpStream, std::sync::mpsc::Receiver<()>);
     impl Drop for HangUp {
         fn drop(&mut self) {
+            let _ = self.1.recv_timeout(Duration::from_millis(1500));
             let _ = self.0.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -839,20 +911,26 @@ async fn serve_app(
         let (stream, _) = listener.accept().await?;
         let stream = stream.into_std()?;
         stream.set_nonblocking(false)?;
-        let _hang_up = HangUp(stream.try_clone()?);
+        let (over, wait) = std::sync::mpsc::channel::<()>();
+        let _hang_up = HangUp(stream.try_clone()?, wait);
         let (session, side) = tokio::io::duplex(1024 * 1024);
         let (greeted, ready) = oneshot::channel();
         let token = token.clone();
         thread::Builder::new()
             .name("game-memory".into())
             .spawn(move || {
+                let _over = over;
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build();
                 match (Remote::greet(stream, &token), runtime) {
                     (Ok(game), Ok(runtime)) => {
                         let _ = greeted.send(());
-                        runtime.block_on(run(game, side, "", Role::App));
+                        if mode == Mode::UnrealApp {
+                            runtime.block_on(unreal_android::run(game, side));
+                        } else {
+                            runtime.block_on(run(game, side, "", Role::App));
+                        }
                     }
                     (Err(e), _) | (_, Err(e)) => eprintln!("Game refused: {e}"),
                 }

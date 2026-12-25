@@ -4,6 +4,8 @@
 //! nothing in the game's own manifest is lost or normalized.
 
 const NAME: u32 = 0x0101_0003;
+const DEBUGGABLE: u32 = 0x0101_000f;
+const VALUE: u32 = 0x0101_0024;
 const CLEARTEXT: u32 = 0x0101_04ec;
 const SECURITY_CONFIG: u32 = 0x0101_0527;
 const NONE: u32 = u32::MAX;
@@ -364,6 +366,38 @@ pub fn package(data: &[u8]) -> Result<(String, bool)> {
     Ok((package, split))
 }
 
+/// What a game says about itself.
+#[derive(Default)]
+pub struct Facts {
+    /// Its developer allows others to look into it while it runs.
+    pub debuggable: bool,
+    /// Names and texts of its `meta-data`.
+    pub notes: Vec<(String, String)>,
+}
+
+pub fn facts(data: &[u8]) -> Result<Facts> {
+    let manifest = Manifest::parse(data)?;
+    let mut facts = Facts::default();
+    for node in manifest.nodes.iter().filter(|n| n.kind == START) {
+        let element = manifest.element(node)?;
+        let attributes = manifest.attributes(node)?;
+        let find = |resource: u32| {
+            let mut all = attributes.iter();
+            all.find(|a| manifest.resource(a) == Some(resource))
+        };
+        if element == "application" {
+            facts.debuggable = find(DEBUGGABLE).is_some_and(|a| a.kind == TYPE_BOOL && a.data != 0);
+        } else if element == "meta-data"
+            && let (Some(name), Some(value)) = (find(NAME), find(VALUE))
+        {
+            facts
+                .notes
+                .push((manifest.value(name), manifest.value(value)));
+        }
+    }
+    Ok(facts)
+}
+
 /// Add missing permissions. With `cleartext`, let a WebView open `ws://`.
 pub fn edit(data: &[u8], permissions: &[&str], cleartext: bool) -> Result<Vec<u8>> {
     let mut xml = Manifest::parse(data)?;
@@ -479,6 +513,44 @@ pub fn sample(utf8: bool, package: &str, split: bool) -> Vec<u8> {
         end(2, application),
         end(1, manifest),
     ];
+    xml.finish()
+}
+
+/// The manifest of an Unreal game, with these notes.
+#[cfg(test)]
+pub fn unreal_sample(debuggable: bool, notes: &[(&str, &str)]) -> Vec<u8> {
+    let mut xml = Manifest::parse(&sample(true, "com.example.unreal", false)).unwrap();
+    let (name, value) = (xml.attribute(NAME, "name"), xml.attribute(VALUE, "value"));
+    let flag = xml.attribute(DEBUGGABLE, "debuggable").unwrap();
+    let (name, value) = (name.unwrap(), value.unwrap());
+    let (application, meta) = (xml.string("application"), xml.string("meta-data"));
+    let namespace = xml.string(ANDROID);
+    let mut nodes = vec![start(
+        2,
+        NONE,
+        application,
+        &[Attribute {
+            namespace,
+            name: flag,
+            raw: NONE,
+            kind: TYPE_BOOL,
+            data: if debuggable { NONE } else { 0 },
+        }],
+    )];
+    for note in notes {
+        let texts = [(name, note.0), (value, note.1)].map(|(name, text)| {
+            let text = xml.string(text);
+            Attribute {
+                namespace,
+                name,
+                raw: text,
+                kind: TYPE_STRING,
+                data: text,
+            }
+        });
+        nodes.extend([start(3, NONE, meta, &texts), end(3, meta)]);
+    }
+    xml.nodes.splice(1..2, nodes);
     xml.finish()
 }
 

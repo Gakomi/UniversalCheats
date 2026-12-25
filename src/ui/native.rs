@@ -7,7 +7,7 @@ use super::{
 use crate::{
     android_native::{
         axml, bubble,
-        inspector::{self, Kind},
+        inspector::{self, Kind, Unreal},
         jobs::{App, Folders, Job},
         patch::Signer,
     },
@@ -38,7 +38,12 @@ fn total(files: &[PathBuf]) -> u64 {
     files.iter().map(size).sum()
 }
 
-type Found = Result<Kind, String>;
+/// The engine of an app, and all that is known about it if it is Unreal.
+type Found = Result<(Kind, Option<Unreal>), String>;
+
+fn inspect(apks: &[PathBuf]) -> Found {
+    inspector::inspect(apks).map(|report| (report.kind, report.unreal))
+}
 
 enum Scanned {
     Apps(Vec<App>, Vec<Job>),
@@ -174,7 +179,7 @@ fn scan(host: Host, folders: Folders) -> Receiver<Scanned> {
             return;
         }
         for app in apps {
-            let kind = inspector::inspect(&app.apks).map(|report| report.kind);
+            let kind = inspect(&app.apks);
             if tx.send(Scanned::Kind(app.package, kind)).is_err() {
                 return;
             }
@@ -203,8 +208,8 @@ fn build(
 fn badge(kind: Option<&Found>) -> (&str, Color32) {
     match kind {
         None => ("Checking…", theme::MUTED),
-        Some(Ok(Kind::Supported(engine))) => (engine.label(), theme::engine(*engine)),
-        Some(Ok(kind)) => (kind.label(), theme::MUTED),
+        Some(Ok((Kind::Supported(engine), _))) => (engine.label(), theme::engine(*engine)),
+        Some(Ok((kind, _))) => (kind.label(), theme::MUTED),
         Some(Err(e)) if e == inspector::BLOCKED => {
             ("Blocked: anti-cheat or multiplayer", theme::ROSE)
         }
@@ -623,7 +628,7 @@ impl Native {
         let mut shown = 0;
         for app in found {
             let kind = self.kinds.get(&app.package);
-            if supported && !matches!(kind, Some(Ok(Kind::Supported(_)))) {
+            if supported && !matches!(kind, Some(Ok((Kind::Supported(_), _)))) {
                 continue;
             }
             shown += 1;
@@ -633,7 +638,7 @@ impl Native {
         }
         if shown == 0 && self.scan.is_none() {
             ui.weak(if supported {
-                "No supported games found. RPG Maker MV/MZ, Ren'Py, Unity and Godot 3/4 games can be patched."
+                "No supported games found. RPG Maker MV/MZ, Ren'Py, Unity, Unreal, Godot 3/4 and Cocos2d-x games can be patched."
             } else {
                 "No apps found."
             });
@@ -693,8 +698,7 @@ impl Native {
                         16 << 20,
                     )?;
                     let (package, _) = axml::package(&manifest)?;
-                    let kind =
-                        inspector::inspect(std::slice::from_ref(&path)).map(|report| report.kind);
+                    let kind = inspect(std::slice::from_ref(&path));
                     Ok(Selected::File {
                         path,
                         package,
@@ -750,6 +754,9 @@ impl Native {
             "Size",
             format!("{} MB", total(&app.apks).div_ceil(1 << 20)),
         );
+        if let Some(Ok((_, Some(unreal)))) = &kind {
+            metadata(ui, "Engine", unreal.label());
+        }
         let engine = match kind {
             None => {
                 ui.spinner();
@@ -759,12 +766,12 @@ impl Native {
                 banner(ui, &reason);
                 return None;
             }
-            Some(Ok(Kind::Supported(engine))) => engine,
-            Some(Ok(kind)) => {
+            Some(Ok((Kind::Supported(engine), _))) => engine,
+            Some(Ok((kind, _))) => {
                 banner(
                     ui,
                     &format!(
-                        "{} cannot be patched on Android. Supported: RPG Maker MV/MZ, Ren'Py, Unity, Godot 3/4 and Cocos2d-x.",
+                        "{} cannot be patched on Android. Supported: RPG Maker MV/MZ, Ren'Py, Unity, Unreal Engine 4/5, Godot 3/4 and Cocos2d-x.",
                         kind.label()
                     ),
                 );

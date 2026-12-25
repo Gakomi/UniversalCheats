@@ -12,8 +12,10 @@ use crate::{
 };
 use eframe::egui::{self, Ui};
 
-const TABS: usize = 4;
+const TABS: usize = 5;
 const SEARCH: usize = 3;
+/// Only for Unreal games on Android.
+const WORLD: usize = 4;
 /// How many values a bulk lock may follow by name.
 const FOLLOWED: usize = 64;
 
@@ -27,19 +29,28 @@ pub(super) struct Inspector {
     lookup: String,
     class: String,
     bulk: Bulk,
+    world: super::world::Page,
     /// The rows this connection was asked to send.
     view: Option<&'static str>,
 }
 
 impl Inspector {
-    pub(super) fn tabs(&mut self, ui: &mut Ui, quick: &mut Quick, engine: EngineKind) {
+    pub(super) fn tabs(&mut self, ui: &mut Ui, quick: &mut Quick, engine: EngineKind, world: bool) {
         let (globals, inspector) = match engine {
             EngineKind::Unreal => ("Globals", "Object & Property Inspector"),
             EngineKind::Godot { .. } => ("Autoloads & Globals", "Node & Property Inspector"),
             _ => ("PlayerPrefs", "Class & Object Inspector"),
         };
-        let titles = ["Speed & TimeScale", globals, inspector, "Search by Value"];
-        for (i, title) in titles.into_iter().enumerate() {
+        let titles = [
+            "Speed & TimeScale",
+            globals,
+            inspector,
+            "Search by Value",
+            "World",
+        ];
+        let shown = if world { TABS } else { WORLD };
+        self.tab = self.tab.min(shown - 1);
+        for (i, title) in titles.into_iter().enumerate().take(shown) {
             quick::tab(ui, quick, &mut self.tab, i, title);
         }
     }
@@ -61,6 +72,7 @@ impl Inspector {
             1 if matches!(engine, EngineKind::Unity(_)) => "pref",
             1 => "global",
             2 => "field",
+            WORLD => "world",
             _ => MATCH,
         };
         if self.view != Some(view)
@@ -119,6 +131,12 @@ impl Inspector {
         let mut scanned = None;
         if !data.message.is_empty() {
             widgets::banner(ui, &data.message);
+        }
+        if self.tab == WORLD {
+            let Some(world) = &data.world else { return };
+            if !self.world.show(ui, world, &mut |edit| send(held, edit)) {
+                return;
+            }
         }
         if self.tab == 0 {
             ui.collapsing("Advanced · one-time scale and lock", |ui| {
@@ -235,6 +253,7 @@ impl Inspector {
             .filter(|row| match self.tab {
                 1 => row.group == if unity { "pref" } else { "global" },
                 2 => row.group == "field",
+                WORLD => row.group == "world",
                 _ => row.group == MATCH,
             })
             .inspect(|_| total += 1)
@@ -243,6 +262,9 @@ impl Inspector {
                     .map(|text| translator.display_with_original(text));
                 let label = if row.group == "pref" {
                     format!("PlayerPrefs · {name}")
+                } else if row.group == "world" {
+                    // Its object is named above the list.
+                    name
                 } else if godot {
                     // As the game's own scripts would write it.
                     format!("{owner}.{name} · {class} #{}", row.instance)
@@ -307,6 +329,12 @@ impl Inspector {
                             quick.lock_row(ui, data, row, held, &now);
                         }
                         quick.star_row(ui, data, row, held);
+                        if row.group == "world" && row.kind == "Object" && row.value != "None" {
+                            let button = ui.add(widgets::chip("→"));
+                            if button.on_hover_text("Open this object").clicked() {
+                                send(held, command("follow", &row.id, "", String::new()));
+                            }
+                        }
                         ui.weak(&row.kind);
                         if let Some(edit) = quick.editor.show(ui, &now, &row.name) {
                             send(held, edit);

@@ -4,7 +4,6 @@ mod injector;
 mod launcher;
 mod mailbox;
 mod mv_mz;
-#[cfg(any(target_os = "android", test))]
 pub mod native;
 mod provision;
 mod recovery;
@@ -14,6 +13,7 @@ mod rpgm;
 mod session;
 mod unity;
 mod unreal;
+mod unreal_android;
 mod wolf_labels;
 #[cfg(not(target_os = "android"))]
 mod wolfrpg;
@@ -31,6 +31,8 @@ pub use launcher::LaunchOptions;
 #[cfg(target_os = "linux")]
 pub use launcher::{Runner, proton_scripts};
 pub use recovery::{has_backup, restore_backup};
+#[cfg(not(target_os = "android"))]
+pub use session::Reporter;
 pub use session::{Edit, Health, Session};
 use std::io;
 pub use wolf_labels::{DatabaseLabel, database_labels};

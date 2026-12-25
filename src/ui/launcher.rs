@@ -294,6 +294,20 @@ impl Trainer {
                 return;
             }
         }
+        #[cfg(not(target_os = "android"))]
+        {
+            let package = recent
+                .path
+                .to_str()
+                .and_then(|p| p.strip_prefix(super::phone::PREFIX));
+            self.phone_tab = package.is_some();
+            if let Some(package) = package {
+                self.game = None;
+                self.message.clear();
+                self.phones.choose(package, launch);
+                return;
+            }
+        }
         if !recent.path.exists() {
             self.message = format!("The game is no longer at {}.", recent.path.display());
             return;
@@ -387,8 +401,44 @@ impl Trainer {
         }
     }
 
+    /// The games of this computer, or those of a phone.
     #[cfg(not(target_os = "android"))]
     fn picker(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (phone, title) in [(false, "This Computer"), (true, "Unreal Games on a Phone")] {
+                if widgets::tab(ui, self.phone_tab == phone, title).clicked()
+                    && self.phone_tab != phone
+                {
+                    self.phone_tab = phone;
+                    self.game = None;
+                    self.message.clear();
+                    self.quick = Default::default();
+                }
+            }
+        });
+        if !self.phone_tab {
+            return self.computer(ui);
+        }
+        let connected = self.phones.show(ui, &self.state, &self.options.settings);
+        if let Some(super::phone::Connected {
+            game,
+            session,
+            title,
+        }) = connected
+        {
+            self.options.steam_id = None;
+            self.options.epic = None;
+            self.show_game(&game, title.clone());
+            self.selection = game.root.clone();
+            self.game = Some(game);
+            self.message.clear();
+            self.session = Some(session);
+            self.started(title);
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn computer(&mut self, ui: &mut Ui) {
         if self.session.is_none() {
             let mut selected = None;
             ui.horizontal_wrapped(|ui| {
@@ -508,6 +558,13 @@ impl Trainer {
         let idle = self.session.is_none();
         #[cfg(target_os = "android")]
         if idle && !self.windows_tab {
+            if !self.message.is_empty() {
+                banner(ui, &self.message);
+            }
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        if idle && self.phone_tab {
             if !self.message.is_empty() {
                 banner(ui, &self.message);
             }

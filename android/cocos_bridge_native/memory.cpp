@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <link.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -33,6 +34,10 @@ namespace {
 
 const char* const GAME = "libuniversalcheats_main.so";
 constexpr size_t PART = 256 * 1024, MOST_READS = 4096, MOST_WRITTEN = 64;
+
+/// What an engine adds, and whose memory this is: another process for the agent.
+const Engine* engine = nullptr;
+pid_t process = 0;
 
 /// What is copied out of the game, and what is written into it. Neither is on
 /// the heap, where the trainer would find every value a second time.
@@ -95,6 +100,8 @@ std::string sha256(std::string text) {
 
 // --- The connection -----------------------------------------------------------
 
+}
+
 bool send_all(int socket, const void* data, size_t size) {
     auto* next = static_cast<const char*>(data);
     while (size > 0) {
@@ -118,6 +125,8 @@ bool receive_all(int socket, void* data, size_t size) {
     }
     return true;
 }
+
+namespace {
 
 bool receive_line(int socket, std::string& line) {
     line.clear();
@@ -175,23 +184,26 @@ bool greet(int socket, const std::string& token) {
 
     Image image;
     dl_iterate_phdr(visit, &image);
-    char about[256];
-    snprintf(about, sizeof about, "%s {\"begin\":%llu,\"end\":%llu,\"own_begin\":%llu,\"own_end\":%llu,\"wide\":%s}\n",
+    char about[320];
+    snprintf(about, sizeof about, "%s {\"begin\":%llu,\"end\":%llu,\"own_begin\":%llu,\"own_end\":%llu,\"wide\":%s,\"pid\":%d,\"hook\":%s}\n",
              sha256("game " + token + both).c_str(), (unsigned long long)image.begin, (unsigned long long)image.end,
-             (unsigned long long)uintptr_t(&own), (unsigned long long)uintptr_t(&own + 1), sizeof(void*) == 8 ? "true" : "false");
+             (unsigned long long)uintptr_t(&own), (unsigned long long)uintptr_t(&own + 1), sizeof(void*) == 8 ? "true" : "false",
+             int(process), engine ? "true" : "false");
     if (!send_all(socket, about, strlen(about))) return false;
     setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &forever, sizeof forever);
     return true;
 }
 
-// The kernel copies, so memory that is gone is an error instead of a crash.
+}
 
 size_t copy(bool write, uint64_t address, void* data, size_t size) {
     if (address > UINTPTR_MAX) return 0;
     const iovec here{data, size}, there{reinterpret_cast<void*>(uintptr_t(address)), size};
-    const long count = syscall(write ? SYS_process_vm_writev : SYS_process_vm_readv, long(getpid()), &here, 1L, &there, 1L, 0L);
+    const long count = syscall(write ? SYS_process_vm_writev : SYS_process_vm_readv, long(process), &here, 1L, &there, 1L, 0L);
     return count > 0 ? size_t(count) : 0;
 }
+
+namespace {
 
 /// Every part begins with its size. One that is shorter than it could be is the
 /// last one of this answer. Small answers are sent together.
@@ -218,7 +230,9 @@ bool send_memory(int socket, uint32_t count) {
 
 bool send_maps(int socket) {
     std::string text;
-    const int file = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    char name[32];
+    snprintf(name, sizeof name, "/proc/%d/maps", int(process));
+    const int file = open(name, O_RDONLY | O_CLOEXEC);
     char part[4096];
     for (ssize_t count; file >= 0 && (count = read(file, part, sizeof part)) > 0;) text.append(part, size_t(count));
     if (file >= 0) close(file);
@@ -250,32 +264,59 @@ bool answer(int socket) {
         if (possible && speed >= 0.25f && speed <= 10) clock->speed = speed;
         return send_all(socket, &possible, 1);
     }
-    default: return false;
+    default: return engine && engine->answer(socket, what);
     }
 }
 
-void* serve(void*) {
-    const std::string token = trainer::token();
-    if (token.empty()) return nullptr;
-    platform::sleep(1000);
-    for (;;) {
+/// One connection, from the handshake until the trainer or the game is gone.
+void talk(int socket, const std::string& token) {
+    fcntl(socket, F_SETFL, fcntl(socket, F_GETFL) & ~O_NONBLOCK);
+    if (greet(socket, token))
+        while (answer(socket))
+            if (process != getpid() && kill(process, 0) != 0 && errno == ESRCH) break;
+    if (Clock* const clock = game_clock) clock->speed = 1;
+    if (engine) engine->left();
+    platform::hang_up(socket);
+}
+
+/// What the network thread needs. It frees this when it ends.
+struct Session {
+    std::string token;
+    bool once;
+};
+
+void* serve(void* data) {
+    auto* const session = static_cast<Session*>(data);
+    if (!session->once) platform::sleep(1000);
+    for (int missed = 0; !session->once || missed < 30; missed++) {
         const int socket = platform::dial(trainer::PORT);
         if (socket >= 0) {
-            fcntl(socket, F_SETFL, fcntl(socket, F_GETFL) & ~O_NONBLOCK);
-            if (greet(socket, token))
-                while (answer(socket)) {}
-            if (Clock* const clock = game_clock) clock->speed = 1;
-            platform::hang_up(socket);
+            talk(socket, session->token);
+            if (session->once) break;
         }
-        platform::sleep(2000);
+        platform::sleep(session->once ? 500 : 2000);
     }
+    delete session;
+    return nullptr;
 }
 
 }
 
-void start() {
+bool serve(pid_t of, const std::string& token) {
+    process = of;
+    const int socket = platform::dial(trainer::PORT);
+    if (socket < 0) return false;
+    talk(socket, token);
+    return true;
+}
+
+void start(const Engine* own_engine, const std::string& token) {
+    process = getpid();
+    engine = own_engine;
+    auto* const session = new Session{token.empty() ? trainer::token() : token, !token.empty()};
     pthread_t thread;
-    if (pthread_create(&thread, nullptr, serve, nullptr) == 0) pthread_detach(thread);
+    if (!session->token.empty() && pthread_create(&thread, nullptr, serve, session) == 0) pthread_detach(thread);
+    else delete session;
 }
 
 }

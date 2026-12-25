@@ -65,6 +65,8 @@ pub(super) fn valid(kind: &str, value: &str) -> bool {
         "Float" => value.parse::<f32>().is_ok_and(f32::is_finite),
         "Bool" => value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false"),
         "String" => true,
+        // Names of Unreal, which the game looks up.
+        "Enum" | "Name" | "Object" => value.len() <= 1024,
         _ => false,
     }
 }
@@ -106,7 +108,10 @@ pub(super) fn text(now: &Edit) -> String {
 pub(super) fn is_number(now: &Edit) -> bool {
     match now {
         Edit::Store { value, .. } | Edit::Variable { value, .. } => value.is_number(),
-        Edit::Unity { kind, .. } => !matches!(kind.as_str(), "Bool" | "String"),
+        Edit::Unity { kind, .. } => !matches!(
+            kind.as_str(),
+            "Bool" | "String" | "Enum" | "Name" | "Object" | "Text" | "Reference"
+        ),
         _ => flag(now).is_none(),
     }
 }
@@ -145,7 +150,7 @@ pub(super) fn with(now: &Edit, text: &str, step: i64) -> Option<Edit> {
             *value = match kind.as_str() {
                 "String" => text.into(),
                 "Float" | "Double" if step != 0 => decimal()?.to_string(),
-                "Float" | "Double" | "Bool" => trimmed.into(),
+                "Float" | "Double" | "Bool" | "Enum" | "Name" | "Object" => trimmed.into(),
                 _ => whole()?.to_string(),
             };
             if !valid(kind, value) {

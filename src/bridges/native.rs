@@ -46,8 +46,21 @@ const COCOS: [Native; 2] = [
         include_bytes!(concat!(env!("OUT_DIR"), "/cocos-main-armeabi-v7a.so")),
     ),
 ];
+const UNREAL: [Native; 2] = [
+    (
+        "arm64-v8a",
+        include_bytes!(concat!(env!("OUT_DIR"), "/unreal-arm64-v8a.so")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/unreal-main-arm64-v8a.so")),
+    ),
+    (
+        "armeabi-v7a",
+        include_bytes!(concat!(env!("OUT_DIR"), "/unreal-armeabi-v7a.so")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/unreal-main-armeabi-v7a.so")),
+    ),
+];
 /// Cocos2d-x games are one library, which contains V8 if they use JavaScript.
-const LARGEST_LIBRARY: u64 = 256 * 1024 * 1024;
+/// Those of Unreal games are larger, above all in test versions.
+const LARGEST_LIBRARY: u64 = 768 * 1024 * 1024;
 type Native = (&'static str, &'static [u8], &'static [u8]);
 /// Android 17 asks apps that target it for the second one.
 const PERMISSIONS: [&str; 2] = [
@@ -147,9 +160,13 @@ pub fn changes(paths: &[PathBuf], token: &str) -> Result<Changes> {
                 ),
             ]);
         }
-        EngineKind::Unity(_) | EngineKind::Cocos | EngineKind::ChronoTrigger => {
+        EngineKind::Unity(_)
+        | EngineKind::Cocos
+        | EngineKind::ChronoTrigger
+        | EngineKind::Unreal => {
             let (library, builds, limit) = match engine {
                 EngineKind::Unity(_) => ("libuniversalcheats_unity.so", UNITY, LIMIT),
+                EngineKind::Unreal => ("libuniversalcheats_unreal.so", UNREAL, LARGEST_LIBRARY),
                 _ => ("libuniversalcheats_cocos.so", COCOS, LARGEST_LIBRARY),
             };
             for (i, abi, starts) in &report.starters {
@@ -370,7 +387,7 @@ fn compile(source: &str) -> Vec<u8> {
 }
 
 /// Wait for a patched game. It connects by itself once it runs.
-#[cfg_attr(windows, allow(dead_code))] // Its tests need Linux.
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 pub fn connect(
     engine: EngineKind,
     token: &str,
@@ -385,9 +402,24 @@ pub fn connect(
         | EngineKind::Unity(_)
         | EngineKind::ChronoTrigger => session::Mode::Godot,
         EngineKind::Cocos => session::Mode::App,
+        EngineKind::Unreal => session::Mode::UnrealApp,
         _ => return Err(io::Error::other("No Android bridge for this engine.")),
     };
     session::listen(mode, token, state, settings)
+}
+
+#[cfg(not(target_os = "android"))]
+pub const PORT: u16 = rgss::PORT;
+
+/// The same for an Unreal game on another device. What brings it here can tell
+/// the user how far it is.
+#[cfg(not(target_os = "android"))]
+pub fn connect_from_afar(
+    token: &str,
+    state: SharedState,
+    settings: SharedSettings,
+) -> io::Result<(session::Session, session::Reporter)> {
+    session::listen_with_reporter(session::Mode::UnrealApp, token, state, settings)
 }
 
 pub fn token() -> Result<String> {

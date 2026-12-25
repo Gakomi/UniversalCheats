@@ -467,6 +467,13 @@ fn folder() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("UniversalCheats"))
 }
 
+/// Copies of games from a phone, and what connects them. They can be large.
+#[cfg(not(target_os = "android"))]
+pub fn android_folder() -> Option<PathBuf> {
+    let folder = folder().and_then(|_| dirs::data_local_dir());
+    Some(folder?.join("UniversalCheats").join("android"))
+}
+
 fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir)?;
