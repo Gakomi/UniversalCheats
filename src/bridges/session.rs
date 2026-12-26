@@ -615,7 +615,7 @@ pub(super) fn launch_and_connect(
         .then(|| game.executable.clone())
         .flatten();
     #[cfg(not(target_os = "android"))]
-    let role = if game.engine == crate::detector::EngineKind::GenericMemory {
+    let role = if game.engine.memory_only() {
         Role::Generic
     } else {
         Role::Wolf

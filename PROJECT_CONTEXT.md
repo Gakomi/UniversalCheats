@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.9
+# UniversalCheats · v0.4.11
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -51,6 +51,27 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - `widgets::list` holds the values of every page. Without room for it, as in
   split screen on a phone, the page itself scrolls. On Android
   `above_keyboard` moves the page up while the keyboard covers the open field.
+
+## Overlay inside full screen games (Windows)
+
+A game in exclusive full screen minimizes when another window takes the focus.
+`bridges_src/ingame` (its own workspace, a 32 and a 64 bit cdylib, embedded by
+`build.rs`; CI builds them before the app) is loaded by `inject.rs` into a
+connected game which has `d3d9.dll`. `ingame.rs` and the library share memory
+(`protocol.rs`, included by both). While the game is in front in exclusive full
+screen, the trainer window stays cloaked, takes the size of the game's picture,
+and sends screenshots of itself, which the library draws in `Present`. The
+library returns input, frees the pointer (DirectInput mouse, `SetCursorPos`,
+`ClipCursor`), draws it, and blanks DirectInput and XInput for the game. In
+every other mode the window overlay is used as before. It logs to
+`%APPDATA%\UniversalCheats\ingame.log`. A local build needs both libraries
+built into `target/ingame` first, or the app has none.
+
+Tested by hand with Alice: Madness Returns (32 bit, with MadnessPatch). Not
+tested: a 64 bit game, another game, controllers, changing resolution.
+
+Alice is an Unreal Engine 3 game (`EngineKind::Unreal3`): it has no adapter, only
+the memory search.
 
 ## Live speed control
 
@@ -106,8 +127,9 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   a `%command%` after `--wrap`. Checked against the files of Heroic 2.22.4
   with an Epic game. GOG, Amazon and the Flatpak are only covered by fixtures.
 - `EngineKind::RpgMaker` carries XP, VX, VX Ace, MV or MZ. `bridges/rpgm.rs`
-  selects the RGSS or JavaScript protocol. Packed RGSS archives require
-  an unpacked project. The editor supports party, gold, items, switches
+  selects the RGSS or JavaScript protocol. For a packed RGSS game,
+  gss/packed.rs replaces only the scripts inside its archive, without moving
+  any other file. The editor supports party, gold, items, switches
   and variables. `matches` in `ui.rs` filters by ID, name, translation and value.
 - `bridges/session.rs` owns the session lifecycle. Both protocols reserve
   `127.0.0.1:18492` and use a random per-session path. `injector.rs` and

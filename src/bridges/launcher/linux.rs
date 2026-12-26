@@ -69,6 +69,33 @@ fn steam_roots() -> Vec<PathBuf> {
     roots
 }
 
+/// A copy made on Windows, or installed for Proton, lacks the permission to run
+/// its Linux files. Ren'Py's script starts a program in `lib`.
+pub(super) fn allow_renpy(script: &Path, root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if script.extension().is_none_or(|e| e != "sh") {
+        return Ok(());
+    }
+    let mut files = vec![script.to_owned()];
+    for folder in fs::read_dir(root.join("lib"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if folder.file_name().to_string_lossy().contains("linux-") {
+            files.extend(fs::read_dir(folder.path())?.flatten().map(|e| e.path()));
+        }
+    }
+    for file in files {
+        let meta = fs::symlink_metadata(&file)?;
+        let mode = meta.permissions().mode();
+        if meta.is_file() && mode & 0o111 != 0o111 {
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode | 0o111))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn proton_scripts(game: &Game) -> Vec<PathBuf> {
     let mut locations = Vec::new();
     for steam in steam_roots() {

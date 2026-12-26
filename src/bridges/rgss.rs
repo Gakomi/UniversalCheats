@@ -8,6 +8,7 @@ use tokio::net::TcpStream;
 use tokio_util::codec::{Decoder, Encoder, Framed};
 
 mod archive;
+mod packed;
 
 pub(super) const PORT: u16 = 18492;
 const RUBY: &str = include_str!("RpgmCheatsBridge.rb");
@@ -128,30 +129,57 @@ fn patch(game: &Game, original: &[u8], token: &str) -> io::Result<Vec<u8>> {
         .replace("__RGSS_VERSION__", version)
         .replace("__PORT__", &PORT.to_string())
         .replace("__SESSION__", token);
-    archive::patch(original, &source)
+    if !matches!(game.scripts, Scripts::Packed(_)) {
+        return archive::patch(original, &source);
+    }
+    let name = scripts_name(game)?;
+    let scripts = archive::patch(&packed::read(original, &name)?, &source)?;
+    packed::replace(original, &name, &scripts)
+}
+
+fn scripts_name(game: &Game) -> io::Result<String> {
+    let version = game.engine.rpg_version();
+    let version = version.ok_or_else(|| io::Error::other("Expected an RGSS game."))?;
+    Ok(crate::detector::packed_scripts(&game.root, version))
+}
+
+/// The largest scripts file, or archive with the scripts in it, we rewrite.
+pub(super) fn limit(game: &Game) -> u64 {
+    let megabytes = if matches!(game.scripts, Scripts::Packed(_)) {
+        512
+    } else {
+        64
+    };
+    megabytes * 1024 * 1024
 }
 
 pub(super) fn matches_backup(game: &Game, original: &[u8], current: &[u8]) -> io::Result<bool> {
     // Rebuild with the previous session token, validating the backup even
     // when the crash occurred before the archive was replaced.
-    let token = archive::bridge_token(current).unwrap_or_default();
+    let token = if matches!(game.scripts, Scripts::Packed(_)) {
+        let scripts = packed::read(current, &scripts_name(game)?);
+        scripts.ok().and_then(|s| archive::bridge_token(&s))
+    } else {
+        archive::bridge_token(current)
+    }
+    .unwrap_or_default();
     let patched = patch(game, original, &token)?;
     Ok(current == original || current == patched)
 }
 
 impl Installation {
     pub fn install(game: &Game, token: &str) -> io::Result<Self> {
-        let Scripts::Rgss(file) = &game.scripts else {
-            return Err(io::Error::other("Select an unpacked RGSS project."));
+        let (Scripts::Rgss(file) | Scripts::Packed(file)) = &game.scripts else {
+            return Err(io::Error::other("Select an RGSS game."));
         };
         let metadata = file.symlink_metadata()?;
         if !metadata.is_file()
             || !file.canonicalize()?.starts_with(&game.root)
-            || metadata.len() > 64 * 1024 * 1024
+            || metadata.len() > limit(game)
             || metadata.permissions().readonly()
         {
             return Err(io::Error::other(
-                "Expected a writable, unpacked scripts file inside the game (up to 64 MiB).",
+                "Expected a writable scripts file or archive inside the game (archives up to 512 MiB).",
             ));
         }
         let backup = super::recovery::backup_path(file);
@@ -191,7 +219,12 @@ impl Installation {
             fs::remove_file(&self.backup)
         } else {
             unchanged(&self.file, &self.patched)?;
-            fs::rename(&self.backup, &self.file)
+            fs::rename(&self.backup, &self.file).or_else(|_| {
+                // A running game holds its archive open, which forbids this on
+                // Windows but not writing to it. No file in it has moved.
+                fs::write(&self.file, &self.original)?;
+                fs::remove_file(&self.backup)
+            })
         }
     }
 }

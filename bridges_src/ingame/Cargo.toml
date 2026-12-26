@@ -1,0 +1,20 @@
+[package]
+name = "universalcheats_ingame"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Built on its own for 32-bit and 64-bit games: it runs inside the game.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+minhook = "0.9"
+winapi = { version = "0.3", features = ["d3d9", "handleapi", "libloaderapi", "memoryapi", "processthreadsapi", "synchapi", "sysinfoapi", "winnt", "winuser"] }
+
+[profile.release]
+panic = "abort"
+strip = true
+lto = true

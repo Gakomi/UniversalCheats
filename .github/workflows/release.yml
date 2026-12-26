@@ -88,6 +88,21 @@ jobs:
               test -s "target/unreal-native/$abi/$file"
             done
           done
+      # Loaded into full screen games, 32 and 64 bit. build.rs puts them in the app.
+      - name: Build the in-game overlay
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # The game's computer may lack the Visual C++ runtime.
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          foreach ($target in 'i686-pc-windows-msvc', 'x86_64-pc-windows-msvc') {
+            rustup target add $target
+            cargo build --release --locked --manifest-path bridges_src/ingame/Cargo.toml --target $target --target-dir target/ingame
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Verify Windows icon

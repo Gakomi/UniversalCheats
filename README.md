@@ -81,7 +81,8 @@ In **Unreal** games, choose what to search next to **First Scan**. Start with **
 - **Keep Pinned Values Visible** shows the values of the [★ Quick tab](#-quick-tab) in a corner while the overlay is closed. The game keeps the keyboard and the mouse.
 - The **Opacity** slider in the top bar lets you see the game behind the overlay.
 - **Overlay Mode** keeps the window above the game.
-- On Windows the overlay takes the keyboard, and hiding it gives it back to the game. Unity games are kept running meanwhile, so values stay live. Open it in borderless or windowed games; exclusive full screen may minimize the game.
+- On Windows the overlay takes the keyboard, and hiding it gives it back to the game. Unity games are kept running meanwhile, so values stay live.
+- On Windows a **Direct3D 9** game in exclusive full screen gets the overlay drawn inside the game, so it stays in full screen. The game gets no keyboard, mouse or controller input while it is open. This loads a small library into the game once it is connected; restart the game to remove it. Other games in exclusive full screen (Direct3D 10/11/12, OpenGL, Vulkan) may still minimize: run those borderless or windowed. Pinned values and messages are not drawn inside the game.
 - If the Windows overlay does not appear, look at `%APPDATA%\UniversalCheats\universalcheats.log`. It records the launch, the shortcut and each time the overlay opens or closes.
 - The game still loses the focus on Windows, in games that use Wayland directly, and on Linux if you open the overlay with a controller, because the game would react to the buttons as well. A game that minimizes itself then is brought back on Linux.
 
@@ -451,7 +452,7 @@ Numbers also have quick buttons: **+100**, **+1,000**, **+10,000** and **Max** (
 
 ## Ren'Py
 
-Choose a game with a writable `game/` directory and loose `.rpy` or `.rpyc` scripts. On Linux, select the game's executable `.sh` launcher for native play. Start or load a story, then open the overlay.
+Choose a game with a writable `game/` directory; its scripts may be loose or in `.rpa` archives. On Linux a game which ships its native files is started with its `.sh` script, also if it came without the permission to run, which is then added. Start or load a story, then open the overlay.
 
 - **Store Variables:** Search by name, translated label or value. Use **− / +** to step numbers, or type a value and press **Set** or Enter. Strings are limited to 256 characters.
 - **Flags (Booleans):** Toggle a flag with its checkbox. Game logic and rollback can change edited values again.

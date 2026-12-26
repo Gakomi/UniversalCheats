@@ -23,12 +23,7 @@ impl Bridge for RpgMaker {
             | Scripts::Unreal => {
                 return Err(io::Error::other("Missing RPG Maker scripts."));
             }
-            Scripts::Packed(_) => {
-                return Err(io::Error::other(
-                    "Packed games require an unpacked project.",
-                ));
-            }
-            Scripts::Rgss(_) => session::Mode::Rgss,
+            Scripts::Rgss(_) | Scripts::Packed(_) => session::Mode::Rgss,
             Scripts::Plugins { .. } | Scripts::Html(_) => session::Mode::Plugins,
         };
         session::launch_and_connect(game, state, options, mode)

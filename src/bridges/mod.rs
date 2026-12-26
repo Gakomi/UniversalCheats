@@ -67,9 +67,9 @@ fn bridge_for(engine: EngineKind) -> Option<&'static dyn Bridge> {
         #[cfg(not(target_os = "android"))]
         EngineKind::WolfRpg => Some(&wolfrpg::WolfRpg),
         #[cfg(not(target_os = "android"))]
-        EngineKind::GenericMemory => Some(&generic_memory::GenericMemory),
+        EngineKind::GenericMemory | EngineKind::Unreal3 => Some(&generic_memory::GenericMemory),
         #[cfg(target_os = "android")]
-        EngineKind::WolfRpg | EngineKind::GenericMemory => None,
+        EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Unreal3 => None,
         // Only found inside APKs, see `native`.
         EngineKind::Cocos | EngineKind::ChronoTrigger => None,
     }
@@ -108,9 +108,9 @@ fn check_game(game: &Game) -> io::Result<()> {
 #[cfg(not(target_os = "android"))]
 pub fn attach(game: &Game, state: SharedState) -> io::Result<Session> {
     check_game(game)?;
-    if game.engine != EngineKind::GenericMemory {
+    if !game.engine.memory_only() {
         return Err(io::Error::other(
-            "Attach requires a Generic / Memory Trainer game.",
+            "Attach requires a game whose memory is searched.",
         ));
     }
     let exe = game

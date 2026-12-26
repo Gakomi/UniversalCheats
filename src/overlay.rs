@@ -257,6 +257,10 @@ pub struct Overlay {
     /// The overlay is open above a game.
     #[cfg(target_os = "windows")]
     on_top: bool,
+    /// The game fills the screen exclusively, so the overlay is drawn inside it
+    /// and our window stays hidden.
+    #[cfg(target_os = "windows")]
+    ingame: bool,
     /// The user had minimized the window before the game hid it.
     left_minimized: bool,
     pads: Pads,
@@ -339,6 +343,8 @@ impl Overlay {
             game: None,
             #[cfg(target_os = "windows")]
             on_top: false,
+            #[cfg(target_os = "windows")]
+            ingame: false,
             left_minimized: false,
             pads: Pads::default(),
             pad_error: None,
@@ -416,6 +422,28 @@ impl Overlay {
         if self.game.as_deref() != exe {
             self.game = exe.map(Into::into);
         }
+    }
+
+    /// Follows a game which goes to exclusive full screen or leaves it.
+    #[cfg(target_os = "windows")]
+    pub fn set_ingame(&mut self, ctx: &egui::Context, ingame: bool) {
+        if self.ingame == ingame {
+            return;
+        }
+        if ingame && !self.hidden && self.active && self.can_hide() {
+            self.visible(ctx, false);
+        }
+        // Inside the game it was open, but our window is hidden.
+        if !ingame {
+            self.hidden |= self.active;
+        }
+        self.ingame = ingame;
+    }
+
+    /// Whether the overlay is to be drawn inside the game.
+    #[cfg(target_os = "windows")]
+    pub fn draws_ingame(&self) -> bool {
+        self.ingame && self.active && !self.hidden
     }
 
     /// Reserve the configured key while the overlay is active. Cheap when
@@ -943,6 +971,12 @@ impl Overlay {
                     }
                 }
             }
+        }
+        #[cfg(target_os = "windows")]
+        if self.ingame && self.active {
+            // Focusing or raising a window would minimize the game.
+            (self.on_top, self.focus_next, self.hide_next) = (false, false, false);
+            return;
         }
         #[cfg(target_os = "windows")]
         {

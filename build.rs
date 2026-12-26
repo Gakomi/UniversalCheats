@@ -22,6 +22,20 @@ fn main() {
             );
         }
     }
+    // The overlay inside full screen games, built from bridges_src/ingame.
+    for (name, arch) in [("ingame32", "i686"), ("ingame64", "x86_64")] {
+        let mut bytes = Vec::new();
+        for abi in ["msvc", "gnullvm", "gnu"] {
+            let path =
+                format!("target/ingame/{arch}-pc-windows-{abi}/release/universalcheats_ingame.dll");
+            println!("cargo:rerun-if-changed={path}");
+            if let Ok(found) = std::fs::read(path) {
+                bytes = found;
+                break;
+            }
+        }
+        std::fs::write(out.join(format!("{name}.dll")), bytes).unwrap();
+    }
     for (name, source) in [
         ("mono", "mono/UniversalCheatsUnityBridge"),
         ("il2cpp", "il2cpp/UniversalCheatsUnityBridge"),

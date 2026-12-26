@@ -1,6 +1,6 @@
 [package]
 name = "universal_cheats"
-version = "0.4.10"
+version = "0.4.11"
 edition = "2024"
 
 [lib]
@@ -58,7 +58,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",

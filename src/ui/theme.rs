@@ -45,6 +45,7 @@ pub fn engine(engine: EngineKind) -> Color32 {
         EngineKind::Godot { .. } => hex(0x2DD4BF),
         EngineKind::WolfRpg => hex(0xA3E635),
         EngineKind::GenericMemory => hex(0xC4A5FF),
+        EngineKind::Unreal3 => hex(0x818CF8),
         EngineKind::Cocos => hex(0x7DD3FC),
         EngineKind::ChronoTrigger => hex(0x93C5FD),
     }
@@ -155,6 +156,7 @@ fn text_stays_readable() {
         },
         EngineKind::WolfRpg,
         EngineKind::GenericMemory,
+        EngineKind::Unreal3,
         EngineKind::Cocos,
         EngineKind::ChronoTrigger,
     ]

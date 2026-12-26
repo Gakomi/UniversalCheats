@@ -453,7 +453,9 @@ impl Trainer {
         if self.session.is_none() {
             let mut selected = None;
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Installed Games");
+                ui.strong("Installed Games").on_hover_text(
+                    "A game is listed if its engine or game program can be told. For others use Select Game. The log file says why one is left out.",
+                );
                 ui.weak(if cfg!(windows) {
                     "Steam · Epic Games"
                 } else {
@@ -556,11 +558,11 @@ impl Trainer {
                 && g.executable.is_some()
                 && match &g.scripts {
                     Scripts::Plugins { .. } | Scripts::Html(_) => true,
-                    Scripts::Rgss(path) => path.is_file(),
+                    Scripts::Rgss(path) | Scripts::Packed(path) => path.is_file(),
                     Scripts::RenPy(dir) => dir.is_dir(),
                     Scripts::Godot | Scripts::Memory => true,
                     Scripts::Unity | Scripts::Unreal => self.unity.problem.is_none(),
-                    Scripts::Packed(_) | Scripts::Unavailable => false,
+                    Scripts::Unavailable => false,
                 }
         })
     }
@@ -607,10 +609,7 @@ impl Trainer {
             }
             #[cfg(not(target_os = "android"))]
             if idle
-                && let Some(game) = self
-                    .game
-                    .as_ref()
-                    .filter(|g| g.engine == EngineKind::GenericMemory)
+                && let Some(game) = self.game.as_ref().filter(|g| g.engine.memory_only())
                 && ui
                     .add_enabled(
                         ready && self.ready(),
@@ -667,9 +666,9 @@ impl Trainer {
             ui.spinner();
             let seconds = launching.since.elapsed().as_secs();
             if launching.cancelled {
-                ui.label("Cancellingâ€¦");
+                ui.label("Cancelling…");
             } else {
-                ui.label(format!("Starting {}â€¦ {seconds} s", launching.title));
+                ui.label(format!("Starting {}… {seconds} s", launching.title));
                 launching.cancelled = ui.button("Cancel").clicked();
             }
             return true;
@@ -849,7 +848,7 @@ impl Trainer {
                 return;
             }
             if matches!(game.scripts, Scripts::Unavailable) {
-                if game.engine == EngineKind::GenericMemory {
+                if game.engine.memory_only() {
                     banner(
                         ui,
                         "Generic process memory scanning is desktop-only (Linux, Steam Deck and Windows). Android cannot access another app's process.",
@@ -872,6 +871,11 @@ impl Trainer {
             }
             if let Some(exe) = &game.executable {
                 metadata(ui, "Executable", exe.display());
+                #[cfg(not(target_os = "android"))]
+                match self.running.check(ui.ctx(), exe) {
+                    true => ui.colored_label(theme::EMERALD, "Game is running"),
+                    false => ui.weak("Game is not running"),
+                };
             }
             let runtime = match game.runtime() {
                 None => "Executable unclear. Use Select Game to choose it.",
@@ -924,6 +928,12 @@ impl Trainer {
                     }
                 }
                 Scripts::Memory => {
+                    if game.engine == EngineKind::Unreal3 {
+                        ui.colored_label(
+                            theme::AMBER,
+                            "Engine adapter unsupported: Unreal Engine 3 has no object browser or engine speed control. Search the game's memory instead.",
+                        );
+                    }
                     ui.label("Reads and edits values in the running game's memory. No game files are added or changed.");
                     #[cfg(not(target_os = "android"))]
                     if !heroic {
@@ -951,8 +961,8 @@ impl Trainer {
                     );
                 }
                 Scripts::Packed(p) => {
-                    metadata(ui, "Packed scripts", p.display());
-                    ui.label("Live editing requires an unpacked project.");
+                    ui.label("RGSS · The scripts inside the game's archive are replaced until you disconnect. A .rpgmcheats.bak copy of the archive is kept beside it meanwhile.");
+                    metadata(ui, "Archive", p.display());
                 }
                 Scripts::Plugins {
                     registry,
@@ -1013,6 +1023,32 @@ impl Trainer {
                 };
             }
         }
+    }
+}
+
+/// Whether the selected game runs, looked up now and then.
+#[cfg(not(target_os = "android"))]
+#[derive(Default)]
+pub(super) struct Running {
+    system: sysinfo::System,
+    seen: Option<(PathBuf, std::time::Instant, bool)>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl Running {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn check(&mut self, ctx: &egui::Context, exe: &std::path::Path) -> bool {
+        ctx.request_repaint_after(Self::EVERY);
+        if let Some((path, when, running)) = &self.seen
+            && path == exe
+            && when.elapsed() < Self::EVERY
+        {
+            return *running;
+        }
+        let running = crate::steam::running(&mut self.system, exe);
+        self.seen = Some((exe.to_owned(), std::time::Instant::now(), running));
+        running
     }
 }
 

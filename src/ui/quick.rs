@@ -450,7 +450,10 @@ fn forms(engine: EngineKind) -> &'static [(&'static str, &'static str)] {
         EngineKind::Unreal => &[("Property", "BP_Hero_C.Health or BP_Game_C.Items[0].Count")],
         EngineKind::Godot { .. } => &[("Value", "Global.gold or Player.stats[\"vit\"]")],
         // Same order as MEMORY_KINDS. All is a search, never a saved type.
-        EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos => &[
+        EngineKind::WolfRpg
+        | EngineKind::GenericMemory
+        | EngineKind::Unreal3
+        | EngineKind::Cocos => &[
             ("i32", ""),
             ("i64", ""),
             ("f32", ""),
@@ -496,9 +499,10 @@ fn typed_key(engine: EngineKind, form: usize, text: &str) -> Result<LockKey, &'s
             }
             LockKey::Store(name.into())
         }
-        EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos => {
-            LockKey::Unity(MATCH.into(), String::new())
-        }
+        EngineKind::WolfRpg
+        | EngineKind::GenericMemory
+        | EngineKind::Unreal3
+        | EngineKind::Cocos => LockKey::Unity(MATCH.into(), String::new()),
         EngineKind::Unity(_) if form == 1 => {
             if text.is_empty() {
                 return Err("Enter the key of a saved preference.");
@@ -689,7 +693,7 @@ impl Quick {
             && !live
             && matches!(
                 self.engine,
-                Some(EngineKind::GenericMemory | EngineKind::Cocos)
+                Some(EngineKind::GenericMemory | EngineKind::Unreal3 | EngineKind::Cocos)
             )
         {
             self.end_session();
@@ -835,7 +839,10 @@ impl Quick {
             return Some(path.clone());
         }
         let engine = self.engine.filter(|e| match e {
-            EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos => false,
+            EngineKind::WolfRpg
+            | EngineKind::GenericMemory
+            | EngineKind::Unreal3
+            | EngineKind::Cocos => false,
             EngineKind::Unreal => !row.class_name.is_empty(),
             _ => true,
         })?;
@@ -1599,6 +1606,7 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
             LockKey::Unity(action, id),
             EngineKind::WolfRpg
             | EngineKind::GenericMemory
+            | EngineKind::Unreal3
             | EngineKind::Cocos
             | EngineKind::Unreal,
         ) if action == MATCH => {
@@ -1610,6 +1618,7 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
             LockKey::Unity(_, path),
             EngineKind::WolfRpg
             | EngineKind::GenericMemory
+            | EngineKind::Unreal3
             | EngineKind::Cocos
             | EngineKind::Unreal,
         ) if is_memory_path(&entry.key) => {
@@ -1620,7 +1629,10 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
         }
         (
             LockKey::Unity(..),
-            EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos,
+            EngineKind::WolfRpg
+            | EngineKind::GenericMemory
+            | EngineKind::Unreal3
+            | EngineKind::Cocos,
         ) => false,
         (LockKey::Unity(action, path), _) => {
             action == PATH

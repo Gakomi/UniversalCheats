@@ -47,11 +47,24 @@ fn manifest(path: &Path) -> Option<App> {
         .join(dir)
         .canonicalize()
         .ok()?;
-    let game = detector::detect(&root).ok()?;
+    let title = field(obj, "name")?.to_owned();
+    // Proton, the runtimes and shared installers are no games.
+    if id == 228_980 || root.join("toolmanifest.vdf").is_file() {
+        return None;
+    }
+    let game = match detector::detect(&root) {
+        Ok(game) => game,
+        Err(reason) => {
+            crate::log(format_args!(
+                "Steam app {id} ({title}) is not listed: {reason}"
+            ));
+            return None;
+        }
+    };
     Some(App {
         engine: game.engine,
         has_anticheat: game.has_anticheat,
-        title: field(obj, "name")?.to_owned(),
+        title,
         path: root.clone(),
         root,
         source: Source::Steam(id),
@@ -61,8 +74,11 @@ fn manifest(path: &Path) -> Option<App> {
 /// The Steam app a game folder belongs to, and its `steamapps` directory.
 pub(crate) fn installed(root: &Path) -> Option<(u32, PathBuf)> {
     let install = root.ancestors().find(|p| {
-        p.parent()
-            .is_some_and(|parent| parent.ends_with("steamapps/common"))
+        // Windows spells it "SteamApps" in older installations.
+        let mut above = p.components().rev().skip(1).map(Component::as_os_str);
+        ["common", "steamapps"]
+            .iter()
+            .all(|name| above.next().is_some_and(|n| n.eq_ignore_ascii_case(name)))
     })?;
     let apps = install.parent()?.parent()?;
     fs::read_dir(apps).ok()?.flatten().find_map(|entry| {
@@ -158,6 +174,9 @@ pub fn scan() -> Vec<App> {
         .map(PathBuf::from)
         .into_iter()
         .collect();
+    // From the registry, which also knows an installation in another folder.
+    #[cfg(windows)]
+    roots.extend(find_steam_exe().and_then(|exe| exe.parent().map(Path::to_owned)));
     #[cfg(windows)]
     for key in ["ProgramFiles(x86)", "ProgramFiles"] {
         if let Some(path) = env::var_os(key) {
@@ -473,6 +492,90 @@ mod tests {
             "steam://rungameid/42"
         );
     }
+    #[test]
+    fn games_without_an_adapter_are_listed_until_they_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        // As older Windows installations spell it.
+        let apps = dir.path().join(if cfg!(windows) {
+            "SteamApps"
+        } else {
+            "steamapps"
+        });
+        let root = apps.join("common/Alice - Madness, Returns");
+        for file in [
+            "Engine/Config/a.ini",
+            "Binaries/Win32/Alice.exe",
+            "AliceGame/CookedPC/Core.u",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "MZ").unwrap();
+        }
+        let acf = r#""AppState" { "appid" "19680" "name" "Alice" "installdir" "Alice - Madness, Returns" }"#;
+        fs::write(apps.join("appmanifest_19680.acf"), acf).unwrap();
+        // Scanning asks for "steamapps", which the file system finds in any case.
+        let games = scan_roots(vec![dir.path().to_owned()]);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].engine, detector::EngineKind::Unreal3);
+        assert_eq!(games[0].path, root.canonicalize().unwrap());
+        assert_eq!(installed(&games[0].root).map(|(id, _)| id), Some(19680));
+        // Moved or removed, with the manifest left behind.
+        fs::rename(&root, dir.path().join("moved")).unwrap();
+        assert!(scan_roots(vec![dir.path().to_owned()]).is_empty());
+    }
+
+    /// Stays for a moment, as the stand-in of a game.
+    #[test]
+    #[ignore = "only run as a child of the test below"]
+    fn stand_in_game() {
+        std::thread::sleep(Duration::from_secs(120));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_started_by_another_program_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("Binaries")
+            .join("Win32");
+        fs::create_dir_all(&folder).unwrap();
+        let exe = folder.join("StandInGame.exe");
+        fs::copy(env::current_exe().unwrap(), &exe).unwrap();
+        let mut sys = System::new();
+        assert!(!running(&mut sys, &exe));
+        // Like a launcher: the game is its child, with another working folder.
+        let system = PathBuf::from(env::var_os("SystemRoot").unwrap());
+        let plain = exe.to_str().unwrap().trim_start_matches(r"\\?\");
+        use std::os::windows::process::CommandExt;
+        // cmd.exe has quoting rules of its own.
+        let mut launcher = Command::new(system.join("System32").join("cmd.exe"))
+            .raw_arg(format!(
+                "/D /S /C \"\"{plain}\" --exact steam::tests::stand_in_game --ignored\""
+            ))
+            .current_dir(env::temp_dir())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // A new program can be held back while it is checked for malware.
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !running(&mut sys, &exe) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let found = processes(&mut sys, &exe);
+        for pid in &found {
+            if let Some(process) = sys.process(sysinfo::Pid::from_u32(*pid)) {
+                process.kill();
+            }
+        }
+        launcher.wait().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_ne!(found[0], launcher.id());
+        assert!(!running(&mut sys, &exe));
+    }
+
     #[test]
     fn process_matches_full_path() {
         let mut sys = System::new();

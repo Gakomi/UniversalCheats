@@ -27,6 +27,8 @@ pub enum EngineKind {
     RenPy,
     Unity(UnityBackend),
     Unreal,
+    /// Unreal Engine 3. There is no adapter for it, so its memory is searched.
+    Unreal3,
     /// `major` comes from the game's resource pack.
     Godot {
         major: u32,
@@ -58,6 +60,7 @@ impl EngineKind {
             Self::Unity(UnityBackend::Il2Cpp) => "Unity IL2CPP",
             Self::Unity(UnityBackend::Unknown) => "Unity (unknown backend)",
             Self::Unreal => "Unreal 4/5",
+            Self::Unreal3 => "Unreal Engine 3",
             Self::Godot {
                 major: 3,
                 csharp: false,
@@ -86,12 +89,19 @@ impl EngineKind {
             Self::RenPy => "Ren'Py",
             Self::Unity(_) => "Unity",
             Self::Unreal => "Unreal",
+            Self::Unreal3 => "Unreal Engine 3",
             Self::Godot { .. } => "Godot",
             Self::WolfRpg => "WOLF RPG",
             Self::GenericMemory => "Generic Memory",
             Self::Cocos => "Cocos2d-x",
             Self::ChronoTrigger => "Chrono Trigger",
         }
+    }
+
+    /// No script access at all: values are found in the process memory, and a
+    /// running game can be attached to.
+    pub fn memory_only(self) -> bool {
+        matches!(self, Self::GenericMemory | Self::Unreal3)
     }
 
     pub fn rpg_version(self) -> Option<Engine> {
@@ -233,16 +243,85 @@ fn fallback(root: &Path, selected: Option<&PathBuf>) -> Result<PathBuf, &'static
             .ok_or("Select a Windows .exe or executable Linux ELF game.");
     }
     let mut files = entries(root).filter(|p| memory_executable(p));
-    let first = files
-        .next()
-        .ok_or("No supported engine or game executable found.")?;
-    if files.next().is_none() {
-        return Ok(first);
+    let first = files.next();
+    if let Some(first) = &first
+        && files.next().is_none()
+        && !helper(first)
+    {
+        return Ok(first.clone());
     }
     let standard = resolve(root, "Game.exe");
-    memory_executable(&standard)
-        .then_some(standard)
-        .ok_or("Multiple executables found. Select the game executable directly.")
+    if memory_executable(&standard) {
+        return Ok(standard);
+    }
+    if let Some(game) = guess(root) {
+        return Ok(game);
+    }
+    // A lone program is taken, whatever its name.
+    match first {
+        Some(first) if entries(root).filter(|p| memory_executable(p)).count() == 1 => Ok(first),
+        Some(_) => Err("Multiple executables found. Select the game executable directly."),
+        None => Err("No supported engine or game executable found."),
+    }
+}
+
+/// Programs which come with games but are not the game.
+fn helper(path: &Path) -> bool {
+    let name = path
+        .file_stem()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase());
+    name.is_some_and(|name| {
+        [
+            "unins", "setup", "install", "redist", "dxsetup", "directx", "dotnet", "prereq",
+            "crash", "report", "helper", "handler", "update", "launcher", "browser", "config",
+        ]
+        .iter()
+        .any(|word| name.contains(word))
+    })
+}
+
+/// The game among the programs of all folders: the one named like the game's
+/// folder, else the largest. A launcher only if there is nothing else.
+fn guess(root: &Path) -> Option<PathBuf> {
+    let plain = |name: &std::ffi::OsStr| {
+        name.to_string_lossy()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    let wanted = root.file_name().map(plain).filter(|n| !n.is_empty());
+    let mut pending = vec![(root.to_owned(), 0)];
+    let mut programs = Vec::new();
+    while let Some((dir, depth)) = pending.pop() {
+        for path in entries(&dir) {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                let name = path.file_name().map(plain).unwrap_or_default();
+                if depth < 6 && !name.contains("redist") && name != "directx" {
+                    pending.push((path, depth + 1));
+                }
+            } else if memory_executable(&path) {
+                let game = !helper(&path);
+                // Of the helpers only a launcher can stand in for the game.
+                if game
+                    || path
+                        .file_stem()
+                        .is_some_and(|n| plain(n).contains("launcher"))
+                {
+                    let named = path.file_stem().map(plain) == wanted;
+                    programs.push(((game, named, meta.len()), path));
+                }
+            }
+        }
+    }
+    programs.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    let (rank, _) = programs.first()?;
+    // Nothing tells two alike apart.
+    let tie = programs.get(1).is_some_and(|(next, _)| next == rank);
+    (!tie).then(|| programs.swap_remove(0).1)
 }
 
 fn find_executable(root: &Path) -> Option<PathBuf> {
@@ -289,17 +368,12 @@ fn identify(root: &Path) -> Option<(Engine, Scripts)> {
             }
         }
     }
-    let ini = fs::read(resolve(root, "Game.ini")).unwrap_or_default();
-    let settings = String::from_utf8_lossy(&ini).replace('\0', "");
-    let configured = settings
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .find(|(key, _)| key.trim().eq_ignore_ascii_case("scripts"))
-        .map(|(_, value)| value.trim().trim_matches('"').replace('\\', "/"));
+    let name = rgss_name(root);
+    let (settings, configured) = rgss_settings(root, &name);
     for (engine, ext, archive, library) in [
-        (Engine::VXAce, "rvdata2", "Game.rgss3a", "rgss3"),
-        (Engine::VX, "rvdata", "Game.rgss2a", "rgss2"),
-        (Engine::XP, "rxdata", "Game.rgssad", "rgss1"),
+        (Engine::VXAce, "rvdata2", "rgss3a", "rgss3"),
+        (Engine::VX, "rvdata", "rgss2a", "rgss2"),
+        (Engine::XP, "rxdata", "rgssad", "rgss1"),
     ] {
         let custom = configured
             .as_ref()
@@ -309,7 +383,7 @@ fn identify(root: &Path) -> Option<(Engine, Scripts)> {
         if path.is_file() {
             return Some((engine, Scripts::Rgss(path)));
         }
-        let packed = resolve(root, archive);
+        let packed = resolve(root, &format!("{name}.{archive}"));
         if packed.is_file() {
             return Some((engine, Scripts::Packed(packed)));
         }
@@ -318,6 +392,76 @@ fn identify(root: &Path) -> Option<(Engine, Scripts)> {
         }
     }
     None
+}
+
+/// RGSS games read `Game.ini` and `Game.rgssad`. Those which rename their
+/// program name both after it.
+fn rgss_name(root: &Path) -> String {
+    if resolve(root, "Game.ini").is_file() {
+        return "Game".into();
+    }
+    entries(root)
+        .filter(|p| windows_exe(p))
+        .find_map(|exe| {
+            let name = exe.file_stem()?.to_str()?.to_owned();
+            let (settings, _) = rgss_settings(root, &name);
+            settings
+                .to_ascii_lowercase()
+                .contains("rgss")
+                .then_some(name)
+        })
+        .unwrap_or_else(|| "Game".into())
+}
+
+/// The settings of an RGSS game, and the scripts file named in them.
+fn rgss_settings(root: &Path, name: &str) -> (String, Option<String>) {
+    let ini = fs::read(resolve(root, &format!("{name}.ini"))).unwrap_or_default();
+    let settings = String::from_utf8_lossy(&ini).replace('\0', "");
+    let configured = settings
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim().eq_ignore_ascii_case("scripts"))
+        .map(|(_, value)| value.trim().trim_matches('"').replace('\\', "/"));
+    (settings, configured)
+}
+
+/// The name of the scripts inside the archive of a packed RGSS game.
+pub(crate) fn packed_scripts(root: &Path, version: Engine) -> String {
+    let ext = match version {
+        Engine::XP => "rxdata",
+        Engine::VX => "rvdata",
+        _ => "rvdata2",
+    };
+    rgss_settings(root, &rgss_name(root))
+        .1
+        .filter(|p| p.to_ascii_lowercase().ends_with(&format!(".{ext}")))
+        .unwrap_or_else(|| format!("Data/Scripts.{ext}"))
+}
+
+/// The start script of a Ren'Py game for Linux. A copy made on Windows, or
+/// installed for Proton, has it without the permission to run.
+#[cfg(any(target_os = "linux", test))]
+fn renpy_script(root: &Path) -> Option<PathBuf> {
+    let native = entries(&resolve(root, "lib")).any(|dir| {
+        dir.is_dir()
+            && dir
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().contains("linux-"))
+    });
+    let scripts: Vec<_> = entries(root)
+        .filter(|p| suffix(p, ".sh") && p.is_file())
+        .collect();
+    // Ren'Py names it like its Python file. Others may lie beside it.
+    let mut own = scripts
+        .iter()
+        .filter(|p| native && p.with_extension("py").is_file());
+    match (own.next(), own.next()) {
+        (Some(script), None) => Some(script.clone()),
+        _ => match scripts.as_slice() {
+            [script] if executable_file(script) => Some(script.clone()),
+            _ => None,
+        },
+    }
 }
 
 fn entries(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
@@ -336,7 +480,8 @@ fn suffix(path: &Path, ending: &str) -> bool {
 fn identify_other(root: &Path) -> Option<EngineKind> {
     if resolve(root, "renpy").is_dir()
         && entries(&resolve(root, "game"))
-            .any(|p| (suffix(&p, ".rpy") || suffix(&p, ".rpyc")) && p.is_file())
+            // Released games often keep their scripts in archives only.
+            .any(|p| [".rpy", ".rpyc", ".rpa"].iter().any(|end| suffix(&p, end)) && p.is_file())
     {
         return Some(EngineKind::RenPy);
     }
@@ -373,7 +518,56 @@ fn identify_other(root: &Path) -> Option<EngineKind> {
     {
         return Some(EngineKind::Unreal);
     }
+    if unreal3(root) {
+        return Some(EngineKind::Unreal3);
+    }
     wolf(root).then_some(EngineKind::WolfRpg)
+}
+
+/// Unreal Engine 1 to 3 keep programs in `Binaries`, and Unreal Engine 3 keeps
+/// its cooked packages in `<Name>Game/CookedPC`, beside an `Engine` folder.
+fn unreal3(root: &Path) -> bool {
+    resolve(root, "Engine").is_dir()
+        && ["Binaries/Win32", "Binaries/Win64"]
+            .iter()
+            .any(|dir| resolve(root, dir).is_dir())
+        && entries(root).any(|game| {
+            suffix(&game, "game")
+                && entries(&game).any(|dir| {
+                    dir.is_dir()
+                        && dir.file_name().is_some_and(|n| {
+                            n.to_string_lossy()
+                                .to_ascii_lowercase()
+                                .starts_with("cookedpc")
+                        })
+                })
+        })
+}
+
+/// The one game program in `Binaries`, the 64-bit one if there are both.
+fn unreal3_executable(root: &Path) -> Option<PathBuf> {
+    for dir in ["Binaries/Win64", "Binaries/Win32"] {
+        let mut programs = entries(&resolve(root, dir)).filter(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase());
+            windows_exe(p)
+                && p.is_file()
+                && name.is_some_and(|n| {
+                    ["launcher", "setup", "unins", "crash", "redist"]
+                        .iter()
+                        .all(|helper| !n.contains(helper))
+                })
+        });
+        if let Some(first) = programs.next() {
+            // Several: the user has to say which one is the game.
+            // With the spelling of the disk, as the running process reports it.
+            return (programs.next().is_none())
+                .then(|| first.canonicalize().ok())
+                .flatten();
+        }
+    }
+    None
 }
 
 pub(crate) fn wolf_basic_data(root: &Path) -> PathBuf {
@@ -513,6 +707,19 @@ fn shipping(root: &Path) -> Option<PathBuf> {
     candidates.next().is_none().then_some(exe)
 }
 
+/// A Ren'Py start script which was selected without the permission to run.
+fn linux_start_script(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return path
+        .parent()
+        .is_some_and(|root| renpy_script(root).as_deref() == Some(path));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 pub const BLOCKED: &str =
     "Launch blocked: anti-cheat detected. UniversalCheats will not install a bridge.";
 
@@ -566,7 +773,7 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
     let selected = selected.canonicalize().map_err(|e| e.to_string())?;
     let (mut root, mut executable) = if selected.is_dir() {
         (selected, None)
-    } else if executable_file(&selected) {
+    } else if executable_file(&selected) || linux_start_script(&selected) {
         (
             selected
                 .parent()
@@ -596,7 +803,25 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
     {
         root = parent.to_owned();
     }
+    // Unreal Engine 3 programs live in Binaries/Win32 or Win64.
+    if executable.is_some()
+        && (suffix(&root, "win32") || suffix(&root, "win64"))
+        && root.parent().is_some_and(|p| suffix(p, "binaries"))
+        && let Some(game) = root.ancestors().nth(2)
+        && unreal3(game)
+    {
+        root = game.to_owned();
+    }
     let (engine, scripts) = if let Some((version, scripts)) = identify(&root) {
+        // Else the player named like its settings, also beside other programs.
+        let player = resolve(&root, &format!("{}.exe", rgss_name(&root)));
+        if matches!(scripts, Scripts::Rgss(_) | Scripts::Packed(_))
+            && executable.is_none()
+            && find_executable(&root).is_none()
+            && player.is_file()
+        {
+            executable = Some(player);
+        }
         (EngineKind::RpgMaker(version), scripts)
     } else {
         let engine = match identify_other(&root) {
@@ -618,7 +843,10 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
             EngineKind::Unity(UnityBackend::Mono | UnityBackend::Il2Cpp)
         ) {
             Scripts::Unity
-        } else if matches!(engine, EngineKind::WolfRpg | EngineKind::GenericMemory) {
+        } else if engine == EngineKind::WolfRpg || engine.memory_only() {
+            if engine == EngineKind::Unreal3 {
+                executable = executable.or_else(|| unreal3_executable(&root));
+            }
             // The editor and settings programs may sit beside the game.
             if engine == EngineKind::WolfRpg
                 && executable.as_ref().is_none_or(|p| {
@@ -653,12 +881,7 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
         .map_err(|e| format!("Launch blocked: incomplete anti-cheat scan: {e}"))?;
     #[cfg(target_os = "linux")]
     if engine == EngineKind::RenPy && executable.is_none() {
-        let mut scripts = entries(&root).filter(|p| suffix(p, ".sh") && executable_file(p));
-        if let Some(script) = scripts.next()
-            && scripts.next().is_none()
-        {
-            executable = Some(script);
-        }
+        executable = renpy_script(&root);
     }
     #[cfg(target_os = "linux")]
     if matches!(scripts, Scripts::Unity) && executable.is_none() {
@@ -694,6 +917,90 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_game_is_found_in_any_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Some Game");
+        let program = |name: &str, size: usize| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, vec![0; size]).unwrap();
+        };
+        let found = || {
+            let exe = detect(&root).unwrap().executable.unwrap();
+            exe.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        program("uninstall.exe", 900);
+        // As before, a lone program is taken.
+        assert_eq!(found(), "uninstall.exe");
+        program("TheLauncher.exe", 500);
+        assert_eq!(found(), "TheLauncher.exe");
+        program("bin/x64/tool.exe", 10);
+        program("bin/x64/Real.exe", 100);
+        program("bin/x64/CrashReportClient.exe", 800);
+        program("_CommonRedist/vc.exe", 999);
+        assert_eq!(found(), "Real.exe");
+        program("bin/SomeGame.exe", 5);
+        assert_eq!(found(), "SomeGame.exe");
+    }
+
+    #[test]
+    fn renpy_games_with_archives_only_are_renpy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for folder in ["renpy", "game", "lib/py3-linux-x86_64"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in [
+            "game/archive.rpa",
+            "Name.exe",
+            "Name.py",
+            "Name.sh",
+            "other.sh",
+        ] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        let game = detect(root).unwrap();
+        assert_eq!(game.engine, EngineKind::RenPy);
+        assert_eq!(renpy_script(root), Some(root.join("Name.sh")));
+        // Linux takes the native script, Windows the program.
+        let expected = if cfg!(target_os = "linux") {
+            "Name.sh"
+        } else {
+            "Name.exe"
+        };
+        assert_eq!(game.executable.unwrap().file_name().unwrap(), expected);
+        fs::remove_dir(root.join("lib/py3-linux-x86_64")).unwrap();
+        assert_eq!(renpy_script(root), None);
+    }
+
+    #[test]
+    fn rgss_games_named_after_their_program_are_rpg_maker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = [
+            ("My - Game.exe", "MZ"),
+            (
+                "My - Game.ini",
+                "[Game]\r\nLibrary=RGSS104E.dll\r\nScripts=Data\\Scripts.rxdata\r\n",
+            ),
+            ("My - Game.rgssad", ""),
+            ("Other.exe", "MZ"),
+            ("Other.ini", "[Game]\r\n"),
+        ];
+        for (name, contents) in files {
+            fs::write(root.join(name), contents).unwrap();
+        }
+        let game = detect(root).unwrap();
+        assert_eq!(game.engine, EngineKind::RpgMaker(Engine::XP));
+        assert!(matches!(game.scripts, Scripts::Packed(_)));
+        assert_eq!(
+            game.executable.unwrap().file_name().unwrap(),
+            "My - Game.exe"
+        );
+        assert_eq!(packed_scripts(root, Engine::XP), "Data/Scripts.rxdata");
+    }
 
     #[test]
     fn generic_requires_an_executable_and_checks_nested_markers() {
@@ -817,6 +1124,44 @@ mod tests {
                 assert!(!game.has_anticheat);
             }
         }
+    }
+
+    #[test]
+    fn unreal_engine_3_is_its_own_engine() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("Alice: a game".replace(':', " -"));
+        let exe = root.join("binaries/WIN32/TitleReturns.exe");
+        for file in [
+            "Engine/Config/BaseEngine.ini",
+            "binaries/WIN32/TitleReturns.exe",
+            "binaries/WIN32/Core/activation.exe",
+            "binaries/WIN32/TitleLauncher.exe",
+            "TitleGame/cookedpc/Core.u",
+            "Redistributable/vcredist_x86.exe",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "MZ").unwrap();
+        }
+        for path in [&root, &exe] {
+            let game = detect(path).unwrap();
+            assert_eq!(game.engine, EngineKind::Unreal3);
+            assert_eq!(game.engine.label(), "Unreal Engine 3");
+            assert_eq!(game.scripts, Scripts::Memory);
+            assert_eq!(game.root, root);
+            assert_eq!(game.executable.as_ref(), Some(&exe));
+        }
+        // Two programs which could be the game: listed, but the user chooses.
+        fs::write(root.join("binaries/WIN32/Other.exe"), "MZ").unwrap();
+        let game = detect(&root).unwrap();
+        assert_eq!((game.engine, game.executable), (EngineKind::Unreal3, None));
+        // Without cooked packages it is not taken for an Unreal game.
+        fs::remove_dir_all(root.join("TitleGame")).unwrap();
+        assert!(detect(&root).is_err());
     }
 
     #[test]

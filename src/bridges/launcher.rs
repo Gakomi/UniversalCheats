@@ -98,6 +98,9 @@ pub(super) fn command(game: &Game, _options: &LaunchOptions) -> io::Result<Comma
                 }
             }
         } else {
+            if game.engine == crate::detector::EngineKind::RenPy {
+                linux::allow_renpy(exe, &game.root)?;
+            }
             linux::apply_options(&mut cmd, &_options.text)?;
         }
     }
@@ -110,7 +113,9 @@ pub(super) fn command(game: &Game, _options: &LaunchOptions) -> io::Result<Comma
             }
         }
     }
-    cmd.current_dir(&game.root);
+    // A program found deeper in the game may expect to start in its own folder.
+    let folder = exe.parent().filter(|_| game.engine.memory_only());
+    cmd.current_dir(folder.unwrap_or(&game.root));
     Ok(cmd)
 }
 

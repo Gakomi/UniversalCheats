@@ -18,9 +18,8 @@ pub(super) fn backup_path(file: &Path) -> PathBuf {
 fn entry(game: &Game) -> Option<&Path> {
     match &game.scripts {
         Scripts::Plugins { registry, .. } => Some(registry),
-        Scripts::Html(file) | Scripts::Rgss(file) => Some(file),
-        Scripts::Packed(_)
-        | Scripts::Unavailable
+        Scripts::Html(file) | Scripts::Rgss(file) | Scripts::Packed(file) => Some(file),
+        Scripts::Unavailable
         | Scripts::RenPy(_)
         | Scripts::Unity
         | Scripts::Godot
@@ -49,11 +48,11 @@ pub fn restore_backup(game: &Game) -> io::Result<()> {
 fn read_game_file(game: &Game, path: &Path) -> io::Result<Vec<u8>> {
     let meta = path.symlink_metadata()?;
     if !meta.is_file()
-        || meta.len() > 64 * 1024 * 1024
+        || meta.len() > rgss::limit(game)
         || !path.canonicalize()?.starts_with(&game.root)
     {
         return Err(io::Error::other(format!(
-            "Unsafe recovery path or file over 64 MiB: {}",
+            "Unsafe recovery path or file too large: {}",
             path.display()
         )));
     }

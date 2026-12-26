@@ -136,6 +136,8 @@ pub struct Trainer {
     scanning: Option<std::sync::mpsc::Receiver<Vec<crate::launchers::App>>>,
     #[cfg(not(target_os = "android"))]
     overlay: crate::overlay::Overlay,
+    #[cfg(target_os = "windows")]
+    ingame: crate::ingame::Host,
     #[cfg(not(target_os = "android"))]
     toast: toast::Toast,
     #[cfg(not(target_os = "android"))]
@@ -157,6 +159,8 @@ pub struct Trainer {
     /// What the user selected to get this game.
     selection: PathBuf,
     recent: RecentGames,
+    #[cfg(not(target_os = "android"))]
+    running: launcher::Running,
     quick: Quick,
     search: scan::Bar,
     maker: rpgmaker::Inspector,
@@ -224,6 +228,8 @@ impl Trainer {
                 .then(launcher::scan),
             #[cfg(not(target_os = "android"))]
             overlay: crate::overlay::Overlay::new(start_hidden, settings.clone()),
+            #[cfg(target_os = "windows")]
+            ingame: Default::default(),
             #[cfg(not(target_os = "android"))]
             toast: Default::default(),
             #[cfg(not(target_os = "android"))]
@@ -246,6 +252,8 @@ impl Trainer {
             game: None,
             selection: PathBuf::new(),
             recent: RecentGames::load(),
+            #[cfg(not(target_os = "android"))]
+            running: Default::default(),
             quick: Default::default(),
             search: Default::default(),
             maker: Default::default(),
@@ -296,10 +304,7 @@ impl Trainer {
             self.follow_values();
             self.handle_value_keys();
             if self.session.as_ref().is_some_and(Session::finished) {
-                let restore = self
-                    .game
-                    .as_ref()
-                    .is_some_and(|g| g.engine == EngineKind::GenericMemory);
+                let restore = self.game.as_ref().is_some_and(|g| g.engine.memory_only());
                 self.disconnect();
                 if restore {
                     self.overlay =
@@ -377,9 +382,10 @@ impl Trainer {
                     self.maker.tabs(ui, quick, engine)
                 }
                 EngineKind::RenPy => self.renpy.tabs(ui, quick),
-                EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos => {
-                    self.wolf.tabs(ui, quick)
-                }
+                EngineKind::WolfRpg
+                | EngineKind::GenericMemory
+                | EngineKind::Unreal3
+                | EngineKind::Cocos => self.wolf.tabs(ui, quick),
                 _ => {
                     let world = self.state.lock().unwrap().unity.world.is_some();
                     self.unity.tabs(ui, quick, engine, world)
@@ -413,7 +419,10 @@ impl Trainer {
             EngineKind::RenPy => self
                 .renpy
                 .show(ui, bar, quick, session, state, translator, message),
-            EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Cocos => {
+            EngineKind::WolfRpg
+            | EngineKind::GenericMemory
+            | EngineKind::Unreal3
+            | EngineKind::Cocos => {
                 self.wolf
                     .show(ui, bar, quick, session, state, translator, message, |_| ())
             }
@@ -439,6 +448,8 @@ impl eframe::App for Trainer {
 
     #[cfg(not(target_os = "android"))]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_os = "windows")]
+        self.ingame.input(ctx, raw);
         self.overlay.input(ctx, raw);
     }
 
@@ -749,12 +760,7 @@ impl Trainer {
         if self.session.as_ref().is_some_and(Session::finished) {
             crate::log(format_args!("The game session has ended."));
             #[cfg(not(target_os = "android"))]
-            if self.wrapped_game
-                && !self
-                    .game
-                    .as_ref()
-                    .is_some_and(|g| g.engine == EngineKind::GenericMemory)
-            {
+            if self.wrapped_game && !self.game.as_ref().is_some_and(|g| g.engine.memory_only()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             self.disconnect();
@@ -785,12 +791,24 @@ impl Trainer {
                 .filter(|_| self.session.is_some())
                 .and_then(|game| game.executable.as_deref()),
         );
+        #[cfg(target_os = "windows")]
+        {
+            self.ingame.follow(
+                self.game
+                    .as_ref()
+                    .filter(|_| self.session.as_ref().is_some_and(Session::connected))
+                    .and_then(|game| game.executable.as_deref()),
+            );
+            self.overlay.set_ingame(ctx, self.ingame.covers_screen());
+        }
         #[cfg(not(target_os = "android"))]
         self.overlay.update(
             ctx,
             self.wrapped_game || self.session.as_ref().is_some_and(Session::connected),
             self.session.as_ref().is_some_and(Session::toggle),
         );
+        #[cfg(target_os = "windows")]
+        self.ingame.frame(ctx, self.overlay.draws_ingame());
         #[cfg(not(target_os = "android"))]
         self.handle_speed_toggle();
         #[cfg(not(target_os = "android"))]

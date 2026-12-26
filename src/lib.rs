@@ -8,6 +8,10 @@ mod android_proton;
 mod android_runtime;
 #[cfg(target_os = "windows")]
 mod cloak;
+#[cfg(target_os = "windows")]
+mod ingame;
+#[cfg(target_os = "windows")]
+mod inject;
 mod log;
 pub(crate) use log::log;
 #[cfg(target_os = "android")]

@@ -57,7 +57,7 @@ impl Bridge for GenericMemory {
                 "Use Launch & Connect or the Steam launch option --wrap %command% for process memory access.",
             ));
         }
-        if game.engine == crate::detector::EngineKind::GenericMemory
+        if game.engine.memory_only()
             && let Some(exe) = &game.executable
             && find(&mut System::new(), exe, Scope::Attach)?.is_some()
         {
@@ -238,10 +238,8 @@ pub(super) fn find(sys: &mut System, exe: &Path, scope: Scope<'_>) -> io::Result
                         continue;
                     };
                     if path != exe
-                        && !crate::detector::detect(&path).is_ok_and(|g| {
-                            !g.has_anticheat
-                                && g.engine == crate::detector::EngineKind::GenericMemory
-                        })
+                        && !crate::detector::detect(&path)
+                            .is_ok_and(|g| !g.has_anticheat && g.engine.memory_only())
                     {
                         continue;
                     }
