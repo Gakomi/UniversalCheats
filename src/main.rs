@@ -14,6 +14,14 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    #[cfg(target_os = "windows")]
+    if first.as_deref() == Some("--uninstall".as_ref()) {
+        if let Err(error) = universal_cheats::installer::uninstall() {
+            eprintln!("Uninstall failed: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     // Only wrapper launches bypass the shared UI's startup update check.
     if first.is_some_and(|arg| arg == "--wrap") {
         // Heroic's wrapper field has no placeholder and passes this text on.

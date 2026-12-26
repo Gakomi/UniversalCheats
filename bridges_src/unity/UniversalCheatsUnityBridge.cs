@@ -242,6 +242,8 @@ namespace UniversalCheats
         // Undo the time scale and drop everything that belongs to a connection.
         private void Release()
         {
+            if (wasInBackground.HasValue) try { RunInBackground(wasInBackground.Value); } catch (Exception) { }
+            wasInBackground = null;
             if (speed.HasValue) Time.timeScale = 1f;
             else if (originalScale.HasValue && Time.timeScale == appliedScale) Time.timeScale = originalScale.Value;
             speed = null;
@@ -321,10 +323,33 @@ namespace UniversalCheats
             catch (Exception) { nextWindow = float.PositiveInfinity; }
         }
 
+        // Most games pause without the focus, which the overlay has on Windows.
+        // Values would neither change nor arrive until it closes.
+        private bool? wasInBackground;
+        private bool background = true;
+
+        // Kept apart, as a game may lack these.
+        private static bool InBackground() => Application.runInBackground;
+        private static void RunInBackground(bool run) => Application.runInBackground = run;
+
+        private void KeepRunning()
+        {
+            if (!background) return;
+            try
+            {
+                if (InBackground()) return;
+                Console.WriteLine("UniversalCheats: the game now runs without the focus.");
+                wasInBackground = false;
+                RunInBackground(true);
+            }
+            catch (Exception e) { background = false; Console.WriteLine("UniversalCheats: the game pauses under the overlay: " + e.Message); }
+        }
+
         public void Tick()
         {
             KeepVisible(Time.realtimeSinceStartup);
             if (!connected) { if (scanned) Release(); return; }
+            KeepRunning();
             var now = Time.realtimeSinceStartup;
             if (!scanned) { scanned = true; DiscoverKeys(); }
             var clock = System.Diagnostics.Stopwatch.StartNew();

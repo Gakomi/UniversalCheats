@@ -325,7 +325,7 @@ impl Session {
     pub fn toggle(&self) -> bool {
         self.status.borrow().toggle
     }
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub fn status(&self) -> String {
         self.status.borrow().text.clone()
     }
@@ -587,12 +587,16 @@ pub(super) fn launch_and_connect(
             || game.root.join("steam_appid.txt").is_file()
             || crate::steam::installed(&game.root).is_some();
         let monitor_exe = relaunches.then(|| game.executable.clone()).flatten();
+        crate::log(format_args!(
+            "Game files are prepared; starting the process."
+        ));
         let mut child = command.spawn().map_err(|e| {
             io::Error::other(format!(
                 "Could not start {}: {e}",
                 command.get_program().to_string_lossy()
             ))
         })?;
+        crate::log(format_args!("Process {} started.", child.id()));
         let (exit, exited) = oneshot::channel();
         // Keep reaping the child even if the user disconnects without closing the game.
         thread::spawn(move || {
@@ -753,7 +757,7 @@ pub(super) fn beside(exe: std::path::PathBuf, state: SharedState) -> io::Result<
 }
 
 /// Serve a game that already contains its bridge and is started separately.
-#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "android", test))]
 pub(super) fn listen(
     mode: Mode,
     token: &str,

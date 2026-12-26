@@ -7,7 +7,10 @@ fn main() {
             res.set_windres_path("x86_64-w64-mingw32-windres")
                 .set_ar_path("x86_64-w64-mingw32-ar");
         }
+        // Search, Task Manager and Installed apps show these names.
         res.set_icon("assets/icon.ico")
+            .set("ProductName", "UniversalCheats")
+            .set("FileDescription", "UniversalCheats")
             .compile()
             .expect("Windows icon resource");
         // GNU ld discards archive members without referenced symbols. Link

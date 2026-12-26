@@ -248,6 +248,17 @@ pub struct Overlay {
     reopen: Option<(u32, Instant)>,
     /// Hide as soon as the game has a window to show instead.
     hide_next: bool,
+    /// Hides the window while it goes on being painted.
+    #[cfg(target_os = "windows")]
+    curtain: Option<Box<dyn crate::cloak::Curtain>>,
+    /// The program of the running game.
+    #[cfg(target_os = "windows")]
+    game: Option<std::path::PathBuf>,
+    /// The overlay is open above a game.
+    #[cfg(target_os = "windows")]
+    on_top: bool,
+    /// The user had minimized the window before the game hid it.
+    left_minimized: bool,
     pads: Pads,
     pad_error: Option<String>,
     pad: Option<Gilrs>,
@@ -322,6 +333,13 @@ impl Overlay {
             #[cfg(target_os = "linux")]
             reopen: None,
             hide_next: false,
+            #[cfg(target_os = "windows")]
+            curtain: None,
+            #[cfg(target_os = "windows")]
+            game: None,
+            #[cfg(target_os = "windows")]
+            on_top: false,
+            left_minimized: false,
             pads: Pads::default(),
             pad_error: None,
             #[cfg(target_os = "linux")]
@@ -376,6 +394,30 @@ impl Overlay {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(RawWindowHandle::Win32(handle)) = cc.window_handle().map(|h| h.as_raw()) else {
+            crate::log(format_args!("The window has no handle to hide it with."));
+            return;
+        };
+        let mut curtain = crate::cloak::Cloak::new(handle.hwnd.get() as _);
+        // A wrapped game starts with the trainer out of the way.
+        if self.hidden {
+            use crate::cloak::Curtain;
+            curtain.hide(None);
+        }
+        self.curtain = Some(Box::new(curtain));
+    }
+
+    /// Which program gets the keyboard when the overlay closes.
+    #[cfg(target_os = "windows")]
+    pub fn set_game(&mut self, exe: Option<&std::path::Path>) {
+        if self.game.as_deref() != exe {
+            self.game = exe.map(Into::into);
+        }
+    }
+
     /// Reserve the configured key while the overlay is active. Cheap when
     /// nothing changed, so it can follow the settings every frame.
     fn sync_hotkey(&mut self) {
@@ -396,6 +438,16 @@ impl Overlay {
             let _ = manager.unregister(key);
         }
         self.hotkey = wanted.and_then(Self::register_hotkey);
+        if let Some(key) = wanted
+            && !cfg!(test)
+        {
+            let result = if self.hotkey.is_some() {
+                "is ready"
+            } else {
+                "could not be reserved; another program may use it"
+            };
+            crate::log(format_args!("Overlay shortcut {} {result}.", key.label()));
+        }
         self.speed_key = speed.and_then(|key| {
             let key = HotKey::new(None, key.code()?);
             self.hotkey.as_ref()?.0.register(key).ok()?;
@@ -562,6 +614,10 @@ impl Overlay {
     }
 
     pub fn input(&mut self, ctx: &egui::Context, raw: &mut RawInput) {
+        // Someone switched to the hidden window in the taskbar or with Alt+Tab.
+        if cfg!(windows) && self.hidden && self.active && raw.focused && !self.focused {
+            self.toggle = true;
+        }
         self.focused = raw.focused;
         if self.pads.capture.is_some()
             && raw.events.iter().any(|e| {
@@ -888,6 +944,27 @@ impl Overlay {
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            self.on_top = visible && self.active;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(curtain) = &mut self.curtain {
+            crate::log(format_args!(
+                "Overlay {}.",
+                if visible { "shown" } else { "hidden" }
+            ));
+            if visible {
+                curtain.show();
+            } else {
+                self.focus_next = false;
+                self.hide_next = false;
+                self.left_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+                ctx.send_viewport_cmd(Cmd::WindowLevel(WindowLevel::Normal));
+                curtain.hide(self.game.as_deref());
+                return;
+            }
+        }
         self.focus_next = visible;
         ctx.send_viewport_cmd(Cmd::WindowLevel(if visible && self.active {
             WindowLevel::AlwaysOnTop
@@ -902,7 +979,43 @@ impl Overlay {
             return;
         }
         ctx.send_viewport_cmd(Cmd::Decorations(!self.active));
+        self.left_minimized = false;
         restore_window(ctx, self.gamescope);
+    }
+
+    /// Brings the window back after a game. One that the user had minimized
+    /// stays in the taskbar.
+    fn leave_game(&mut self, ctx: &egui::Context) {
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        let keep = cfg!(windows)
+            && if self.hidden {
+                self.left_minimized
+            } else {
+                minimized
+            };
+        if !keep {
+            self.visible(ctx, true);
+            // Windows may refuse the focus. The taskbar button then flashes.
+            if cfg!(windows) {
+                ctx.send_viewport_cmd(Cmd::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+            return;
+        }
+        self.cancel_capture();
+        self.keyboard = None;
+        (self.hidden, self.focus_next, self.hide_next) = (false, false, false);
+        #[cfg(target_os = "windows")]
+        {
+            self.on_top = false;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(curtain) = &mut self.curtain {
+            curtain.show();
+        }
+        ctx.send_viewport_cmd(Cmd::WindowLevel(WindowLevel::Normal));
+        ctx.send_viewport_cmd(Cmd::Decorations(true));
     }
 
     pub fn is_overlay(&self) -> bool {
@@ -961,8 +1074,13 @@ impl Overlay {
             self.sync_hotkey();
             if connected {
                 self.hide_next = self.can_hide();
+                if !self.hide_next {
+                    crate::log(format_args!(
+                        "Connected, but the window stays: no shortcut could open it again."
+                    ));
+                }
             } else {
-                self.visible(ctx, true);
+                self.leave_game(ctx);
             }
         } else if connected && self.manual {
             self.manual = false;
@@ -989,6 +1107,12 @@ impl Overlay {
         // without a game.
         if self.hidden && !self.manual && !(self.active && self.can_hide()) {
             self.visible(ctx, true);
+        }
+        #[cfg(target_os = "windows")]
+        if self.on_top
+            && let Some(curtain) = &mut self.curtain
+        {
+            curtain.keep_on_top();
         }
         if let Some(kb) = &self.keyboard {
             kb.draw(ctx);
@@ -1498,5 +1622,132 @@ fn controllers_trigger_values() {
     ] {
         let press = Press::Pad(pad(buttons));
         assert_eq!(overlay.taken(press), taken, "{buttons:?}");
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod window_tests {
+    use super::*;
+    use std::{cell::RefCell, path::Path, rc::Rc};
+
+    #[derive(Clone, Default)]
+    struct Fake(Rc<RefCell<Vec<&'static str>>>);
+
+    impl crate::cloak::Curtain for Fake {
+        fn hide(&mut self, _: Option<&Path>) {
+            self.0.borrow_mut().push("hide");
+        }
+        fn show(&mut self) {
+            self.0.borrow_mut().push("show");
+        }
+        fn keep_on_top(&mut self) {
+            self.0.borrow_mut().push("top");
+        }
+    }
+
+    fn overlay() -> (Overlay, Fake) {
+        let mut overlay = Overlay::new(false, SharedSettings::default());
+        let fake = Fake::default();
+        overlay.curtain = Some(Box::new(fake.clone()));
+        (overlay, fake)
+    }
+
+    /// One frame, and the commands it sends to the window.
+    fn frame(minimized: bool, mut update: impl FnMut(&egui::Context)) -> Vec<Cmd> {
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(minimized);
+        let output = egui::Context::default().run(input, |ctx| update(ctx));
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .clone()
+    }
+
+    fn focus(overlay: &mut Overlay, focused: bool) {
+        let mut raw = RawInput {
+            focused,
+            ..Default::default()
+        };
+        overlay.input(&egui::Context::default(), &mut raw);
+    }
+
+    #[test]
+    fn hiding_never_makes_the_window_invisible() {
+        // Windows would stop painting it, and `update` would never run again.
+        let (mut overlay, fake) = overlay();
+        overlay.active = true;
+        let commands = frame(false, |ctx| overlay.visible(ctx, false));
+        assert!(!commands.contains(&Cmd::Visible(false)));
+        assert!(overlay.is_hidden());
+        assert_eq!(*fake.0.borrow(), ["hide"]);
+    }
+
+    #[test]
+    fn the_window_returns_after_every_game() {
+        let (mut overlay, fake) = overlay();
+        for _ in 0..3 {
+            frame(false, |ctx| overlay.update(ctx, true, false));
+            assert_eq!(overlay.requested, Some(ToggleKey::default()));
+            frame(false, |ctx| overlay.visible(ctx, false));
+            let commands = frame(false, |ctx| overlay.update(ctx, false, false));
+            assert!(!overlay.is_hidden());
+            assert!(commands.contains(&Cmd::Minimized(false)));
+            assert!(commands.contains(&Cmd::Decorations(true)));
+            // The shortcut is only reserved while a game is connected.
+            assert_eq!(overlay.requested, None);
+        }
+        assert_eq!(fake.0.borrow().iter().filter(|s| **s == "show").count(), 3);
+    }
+
+    #[test]
+    fn only_an_open_overlay_is_kept_on_top() {
+        let (mut overlay, fake) = overlay();
+        let top = || fake.0.borrow().iter().filter(|s| **s == "top").count();
+        frame(false, |ctx| overlay.update(ctx, false, false));
+        // Connected, but the window stays as it is.
+        frame(false, |ctx| overlay.update(ctx, true, false));
+        assert_eq!(top(), 0);
+        frame(false, |ctx| overlay.visible(ctx, false));
+        frame(false, |ctx| overlay.visible(ctx, true));
+        overlay.hidden = false;
+        frame(false, |ctx| overlay.update(ctx, true, false));
+        assert_eq!(top(), 1);
+        frame(false, |ctx| overlay.update(ctx, false, false));
+        assert_eq!(top(), 1);
+    }
+
+    #[test]
+    fn a_window_the_user_minimized_stays_minimized() {
+        // Before the game hid it, and while the game ran without hiding it.
+        for hide in [true, false] {
+            let (mut overlay, _) = overlay();
+            // The window takes the focus once, when the program starts.
+            frame(false, |ctx| overlay.update(ctx, false, false));
+            frame(false, |ctx| overlay.update(ctx, true, false));
+            if hide {
+                frame(true, |ctx| overlay.visible(ctx, false));
+            }
+            let commands = frame(true, |ctx| overlay.update(ctx, false, false));
+            assert!(!overlay.is_hidden());
+            assert!(!commands.contains(&Cmd::Minimized(false)));
+            assert!(!commands.contains(&Cmd::Focus));
+        }
+    }
+
+    #[test]
+    fn switching_to_the_hidden_window_opens_it() {
+        let (mut overlay, _) = overlay();
+        overlay.active = true;
+        focus(&mut overlay, true);
+        frame(false, |ctx| overlay.visible(ctx, false));
+        // It still has the focus: that is no switch to it.
+        focus(&mut overlay, true);
+        assert!(!overlay.toggle);
+        focus(&mut overlay, false);
+        focus(&mut overlay, true);
+        assert!(overlay.toggle);
     }
 }

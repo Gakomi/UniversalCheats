@@ -51,6 +51,17 @@ fn title(game: &Game) -> String {
         .map_or_else(|| "Game".into(), |name| name.chars().take(60).collect())
 }
 
+/// A game whose files are being prepared and whose process is being started.
+/// That takes seconds with a loader, so the window must not wait for it.
+#[cfg(not(target_os = "android"))]
+pub(super) struct Launching {
+    result: std::sync::mpsc::Receiver<std::io::Result<bridges::Session>>,
+    game: Game,
+    title: String,
+    since: std::time::Instant,
+    cancelled: bool,
+}
+
 /// What the user did with a card of the recent games.
 enum Choice {
     Launch,
@@ -584,6 +595,7 @@ impl Trainer {
                     self.disconnect();
                 }
                 widgets::switch(ui, &mut self.show_details, "Launch Details");
+            } else if self.launch_status(ui) {
             } else if ui
                 .add_enabled(ready && self.ready(), widgets::primary("Launch & Connect"))
                 .clicked()
@@ -648,6 +660,108 @@ impl Trainer {
         ui.scope(|ui| self.game_details(ui));
     }
 
+    /// What goes on while a game starts. False if none does.
+    fn launch_status(&mut self, ui: &mut Ui) -> bool {
+        #[cfg(not(target_os = "android"))]
+        if let Some(launching) = &mut self.launching {
+            ui.spinner();
+            let seconds = launching.since.elapsed().as_secs();
+            if launching.cancelled {
+                ui.label("Cancellingâ€¦");
+            } else {
+                ui.label(format!("Starting {}â€¦ {seconds} s", launching.title));
+                launching.cancelled = ui.button("Cancel").clicked();
+            }
+            return true;
+        }
+        let _ = ui;
+        false
+    }
+
+    /// Runs `start` on a thread of its own. `poll_launch` takes its result.
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn start_launch(
+        &mut self,
+        game: Game,
+        start: impl FnOnce(&Game) -> std::io::Result<bridges::Session> + Send + 'static,
+    ) {
+        // A second request would start a second copy of the game.
+        if self.launching.is_some() || self.session.is_some() {
+            return;
+        }
+        let title = self.title(&game);
+        crate::log(format_args!("Launching {title}."));
+        let (send, result) = std::sync::mpsc::channel();
+        let job = game.clone();
+        let spawned = std::thread::Builder::new()
+            .name("game-launch".into())
+            .spawn(move || {
+                // Without a receiver the session is dropped, which cleans up.
+                let _ = send.send(start(&job));
+            });
+        match spawned {
+            Ok(_) => {
+                self.message.clear();
+                self.launching = Some(Launching {
+                    result,
+                    game,
+                    title,
+                    since: std::time::Instant::now(),
+                    cancelled: false,
+                });
+            }
+            Err(error) => self.message = format!("Could not start the game: {error}"),
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn poll_launch(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(launching) = &self.launching else {
+            return;
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let result = match launching.result.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err(std::io::Error::other("The launch stopped unexpectedly."))
+            }
+            Ok(result) => result,
+        };
+        let Some(launching) = self.launching.take() else {
+            return;
+        };
+        let took = launching.since.elapsed().as_secs_f32();
+        match result {
+            Ok(session) if launching.cancelled => {
+                crate::log(format_args!("Launch cancelled after {took:.1} s."));
+                // Disconnecting removes files, which takes a moment.
+                std::thread::spawn(move || drop(session));
+                self.message =
+                    "Launch cancelled. A game that already started keeps running.".into();
+            }
+            Ok(session) => {
+                crate::log(format_args!("Game started after {took:.1} s."));
+                // The view may have been changed while waiting.
+                if self
+                    .game
+                    .as_ref()
+                    .is_none_or(|g| g.root != launching.game.root)
+                {
+                    self.show_game(&launching.game, launching.title.clone());
+                }
+                self.game = Some(launching.game);
+                self.session = Some(session);
+                self.message.clear();
+                self.started(launching.title);
+            }
+            Err(error) => {
+                crate::log(format_args!("Launch failed: {error}"));
+                self.message = error.to_string();
+            }
+        }
+    }
+
     /// Launch the selected game, downloading a missing loader first.
     pub(super) fn launch(&mut self) {
         let Some(game) = &self.game else { return };
@@ -668,24 +782,36 @@ impl Trainer {
                 return;
             }
         }
-        self.message = match bridges::launch_and_connect(game, self.state.clone(), &self.options) {
-            Ok(session) => {
-                self.session = Some(session);
-                #[cfg(target_os = "android")]
-                if let Err(error) = self.mobile.launch(game.executable.as_deref().unwrap()) {
-                    self.disconnect();
-                    self.message = format!("{error}\n{}", self.message);
-                    return;
-                }
-                let title = self.title(game);
-                self.started(title);
-                String::new()
-            }
-            Err(error) => {
-                eprintln!("Launch failed: {error}");
-                error.to_string()
-            }
-        };
+        #[cfg(not(target_os = "android"))]
+        {
+            let game = game.clone();
+            let (state, options) = (self.state.clone(), self.options.clone());
+            self.start_launch(game, move |game| {
+                bridges::launch_and_connect(game, state, &options)
+            });
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.message =
+                match bridges::launch_and_connect(game, self.state.clone(), &self.options) {
+                    Ok(session) => {
+                        self.session = Some(session);
+                        if let Err(error) = self.mobile.launch(game.executable.as_deref().unwrap())
+                        {
+                            self.disconnect();
+                            self.message = format!("{error}\n{}", self.message);
+                            return;
+                        }
+                        let title = self.title(game);
+                        self.started(title);
+                        String::new()
+                    }
+                    Err(error) => {
+                        eprintln!("Launch failed: {error}");
+                        error.to_string()
+                    }
+                };
+        }
     }
 
     #[cfg(not(target_os = "android"))]
@@ -1125,5 +1251,82 @@ fn titles_prefer_the_folder() {
             scripts: Scripts::Unavailable,
         };
         assert_eq!(title(&game), name, "{root}");
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod launch_tests {
+    use super::*;
+    use crate::bridges::Session;
+    use std::{
+        io,
+        sync::{Arc, atomic::AtomicUsize, atomic::Ordering, mpsc},
+        time::{Duration, Instant},
+    };
+
+    fn game() -> (tempfile::TempDir, Game) {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("Test_Data/Managed")).unwrap();
+        for file in [
+            "Test_Data/Managed/Assembly-CSharp.dll",
+            "UnityPlayer.dll",
+            "Test.exe",
+        ] {
+            std::fs::write(temp.path().join(file), "game").unwrap();
+        }
+        let game = detector::detect(temp.path()).unwrap();
+        (temp, game)
+    }
+
+    fn wait(trainer: &mut Trainer) {
+        let start = Instant::now();
+        while trainer.launching.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+            trainer.poll_launch(&egui::Context::default());
+        }
+    }
+
+    #[test]
+    fn a_slow_start_does_not_wait_and_starts_only_one_game() {
+        let (_temp, game) = game();
+        let mut trainer = Trainer::new(None);
+        let (go, wait_for_go) = mpsc::channel::<()>();
+        let started = Arc::new(AtomicUsize::new(0));
+        let count = started.clone();
+        trainer.start_launch(game.clone(), move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            wait_for_go.recv().unwrap();
+            Ok(Session::test())
+        });
+        // Back here while the start is still blocked.
+        trainer.poll_launch(&egui::Context::default());
+        assert!(trainer.session.is_none() && !trainer.ready());
+        trainer.start_launch(game, |_| panic!("a second game"));
+        go.send(()).unwrap();
+        wait(&mut trainer);
+        assert!(trainer.session.is_some());
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_start_can_be_repeated() {
+        let (_temp, game) = game();
+        let mut trainer = Trainer::new(None);
+        trainer.scanning = None;
+        trainer.start_launch(game.clone(), |_| Err(io::Error::other("No loader")));
+        wait(&mut trainer);
+        assert_eq!(trainer.message, "No loader");
+        assert!(trainer.session.is_none() && trainer.ready());
+
+        trainer.start_launch(game.clone(), |_| Ok(Session::test()));
+        trainer.launching.as_mut().unwrap().cancelled = true;
+        wait(&mut trainer);
+        assert!(trainer.session.is_none() && trainer.ready());
+
+        trainer.start_launch(game, |_| panic!("the thread dies"));
+        wait(&mut trainer);
+        assert!(trainer.message.contains("unexpectedly"));
+        assert!(trainer.ready());
     }
 }

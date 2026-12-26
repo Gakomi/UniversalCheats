@@ -6,6 +6,10 @@ mod android_native;
 mod android_proton;
 #[cfg(any(target_os = "android", test))]
 mod android_runtime;
+#[cfg(target_os = "windows")]
+mod cloak;
+mod log;
+pub(crate) use log::log;
 #[cfg(target_os = "android")]
 mod android_ui;
 mod bridges;
@@ -139,7 +143,7 @@ pub fn run(
         #[cfg(not(target_os = "android"))]
         wrapped,
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let mut trainer = trainer;
     #[cfg(target_os = "linux")]
     if !trainer.wait_for_wrapper() {
@@ -150,7 +154,7 @@ pub fn run(
         options,
         Box::new(move |cc| {
             trainer.install_style(&cc.egui_ctx);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             trainer.attach(cc);
             #[cfg(target_os = "android")]
             let trainer = android_native::bubble::App::new(trainer);

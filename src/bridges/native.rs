@@ -387,7 +387,7 @@ fn compile(source: &str) -> Vec<u8> {
 }
 
 /// Wait for a patched game. It connects by itself once it runs.
-#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "android", test))]
 pub fn connect(
     engine: EngineKind,
     token: &str,

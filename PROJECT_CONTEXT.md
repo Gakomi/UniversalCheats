@@ -541,6 +541,14 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `universal_cheats --wrap %command%` starts hidden for Steam launch options.
   Linux defers window creation until the first toggle. The configured key
   and controller preset toggle the overlay, subject to compositor restrictions.
+- **Hiding on Windows** (`cloak.rs`): never make the root window invisible.
+  Windows sends no paint for it, so eframe stops calling `update` and polls
+  for the frame at full CPU: the overlay shortcut and the end of the game go
+  unnoticed (up to v0.4.9). The window is cloaked through DWM instead, and the
+  game gets the keyboard back. The overlay takes the keyboard when it opens, so
+  the Unity bridge sets `runInBackground` while connected.
+- Desktop launches run on a `game-launch` thread; the launch lines and overlay
+  changes go to `universalcheats.log` in the config folder.
 - **Above a game on X11 and XWayland** (`above.rs`): a game may minimize itself as soon
   as any window takes the focus. Unity does so in borderless mode as well, if the
   developer turned "Visible In Background" off (Fallen, Unity 6). So the window opens

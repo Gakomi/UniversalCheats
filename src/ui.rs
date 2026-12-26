@@ -144,6 +144,9 @@ pub struct Trainer {
     show_details: bool,
     #[cfg(not(target_os = "android"))]
     download: Option<bridges::Download>,
+    /// A game that is being started on another thread.
+    #[cfg(not(target_os = "android"))]
+    launching: Option<launcher::Launching>,
     opacity_pct: f32,
     translator: Translator,
     options: bridges::LaunchOptions,
@@ -229,6 +232,8 @@ impl Trainer {
             show_details: false,
             #[cfg(not(target_os = "android"))]
             download: None,
+            #[cfg(not(target_os = "android"))]
+            launching: None,
             opacity_pct: 84.,
             translator: Translator::new(),
             options: bridges::LaunchOptions {
@@ -272,8 +277,9 @@ impl Trainer {
         theme::install(ctx, alpha_from_pct(self.opacity_pct));
     }
 
-    /// Lets the overlay open above a game without taking the focus from it.
-    #[cfg(target_os = "linux")]
+    /// Lets the overlay open above a game without taking the focus from it
+    /// (Linux), or hide while it goes on being painted (Windows).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
         self.overlay.attach(cc);
     }
@@ -317,7 +323,7 @@ impl Trainer {
         }
         #[cfg(not(target_os = "android"))]
         {
-            self.scanning.is_none() && self.download.is_none()
+            self.scanning.is_none() && self.download.is_none() && self.launching.is_none()
         }
     }
 
@@ -741,6 +747,7 @@ impl Trainer {
             }
         }
         if self.session.as_ref().is_some_and(Session::finished) {
+            crate::log(format_args!("The game session has ended."));
             #[cfg(not(target_os = "android"))]
             if self.wrapped_game
                 && !self
@@ -769,6 +776,15 @@ impl Trainer {
                 crate::android_ui::dispatch("minimize", "", "");
             }
         }
+        #[cfg(not(target_os = "android"))]
+        self.poll_launch(ctx);
+        #[cfg(target_os = "windows")]
+        self.overlay.set_game(
+            self.game
+                .as_ref()
+                .filter(|_| self.session.is_some())
+                .and_then(|game| game.executable.as_deref()),
+        );
         #[cfg(not(target_os = "android"))]
         self.overlay.update(
             ctx,

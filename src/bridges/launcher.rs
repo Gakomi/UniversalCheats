@@ -10,7 +10,7 @@ pub use linux::{Runner, proton_scripts};
 #[cfg(target_os = "linux")]
 pub(super) use linux::{override_dll, release_pipes, through_script};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct LaunchOptions {
     /// Live overlay shortcuts, mirrored to bridges that listen for keys.
     pub settings: crate::config::SharedSettings,

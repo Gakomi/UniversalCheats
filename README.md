@@ -81,6 +81,8 @@ In **Unreal** games, choose what to search next to **First Scan**. Start with **
 - **Keep Pinned Values Visible** shows the values of the [★ Quick tab](#-quick-tab) in a corner while the overlay is closed. The game keeps the keyboard and the mouse.
 - The **Opacity** slider in the top bar lets you see the game behind the overlay.
 - **Overlay Mode** keeps the window above the game.
+- On Windows the overlay takes the keyboard, and hiding it gives it back to the game. Unity games are kept running meanwhile, so values stay live. Open it in borderless or windowed games; exclusive full screen may minimize the game.
+- If the Windows overlay does not appear, look at `%APPDATA%\UniversalCheats\universalcheats.log`. It records the launch, the shortcut and each time the overlay opens or closes.
 - The game still loses the focus on Windows, in games that use Wayland directly, and on Linux if you open the overlay with a controller, because the game would react to the buttons as well. A game that minimizes itself then is brought back on Linux.
 
 ### Steam Deck (Gaming Mode)
@@ -101,7 +103,7 @@ To add UniversalCheats to Gaming Mode, see [Adding UniversalCheats as a Non-Stea
 Download your platform's file from [GitHub Releases](https://github.com/Gakomi/UniversalCheats/releases/latest). On Linux, run `chmod +x universal_cheats-linux-x86_64` before opening it. On first desktop launch choose **Install UniversalCheats to System** or **Keep portable**. Installation only affects your account. Open the installed copy from your application menu for future sessions.
 
 - **Linux / Steam Deck:** `./universal_cheats-linux-x86_64 --install` copies the executable to `~/.local/bin/universal_cheats` and installs the launcher and icon under `~/.local/share/`.
-- **Windows:** `universal_cheats-windows-x86_64.exe --install` installs to `%LOCALAPPDATA%\Programs\UniversalCheats` and adds a Start Menu shortcut. Add `--desktop` or select **Create Desktop shortcut** for a desktop link.
+- **Windows:** `universal_cheats-windows-x86_64.exe --install` installs to `%LOCALAPPDATA%\Programs\UniversalCheats` and adds a Start Menu shortcut and an entry under **Settings → Apps → Installed apps**. Add `--desktop` or select **Create Desktop shortcut** for a desktop link. Uninstalling there (or with `--uninstall`) removes the program, its shortcuts and the entry, and keeps your settings and saved values. A portable copy has none of these, so Start cannot find it. If typing in Start finds no apps at all, check that the **Windows Search** service is running; the app is still listed under **All apps**.
 - **Repair:** **Settings → Reinstall / Repair Desktop Shortcut** copies the running version to the install location if needed and recreates the shortcuts. On Windows check **Create Desktop shortcut** to repair that link.
 - **Android:** install `universal_cheats-android-arm64.apk`. See [Android setup](#android-arm64-android-11) for permissions and runtime requirements.
 
