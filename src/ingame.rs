@@ -191,7 +191,19 @@ fn key(code: i32) -> Option<Key> {
             return Key::from_name(&char::from(code as u8).to_string());
         }
         0x60..=0x69 => return Key::from_name(&(code - 0x60).to_string()),
-        0x70..=0x7B => return Key::from_name(&format!("F{}", code - 0x6F)),
+        0x70..=0x87 => return Key::from_name(&format!("F{}", code - 0x6F)),
+        // The same places that global-hotkey reserves for them.
+        0x6B => Key::Plus,
+        0x6D | 0xBD => Key::Minus,
+        0x6E | 0xBE => Key::Period,
+        0x6F | 0xBF => Key::Slash,
+        0xBA => Key::Semicolon,
+        0xBB => Key::Equals,
+        0xBC => Key::Comma,
+        0xC0 => Key::Backtick,
+        0xDB => Key::OpenBracket,
+        0xDC => Key::Backslash,
+        0xDD => Key::CloseBracket,
         _ => return None,
     })
 }
@@ -389,6 +401,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::KeyCombo;
 
     #[test]
     fn input_from_the_game_becomes_input_of_egui() {
@@ -413,6 +426,26 @@ mod tests {
         assert_eq!(next((protocol::TEXT, 55, 0)), Some(Event::Text("7".into())));
         assert_eq!(key(0x71), Some(Key::F2));
         assert_eq!(key(0x65), Some(Key::Num5));
+        // Every key that can open the overlay has to close it in here. Those
+        // which are not for text fields stay reserved and need no input.
+        for key in Key::ALL {
+            for hold in ["", "Ctrl+", "Shift+", "Ctrl+Shift+"] {
+                let Ok(combo) = KeyCombo::try_from(format!("{hold}{}", key.name())) else {
+                    continue;
+                };
+                let held = [("Shift", 0x10), ("Ctrl", 0x11)];
+                let held = held.map(|(name, code)| (code, hold.contains(name)));
+                held.map(|(code, down)| next((protocol::KEY, code, down.into())));
+                let found = (0..256).any(|code| {
+                    // These change what is held.
+                    !(0x10..=0x12).contains(&code)
+                        && next((protocol::KEY, code, 1))
+                            .and_then(|event| KeyCombo::pressed(&event))
+                            .is_some_and(|pressed| pressed == combo)
+                });
+                assert!(found, "{hold}{key:?}");
+            }
+        }
     }
 
     #[test]

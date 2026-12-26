@@ -119,6 +119,21 @@ impl Pads {
                 };
                 (Control::Button(button), value >= 0.65)
             }
+            // gilrs makes buttons of these itself, except of those we named.
+            EventType::AxisChanged(axis @ (Axis::DPadX | Axis::DPadY), value, _) => {
+                let [less, more] = if axis == Axis::DPadX {
+                    [Button::DPadLeft, Button::DPadRight]
+                } else {
+                    [Button::DPadUp, Button::DPadDown]
+                };
+                let [now, before] = if value < 0. {
+                    [less, more]
+                } else {
+                    [more, less]
+                };
+                self.change(id, Control::Button(before), false);
+                (Control::Button(now), value.abs() > 0.5)
+            }
             _ => return None,
         };
         self.change(id, control, down)
@@ -142,10 +157,145 @@ impl Pads {
     }
 }
 
+/// Linux 7.4 has a driver for the Switch 2 Pro Controller which numbers the
+/// buttons anew. gilrs still has the old order for the same ID, so it names them
+/// wrongly, and the D-pad not at all. The names here are the printed ones.
+#[cfg(target_os = "linux")]
+pub fn switch2(pad: gilrs::Gamepad<'_>, event: EventType) -> EventType {
+    let ours = (pad.vendor_id(), pad.product_id()) == (Some(0x57e), Some(0x2069));
+    let Some(fixed) = ours.then(|| renamed(event)).flatten() else {
+        return event;
+    };
+    let devices = std::fs::read_dir("/sys/bus/hid/drivers/nintendo");
+    let mut devices = devices.into_iter().flatten().flatten();
+    if devices.any(|d| d.file_name().to_string_lossy().contains(":057E:2069.")) {
+        fixed
+    } else {
+        event
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn renamed(event: EventType) -> Option<EventType> {
+    use EventType::*;
+    let button = |code: gilrs::ev::Code| match code.into_u32() {
+        0x1_0130 => Button::South,
+        0x1_0131 => Button::East,
+        0x1_0133 => Button::West,
+        0x1_0134 => Button::North,
+        0x1_0136 => Button::LeftTrigger,
+        0x1_0137 => Button::RightTrigger,
+        0x1_0138 => Button::LeftTrigger2,
+        0x1_0139 => Button::RightTrigger2,
+        0x1_013a => Button::Select,
+        0x1_013b => Button::Start,
+        0x1_013c => Button::Mode,
+        0x1_013d => Button::LeftThumb,
+        0x1_013e => Button::RightThumb,
+        _ => Button::Unknown,
+    };
+    match event {
+        ButtonPressed(_, code) => Some(ButtonPressed(button(code), code)),
+        ButtonReleased(_, code) => Some(ButtonReleased(button(code), code)),
+        AxisChanged(_, value, code) => match code.into_u32() {
+            0x3_0010 => Some(AxisChanged(Axis::DPadX, value, code)),
+            0x3_0011 => Some(AxisChanged(Axis::DPadY, value, code)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A controller that Steam, or another program, reads directly from USB. Linux
+/// has no input device for it meanwhile, so nobody else can use it.
+#[cfg(target_os = "linux")]
+pub fn taken() -> Option<String> {
+    taken_in(std::path::Path::new("/sys/bus/usb/devices"))
+}
+
+#[cfg(target_os = "linux")]
+fn taken_in(devices: &std::path::Path) -> Option<String> {
+    let parts = std::fs::read_dir(devices).ok()?.flatten();
+    parts.map(|part| part.path()).find_map(|part| {
+        let read = |name: &str| {
+            let text = std::fs::read_to_string(part.join(name)).ok()?;
+            Some(text.trim().to_owned())
+        };
+        let driver = std::fs::read_link(part.join("driver")).ok()?;
+        let usbfs = driver.ends_with("usbfs");
+        // An input device, but no keyboard or mouse.
+        let taken =
+            usbfs && read("bInterfaceClass")? == "03" && read("bInterfaceProtocol")? == "00";
+        // The part is a link into the directory of its device.
+        let device = std::fs::canonicalize(&part).ok()?;
+        let name = std::fs::read_to_string(device.parent()?.join("product"));
+        name.ok()
+            .filter(|_| taken)
+            .map(|name| name.trim().to_owned())
+    })
+}
+
 pub fn custom_matches(keys: [Option<Control>; 3], held: &[Control]) -> bool {
     keys.iter().flatten().count() == held.len()
         && !held.is_empty()
         && held.iter().all(|b| keys.contains(&Some(*b)))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn switch_2_controller_has_the_printed_names() {
+    let code = |kind: u16, code: u16| -> gilrs::ev::Code {
+        serde_json::from_value(serde_json::json!({"kind": kind, "code": code})).unwrap()
+    };
+    let mut pads = Pads::default();
+    let mut send = |event| {
+        let down = pads.event(0, renamed(event).unwrap());
+        down.map(|(key, held)| (key.label(), held.len()))
+    };
+    // What gilrs calls them does not matter.
+    let button = |n| EventType::ButtonPressed(Button::RightTrigger, code(1, n));
+    assert_eq!(send(button(0x13a)), Some(("View".into(), 1)));
+    assert_eq!(send(button(0x130)), Some(("A".into(), 2)));
+    // GL has no name.
+    assert_eq!(send(button(0x224)), Some(("Button 0x10224".into(), 3)));
+    for n in [0x13a, 0x130, 0x224] {
+        send(EventType::ButtonReleased(Button::South, code(1, n)));
+    }
+    let hat = |n, value| EventType::AxisChanged(Axis::Unknown, value, code(3, n));
+    assert_eq!(send(hat(0x11, -1.)), Some(("D-pad Up".into(), 1)));
+    assert_eq!(send(hat(0x11, 1.)), Some(("D-pad Down".into(), 1)));
+    assert_eq!(send(hat(0x10, 1.)), Some(("D-pad Right".into(), 2)));
+    assert_eq!(send(hat(0x11, 0.)), None);
+    assert_eq!(send(hat(0x10, -1.)), Some(("D-pad Left".into(), 1)));
+    let stick = EventType::AxisChanged(Axis::LeftStickX, 1., code(3, 0));
+    assert!(renamed(stick).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_controller_taken_by_steam_is_named() {
+    use std::{fs, os::unix::fs::symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let list = temp.path().join("list");
+    fs::create_dir(&list).unwrap();
+    let add = |name: &str, driver: &str, protocol: &str| {
+        let part = temp.path().join(name).join("part");
+        fs::create_dir_all(&part).unwrap();
+        fs::write(part.join("../product"), format!("{name}\n")).unwrap();
+        fs::write(part.join("bInterfaceClass"), "03\n").unwrap();
+        fs::write(part.join("bInterfaceProtocol"), format!("{protocol}\n")).unwrap();
+        symlink(
+            format!("/sys/bus/usb/drivers/{driver}"),
+            part.join("driver"),
+        )
+        .unwrap();
+        symlink(part, list.join(name)).unwrap();
+    };
+    add("Mouse in a virtual machine", "usbfs", "02");
+    add("Free pad", "usbhid", "00");
+    assert_eq!(taken_in(&list), None);
+    add("Switch 2 Pro Controller", "usbfs", "00");
+    assert_eq!(taken_in(&list).unwrap(), "Switch 2 Pro Controller");
 }
 
 #[test]

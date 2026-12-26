@@ -155,7 +155,7 @@ impl ValueKeys {
         }
         let Some(manager) = &self.manager else { return };
         if !self.reserved.is_empty() {
-            let _ = manager.unregister_all(&self.reserved);
+            give_back(manager, &self.reserved);
         }
         if !next.is_empty() && manager.register_all(&next).is_err() {
             // The answer names one of them at most.
@@ -192,11 +192,20 @@ const SETTLED: Duration = Duration::from_secs(2);
 
 const TAKEN: &str = "This shortcut is already used in Settings.";
 
+/// Lets other programs, and our own text fields, have the keys again.
+fn give_back(manager: &GlobalHotKeyManager, keys: &[HotKey]) {
+    let _ = manager.unregister_all(keys);
+    // On X11 the request waits in a buffer, which only the next one sends.
+    #[cfg(target_os = "linux")]
+    let _ = manager.unregister_all(keys);
+}
+
 /// Asks the X server whether the shortcut key is really held down.
 #[cfg(target_os = "linux")]
 struct KeyState {
     connection: x11rb::rust_connection::RustConnection,
-    code: u8,
+    /// A digit is on the number pad as well.
+    codes: Vec<u8>,
 }
 
 #[cfg(target_os = "linux")]
@@ -208,21 +217,22 @@ impl KeyState {
         let count = connection.setup().max_keycode - first + 1;
         let map = connection.get_keyboard_mapping(first, count).ok()?;
         let map = map.reply().ok()?;
-        let index = map
+        let wanted = key.keysyms();
+        let keys = map
             .keysyms
-            .chunks(usize::from(map.keysyms_per_keycode).max(1))
-            .position(|names| names.contains(&key.keysym()))?;
-        Some(Self {
-            connection,
-            code: first + index as u8,
-        })
+            .chunks(usize::from(map.keysyms_per_keycode).max(1));
+        let codes = (first..=u8::MAX).zip(keys);
+        let codes = codes.filter(|(_, names)| names.iter().any(|name| wanted.contains(name)));
+        let codes: Vec<_> = codes.map(|(code, _)| code).collect();
+        (!codes.is_empty()).then_some(Self { connection, codes })
     }
 
     fn released(&self) -> bool {
         use x11rb::protocol::xproto::ConnectionExt;
         let keys = self.connection.query_keymap().ok();
+        let up = |keys: &[u8], code: u8| keys[usize::from(code / 8)] >> (code % 8) & 1 == 0;
         keys.and_then(|k| k.reply().ok())
-            .is_some_and(|k| k.keys[usize::from(self.code / 8)] >> (self.code % 8) & 1 == 0)
+            .is_some_and(|k| self.codes.iter().all(|code| up(&k.keys, *code)))
     }
 }
 
@@ -271,7 +281,10 @@ pub struct Overlay {
     settings: SharedSettings,
     saved: AppSettings,
     save_error: Option<String>,
-    hotkey: Option<(GlobalHotKeyManager, HotKey)>,
+    /// The shortcut is reserved, or could be again at once.
+    hotkey: Option<(GlobalHotKeyManager, Vec<HotKey>)>,
+    /// It is a letter or the like, which our window needs for itself.
+    resting: bool,
     speed_key: Option<HotKey>,
     requested_speed: Option<ToggleKey>,
     pub speed_toggle: bool,
@@ -289,6 +302,8 @@ pub struct Overlay {
     /// Shortcuts of pinned values that were pressed.
     pub pressed: Vec<Press>,
     capturing: bool,
+    /// A key that was pressed for it, but cannot be a shortcut.
+    unusable: Option<Key>,
     /// The key or buttons being recorded are for a pinned value.
     for_value: bool,
     /// Those, or why they cannot be used.
@@ -358,6 +373,7 @@ impl Overlay {
             saved,
             save_error: None,
             hotkey: None,
+            resting: false,
             speed_key: None,
             requested_speed: None,
             speed_toggle: false,
@@ -371,6 +387,7 @@ impl Overlay {
             values: Default::default(),
             pressed: Vec::new(),
             capturing: false,
+            unusable: None,
             for_value: false,
             recorded: None,
             focused: false,
@@ -459,12 +476,15 @@ impl Overlay {
         }
         self.requested = wanted;
         self.requested_speed = speed;
-        if let Some((manager, key)) = self.hotkey.take() {
+        if let Some((manager, keys)) = self.hotkey.take() {
             if let Some(speed) = self.speed_key.take() {
                 let _ = manager.unregister(speed);
             }
-            let _ = manager.unregister(key);
+            if !self.resting {
+                let _ = manager.unregister_all(&keys);
+            }
         }
+        self.resting = false;
         self.hotkey = wanted.and_then(Self::register_hotkey);
         if let Some(key) = wanted
             && !cfg!(test)
@@ -477,7 +497,7 @@ impl Overlay {
             crate::log(format_args!("Overlay shortcut {} {result}.", key.label()));
         }
         self.speed_key = speed.and_then(|key| {
-            let key = HotKey::new(None, key.code()?);
+            let key = key.hotkeys().pop()?;
             self.hotkey.as_ref()?.0.register(key).ok()?;
             Some(key)
         });
@@ -485,6 +505,34 @@ impl Overlay {
         {
             self.held = None;
             self.key_state = self.hotkey.as_ref().and(wanted).and_then(KeyState::new);
+        }
+    }
+
+    /// A reserved letter would be missing in the text fields of our window. Above
+    /// a game the window holds the whole keyboard, so there it gets them anyway.
+    fn rest_hotkey(&mut self) {
+        #[cfg(target_os = "linux")]
+        let above = self.above.as_ref().is_some_and(|above| above.is_open());
+        #[cfg(not(target_os = "linux"))]
+        let above = false;
+        let types = self.requested.is_some_and(ToggleKey::types);
+        let rest = types && self.focused && !self.hidden && !above;
+        if rest == self.resting {
+            return;
+        }
+        let Some((manager, keys)) = &self.hotkey else {
+            return;
+        };
+        self.resting = rest;
+        if rest {
+            give_back(manager, keys);
+            #[cfg(target_os = "linux")]
+            {
+                self.held = None;
+            }
+        } else if let Err(e) = manager.register_all(keys) {
+            crate::log(format_args!("Overlay shortcut is no longer available: {e}"));
+            self.hotkey = None;
         }
     }
 
@@ -500,9 +548,9 @@ impl Overlay {
         {
             self.held = None;
             // A new connection could not reserve the key before this one ends.
-            if let Some((manager, key)) = &self.hotkey {
-                let _ = manager.unregister(*key);
-                if let Err(e) = manager.register(*key) {
+            if let Some((manager, keys)) = &self.hotkey {
+                let _ = manager.unregister_all(keys);
+                if let Err(e) = manager.register_all(keys) {
                     eprintln!("Global shortcut unavailable: {e}");
                     self.hotkey = None;
                 }
@@ -576,10 +624,17 @@ impl Overlay {
             return None;
         }
         if self.capturing {
-            return Some("Press a key… (Esc cancels)".into());
+            return Some(self.waiting_for_key());
         }
         let pads = self.pads.capture.as_ref()?;
         Some(format!("{} · Cancel", pads.progress()))
+    }
+
+    fn waiting_for_key(&self) -> String {
+        self.unusable.map_or_else(
+            || "Press a key… (Esc cancels)".into(),
+            |key| format!("{} cannot be used. Press another key…", key.name()),
+        )
     }
 
     fn finish(&mut self, press: Press) {
@@ -608,7 +663,6 @@ impl Overlay {
     /// Consume keyboard input until a supported key or Escape is pressed.
     fn capture(&mut self, raw: &mut RawInput) {
         let mut chosen = None;
-        let mut combo = None;
         let mut done = false;
         raw.events.retain(|event| match event {
             Event::Key {
@@ -618,12 +672,9 @@ impl Overlay {
                 ..
             } => {
                 if !done {
-                    if self.for_value {
-                        combo = KeyCombo::pressed(event);
-                    } else {
-                        chosen = ToggleKey::from_egui(*key);
-                    }
-                    done = chosen.is_some() || combo.is_some() || *key == Key::Escape;
+                    chosen = KeyCombo::pressed(event);
+                    done = chosen.is_some() || *key == Key::Escape;
+                    self.unusable = (!done).then_some(*key);
                 }
                 false
             }
@@ -631,13 +682,13 @@ impl Overlay {
             _ => true,
         });
         self.capturing = !done;
-        if let Some(key) = chosen {
-            self.settings.lock().unwrap().toggle_key = key;
+        let Some(key) = chosen else { return };
+        if self.for_value {
+            self.finish(Press::Key(key));
+        } else {
+            self.settings.lock().unwrap().toggle_key = key.into();
             // Ignore the tail of this key press once it becomes the shortcut.
             self.last = Some(Instant::now());
-        }
-        if let Some(combo) = combo {
-            self.finish(Press::Key(combo));
         }
     }
 
@@ -667,20 +718,11 @@ impl Overlay {
             self.own_keys(ctx, raw);
         }
         let settings = self.settings();
+        let typing = ctx.wants_keyboard_input();
         let pressed = |wanted: Option<ToggleKey>| {
-            let wanted = wanted.and_then(ToggleKey::egui);
-            wanted.is_some()
-                && raw.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        Event::Key {
-                            key,
-                            pressed: true,
-                            repeat: false,
-                            ..
-                        } if Some(*key) == wanted
-                    )
-                })
+            let wanted = wanted.filter(|key| !(typing && key.types()));
+            let mut keys = raw.events.iter().filter_map(KeyCombo::pressed);
+            keys.any(|key| Some(key.into()) == wanted)
         };
         if self.pads.capture.is_none() {
             if pressed(Some(settings.toggle_key)) {
@@ -712,7 +754,8 @@ impl Overlay {
 
     fn poll(&mut self, mut input: Option<(&egui::Context, &mut RawInput)>) {
         use Button::*;
-        let id = self.hotkey.as_ref().map(|(_, key)| key.id());
+        let keys = self.hotkey.as_ref().map(|(_, keys)| keys.clone());
+        let keys = keys.unwrap_or_default();
         // Drain every event; one may belong to a shortcut that was just replaced.
         let mut pressed = false;
         for event in GlobalHotKeyEvent::receiver().try_iter() {
@@ -725,7 +768,7 @@ impl Overlay {
                     self.pressed.push(Press::Key(key));
                 }
             }
-            if Some(event.id) != id {
+            if !keys.iter().any(|key| key.id() == event.id) {
                 continue;
             }
             let down = event.state == HotKeyState::Pressed;
@@ -773,7 +816,11 @@ impl Overlay {
         let ours = !self.hidden && (self.focused || self.gamescope);
         let Some(pad) = &mut self.pad else { return };
         while let Some(event) = pad.next_event() {
-            let Some((key_down, held)) = self.pads.event(event.id.into(), event.event) else {
+            #[cfg(target_os = "linux")]
+            let change = crate::gamepad::switch2(pad.gamepad(event.id), event.event);
+            #[cfg(not(target_os = "linux"))]
+            let change = event.event;
+            let Some((key_down, held)) = self.pads.event(event.id.into(), change) else {
                 continue;
             };
             if self.active && completes(combo, key_down, held) {
@@ -1076,6 +1123,7 @@ impl Overlay {
             self.save_error = settings.save().err().map(|e| e.to_string());
         }
         self.sync_hotkey();
+        self.rest_hotkey();
         ctx.request_repaint_after(Duration::from_millis(if self.pad.is_some() {
             33
         } else {
@@ -1174,7 +1222,7 @@ impl Overlay {
         true
     }
 
-    fn register_hotkey(key: ToggleKey) -> Option<(GlobalHotKeyManager, HotKey)> {
+    fn register_hotkey(key: ToggleKey) -> Option<(GlobalHotKeyManager, Vec<HotKey>)> {
         if cfg!(test) {
             return None;
         }
@@ -1182,13 +1230,13 @@ impl Overlay {
         if !*crate::USE_X11 {
             return None;
         }
-        let key = HotKey::new(None, key.code()?);
+        let keys = key.hotkeys();
         let manager = GlobalHotKeyManager::new().ok()?;
         manager
-            .register(key)
+            .register_all(&keys)
             .inspect_err(|e| eprintln!("Global shortcut unavailable: {e}"))
             .ok()?;
-        Some((manager, key))
+        Some((manager, keys))
     }
 
     fn can_hide(&self) -> bool {
@@ -1229,6 +1277,7 @@ impl Overlay {
     pub fn cancel_capture(&mut self) {
         self.for_value = false;
         self.capturing = false;
+        self.unusable = None;
         self.pads.capture = None;
     }
 
@@ -1245,14 +1294,14 @@ impl Overlay {
                 });
             let capturing = self.capturing && !self.for_value;
             let label = if capturing {
-                "Press a key… (Esc cancels)"
+                self.waiting_for_key()
             } else {
-                "Press Key to Bind…"
+                "Press Key to Bind…".into()
             };
             if ui
                 .add(egui::Button::new(label).selected(capturing))
                 .on_hover_text(
-                    "PageUp/Down, Home, End, Insert, Grave or F1–F12. Choose Pause from the list.",
+                    "Almost any key, also with Ctrl, Alt or Shift. Keys of the number pad count as digits, so press them here instead of choosing Home or PageUp from the list.",
                 )
                 .clicked()
             {
@@ -1340,7 +1389,18 @@ impl Overlay {
                 .map(|(id, p)| format!("#{id} {}", p.os_name()))
                 .collect::<Vec<_>>();
             if names.is_empty() {
-                ui.weak("No controllers detected · Check Steam Input layout");
+                #[cfg(target_os = "linux")]
+                let taken = crate::gamepad::taken();
+                #[cfg(not(target_os = "linux"))]
+                let taken: Option<String> = None;
+                if let Some(name) = taken {
+                    ui.colored_label(
+                        crate::ui::theme::AMBER,
+                        format!("{name}: Steam or another program holds it, so the trainer cannot read it. In Steam, choose Properties > Controller > Enable Steam Input for this game. Or close Steam and reconnect the controller."),
+                    );
+                } else {
+                    ui.weak("No controllers detected · Check Steam Input layout");
+                }
             } else {
                 ui.weak(format!("Controllers: {}", names.join(" · ")));
             }
@@ -1528,6 +1588,19 @@ fn pad_controls() {
 }
 
 #[test]
+#[ignore = "requires a desktop: X11 or Windows"]
+fn a_key_is_given_back_at_once() {
+    let combo = KeyCombo::try_from("Ctrl+Alt+Shift+F11".to_owned()).unwrap();
+    let keys = combo.hotkeys();
+    let ours = GlobalHotKeyManager::new().unwrap();
+    let other = GlobalHotKeyManager::new().unwrap();
+    ours.register_all(&keys).unwrap();
+    assert!(other.register_all(&keys).is_err());
+    give_back(&ours, &keys);
+    other.register_all(&keys).unwrap();
+}
+
+#[test]
 fn capture_rebinds_live_and_swallows_the_key() {
     let settings = SharedSettings::default();
     let mut overlay = Overlay::new(false, settings.clone());
@@ -1540,10 +1613,10 @@ fn capture_rebinds_live_and_swallows_the_key() {
     };
     assert_eq!(press(&mut overlay, Key::PageUp), (true, 2));
     overlay.capturing = true;
-    assert_eq!(press(&mut overlay, Key::A), (false, 0));
-    assert!(overlay.capturing);
+    assert_eq!(press(&mut overlay, Key::Enter), (false, 0));
+    assert!(overlay.capturing && overlay.waiting_for_key().starts_with("Enter cannot"));
     assert_eq!(press(&mut overlay, Key::F8), (false, 0));
-    assert!(!overlay.capturing);
+    assert!(!overlay.capturing && overlay.unusable.is_none());
     assert_eq!(settings.lock().unwrap().toggle_key, ToggleKey::F8);
     assert!(!press(&mut overlay, Key::PageUp).0);
     assert!(press(&mut overlay, Key::F8).0);
@@ -1551,6 +1624,19 @@ fn capture_rebinds_live_and_swallows_the_key() {
     press(&mut overlay, Key::Escape);
     assert!(!overlay.capturing);
     assert_eq!(settings.lock().unwrap().toggle_key, ToggleKey::F8);
+
+    // A letter is one for the overlay, except in a text field.
+    overlay.capturing = true;
+    assert_eq!(press(&mut overlay, Key::G), (false, 0));
+    assert_eq!(settings.lock().unwrap().toggle_key.label(), "G");
+    assert!(press(&mut overlay, Key::G).0 && !press(&mut overlay, Key::F8).0);
+    let mut text = String::new();
+    let _ = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.text_edit_singleline(&mut text).request_focus();
+        });
+    });
+    assert!(!press(&mut overlay, Key::G).0);
 }
 
 #[test]

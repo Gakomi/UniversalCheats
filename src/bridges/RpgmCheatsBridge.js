@@ -5,7 +5,7 @@
 (function () {
     "use strict";
     var socket = new WebSocket("__BRIDGE_URL__");
-    var timer, last = "", locks = {}, toggleCode = 33;
+    var timer, last = "", locks = {}, toggle = { codes: [33] };
     var speed = 1, speedAccum = 0, original;
 
     function updateMain() {
@@ -194,7 +194,7 @@
     socket.onmessage = function (event) {
         try {
             var c = JSON.parse(event.data);
-            if (c.type === "hotkey") { toggleCode = c.code; return; }
+            if (c.type === "hotkey") { toggle = c; return; }
             if (c.op) {
                 var key = [c.type, c.id, c.field, c.index].join(":");
                 if (c.op === "lock") locks[key] = { edit: c, held: c.value };
@@ -212,8 +212,9 @@
     // Native Wayland windows may never deliver the overlay key to an X11 hotkey.
     // Leave the game's normal keyboard and pointer handling untouched.
     function toggleKey(event) {
-        if (event.keyCode === toggleCode && !event.repeat && !event.ctrlKey && !event.altKey &&
-            !event.shiftKey && !event.metaKey && socket.readyState === 1) {
+        if (toggle.codes.indexOf(event.keyCode) >= 0 && !event.repeat && !event.metaKey &&
+            !event.ctrlKey === !toggle.ctrl && !event.altKey === !toggle.alt &&
+            !event.shiftKey === !toggle.shift && socket.readyState === 1) {
             socket.send('{"type":"overlay"}');
         }
     }

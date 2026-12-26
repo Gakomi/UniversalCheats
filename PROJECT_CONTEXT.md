@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.12
+# UniversalCheats · v0.4.13
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -147,6 +147,14 @@ the memory search.
   shared as `Arc<Mutex<_>>`. The overlay compares it every frame, re-registers
   the global key and saves `settings.json` atomically. Invalid files fall back
   to defaults. The JavaScript bridge gets key changes as `hotkey` messages.
+- `ToggleKey` has the keys of the list and `Custom(KeyCombo)` for all others.
+  Always build one with `ToggleKey::from(KeyCombo)`, which picks the named key if
+  there is one. A digit is two keys, so `hotkeys()`, `keysyms()` and the message
+  hold lists. `rest_hotkey` gives a letter back while our own window has the
+  focus, for its text fields. `hotkey` stays `Some` then, as `can_hide` needs it.
+- `global-hotkey` 0.7 does not flush after it unregisters keys on X11, so they stay
+  reserved until its next request. Use `give_back`. Test it on a desktop with
+  `cargo test --locked --lib a_key_is_given_back -- --ignored`.
 - On X11 the release of the toggle key is lost when a window takes the focus
   meanwhile, which showing or hiding the overlay does. `global-hotkey` then
   ignores the next press. `recover_hotkey` asks the X server for the real key
@@ -632,7 +640,12 @@ the memory search.
   Check changes in a real Gamescope (`--backend headless -e`), not only in
   tests. Steam also sets `SteamDeck=1` in Desktop Mode, where KWin runs.
 - `gamepad.rs` tracks held buttons per controller and records custom shortcuts
-  (`PadCombo::Custom`). Below 1400 pixels the UI is compact. `DECK_ZOOM` in
+  (`PadCombo::Custom`). `switch2` corrects the names of the Switch 2 Pro Controller:
+  the driver in Linux 7.4 has another order of buttons than the mapping in gilrs
+  0.11, and SDL fixed its own mapping later. Drop it once gilrs has the new one.
+  Steam reads that controller through `usbfs`, which leaves no input device for
+  gilrs; `taken` finds that for the message in Settings.
+  Below 1400 pixels the UI is compact. `DECK_ZOOM` in
   `ui.rs` must keep every panel inside 1280 pixels (`deck_*` tests).
 - Linux supports native, Wine and Proton launches. `UNIVERSALCHEATS_PROTON`
   selects a custom runner. Direct Proton launches use a separate

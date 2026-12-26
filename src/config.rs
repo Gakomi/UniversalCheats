@@ -70,9 +70,14 @@ pub enum ToggleKey {
     F10,
     F11,
     F12,
+    /// Any other key, also one with Ctrl, Alt or Shift.
+    #[cfg(not(target_os = "android"))]
+    Custom(KeyCombo),
 }
 
 impl ToggleKey {
+    /// Those to pick from the list.
+    #[cfg(not(target_os = "android"))]
     pub const ALL: [Self; 19] = [
         Self::PageUp,
         Self::PageDown,
@@ -95,22 +100,84 @@ impl ToggleKey {
         Self::F12,
     ];
 
-    /// Legacy DOM keyCode. Older NW.js runtimes lack `KeyboardEvent.code`.
-    pub fn dom_code(self) -> u32 {
+    /// The names of the key for the system, as in `KeyboardEvent.code`.
+    fn names(self) -> Vec<String> {
         match self {
-            Self::PageUp => 33,
-            Self::PageDown => 34,
-            Self::End => 35,
-            Self::Home => 36,
-            Self::Insert => 45,
-            Self::Pause => 19,
-            Self::Grave => 192,
-            _ => {
-                let f1 = Self::ALL.iter().position(|k| *k == Self::F1).unwrap();
-                let index = Self::ALL.iter().position(|k| *k == self).unwrap();
-                112 + (index - f1) as u32
-            }
+            Self::Grave => vec!["Backquote".into()],
+            #[cfg(not(target_os = "android"))]
+            Self::Custom(combo) => KeyCombo::names(combo.key),
+            key => vec![format!("{key:?}")],
         }
+    }
+
+    /// What the script in an RPG Maker MV/MZ game listens for. Older NW.js
+    /// runtimes lack `KeyboardEvent.code`, so it compares the legacy numbers.
+    pub fn message(self) -> String {
+        let codes: Vec<_> = self.names().iter().map(|name| numbers(name).0).collect();
+        #[cfg(not(target_os = "android"))]
+        let (ctrl, alt, shift) = match self {
+            Self::Custom(combo) => (combo.ctrl, combo.alt, combo.shift),
+            _ => Default::default(),
+        };
+        #[cfg(target_os = "android")]
+        let (ctrl, alt, shift) = (false, false, false);
+        serde_json::json!({
+            "type": "hotkey", "codes": codes, "ctrl": ctrl, "alt": alt, "shift": shift,
+        })
+        .to_string()
+    }
+}
+
+/// The legacy DOM keyCode of a key, and its X11 name.
+fn numbers(name: &str) -> (u32, u32) {
+    let sign = |code, sign: char| (code, u32::from(sign));
+    match name {
+        "Pause" => (19, 0xff13),
+        "PageUp" => (33, 0xff55),
+        "PageDown" => (34, 0xff56),
+        "End" => (35, 0xff57),
+        "Home" => (36, 0xff50),
+        "ArrowLeft" => (37, 0xff51),
+        "ArrowUp" => (38, 0xff52),
+        "ArrowRight" => (39, 0xff53),
+        "ArrowDown" => (40, 0xff54),
+        "Insert" => (45, 0xff63),
+        "Delete" => (46, 0xffff),
+        "NumpadAdd" => (107, 0xffab),
+        "NumpadSubtract" => (109, 0xffad),
+        "NumpadDecimal" => (110, 0xffae),
+        "NumpadDivide" => (111, 0xffaf),
+        "Semicolon" => sign(186, ';'),
+        "Equal" => sign(187, '='),
+        "Comma" => sign(188, ','),
+        "Minus" => sign(189, '-'),
+        "Period" => sign(190, '.'),
+        "Slash" => sign(191, '/'),
+        "Backquote" => sign(192, '`'),
+        "BracketLeft" => sign(219, '['),
+        "Backslash" => sign(220, '\\'),
+        "BracketRight" => sign(221, ']'),
+        _ => {
+            if let Some(letter) = name.strip_prefix("Key").and_then(|k| k.chars().next()) {
+                return (letter.into(), letter.to_ascii_lowercase().into());
+            }
+            let number = |kind| name.strip_prefix(kind)?.parse::<u32>().ok();
+            let digit = number("Digit").map(|n| (48 + n, 0x30 + n));
+            let pad = || number("Numpad").map(|n| (96 + n, 0xffb0 + n));
+            let function = || number("F").map(|n| (111 + n, 0xffbd + n));
+            digit.or_else(pad).or_else(function).unwrap_or_default()
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl From<KeyCombo> for ToggleKey {
+    fn from(combo: KeyCombo) -> Self {
+        let plain = !(combo.ctrl || combo.alt || combo.shift);
+        let mut listed = Self::ALL.into_iter().filter(|_| plain);
+        listed
+            .find(|key| key.egui() == Some(combo.key))
+            .unwrap_or(Self::Custom(combo))
     }
 }
 
@@ -119,45 +186,43 @@ impl ToggleKey {
     pub fn label(self) -> String {
         match self {
             Self::Grave => "Grave (`/~)".into(),
+            Self::Custom(combo) => combo.into(),
             key => format!("{key:?}"),
         }
     }
 
-    /// The X11 name of the key.
+    /// The X11 names of the key.
     #[cfg(target_os = "linux")]
-    pub fn keysym(self) -> u32 {
-        match self {
-            Self::PageUp => 0xff55,
-            Self::PageDown => 0xff56,
-            Self::Home => 0xff50,
-            Self::End => 0xff57,
-            Self::Insert => 0xff63,
-            Self::Pause => 0xff13,
-            Self::Grave => 0x60,
-            // F1 is 112 there and 0xffbe here. The rest follow in order.
-            _ => 0xffbe + self.dom_code() - 112,
-        }
+    pub fn keysyms(self) -> Vec<u32> {
+        self.names().iter().map(|name| numbers(name).1).collect()
     }
 
     /// egui has no Pause key, so Pause can only be picked from the list.
-    pub fn egui(self) -> Option<eframe::egui::Key> {
-        use eframe::egui::Key;
+    pub fn egui(self) -> Option<Key> {
         match self {
             Self::Pause => None,
             Self::Grave => Some(Key::Backtick),
+            Self::Custom(combo) => Some(combo.key),
             key => Key::from_name(&format!("{key:?}")),
         }
     }
 
-    pub fn from_egui(key: eframe::egui::Key) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.egui() == Some(key))
+    /// Whether a text field needs the key more than we do. With Alt it does not,
+    /// and a full screen game on Windows would not pass it on either.
+    pub fn types(self) -> bool {
+        matches!(self, Self::Custom(combo) if combo.types() && !combo.alt)
     }
 
-    pub fn code(self) -> Option<global_hotkey::hotkey::Code> {
-        match self {
-            Self::Grave => "Backquote".parse().ok(),
-            key => format!("{key:?}").parse().ok(),
+    /// What to reserve system-wide.
+    pub fn hotkeys(self) -> Vec<global_hotkey::hotkey::HotKey> {
+        use global_hotkey::hotkey::HotKey;
+        if let Self::Custom(combo) = self {
+            return combo.hotkeys();
         }
+        let codes = self.names().into_iter();
+        codes
+            .filter_map(|name| Some(HotKey::new(None, name.parse().ok()?)))
+            .collect()
     }
 }
 
@@ -206,8 +271,8 @@ impl PadCombo {
     }
 }
 
-/// A key for one pinned value, with the keys to hold. Unlike a `ToggleKey` it
-/// can be a letter or a number. Saved as text, such as `Ctrl+F6`.
+/// A key with those to hold, for a pinned value or the overlay. Saved as text,
+/// such as `Ctrl+F6`.
 #[cfg(not(target_os = "android"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
@@ -293,7 +358,7 @@ impl KeyCombo {
     }
 
     pub fn is(self, key: ToggleKey) -> bool {
-        key.egui() == Some(self.key)
+        ToggleKey::from(self) == key
     }
 
     /// What to reserve system-wide.
@@ -806,7 +871,11 @@ fn settings_round_trip_and_fall_back() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("nested/settings.json");
     assert_eq!(AppSettings::read(&path), AppSettings::default());
-    for toggle_key in ToggleKey::ALL {
+    let custom = ["7", "G", "Ctrl+Shift+F6"].map(|text| {
+        let combo = KeyCombo::try_from(text.to_owned()).unwrap();
+        ToggleKey::Custom(combo)
+    });
+    for toggle_key in ToggleKey::ALL.into_iter().chain(custom) {
         for toggle_pad in PadCombo::ALL {
             let settings = AppSettings {
                 toggle_key,
@@ -963,17 +1032,52 @@ fn shared_lists_are_checked() {
 
 #[test]
 fn toggle_keys_map_to_every_input_api() {
+    let combo = |key: Key| KeyCombo {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        key,
+    };
     for key in ToggleKey::ALL {
-        assert!(key.code().is_some(), "{key:?}");
+        assert_eq!(key.hotkeys().len(), 1, "{key:?}");
+        assert!(!key.types());
         match key.egui() {
-            Some(egui) => assert_eq!(ToggleKey::from_egui(egui), Some(key)),
+            Some(egui) => assert_eq!(ToggleKey::from(combo(egui)), key),
             None => assert_eq!(key, ToggleKey::Pause),
         }
     }
-    assert_eq!(ToggleKey::F1.dom_code(), 112);
-    assert_eq!(ToggleKey::F12.dom_code(), 123);
+    let mut seen = std::collections::HashSet::new();
+    for key in Key::ALL {
+        for name in KeyCombo::names(*key) {
+            let numbers = numbers(&name);
+            assert!(numbers.0 > 0 && numbers.1 > 0, "{name}");
+            assert!(seen.insert(numbers.0) && seen.insert(numbers.1 | 1 << 20));
+        }
+    }
+    let message =
+        |key: ToggleKey| -> serde_json::Value { serde_json::from_str(&key.message()).unwrap() };
+    assert_eq!(message(ToggleKey::F1)["codes"], serde_json::json!([112]));
+    assert_eq!(message(ToggleKey::F12)["codes"], serde_json::json!([123]));
+    // The digits of the number pad are the same key.
+    let seven = ToggleKey::from(combo(Key::Num7));
+    assert_eq!((seven.label().as_str(), seven.hotkeys().len()), ("7", 2));
+    assert_eq!(message(seven)["codes"], serde_json::json!([55, 103]));
+    assert!(seven.types());
+    let held = KeyCombo {
+        ctrl: true,
+        ..combo(Key::Home)
+    };
+    assert_eq!(ToggleKey::from(held).label(), "Ctrl+Home");
+    assert!(ToggleKey::from(held).types());
+    let alt = |combo: KeyCombo| ToggleKey::from(KeyCombo { alt: true, ..combo });
+    assert!(!alt(held).types() && !alt(combo(Key::G)).types());
+    assert_eq!(message(held.into())["ctrl"], true);
+    assert!(!held.is(ToggleKey::Home) && combo(Key::Home).is(ToggleKey::Home));
     #[cfg(target_os = "linux")]
-    assert_eq!(ToggleKey::F12.keysym(), 0xffc9);
+    {
+        assert_eq!(ToggleKey::F12.keysyms(), [0xffc9]);
+        assert_eq!(seven.keysyms(), [0x37, 0xffb7]);
+    }
 }
 
 #[cfg(all(test, not(target_os = "android")))]

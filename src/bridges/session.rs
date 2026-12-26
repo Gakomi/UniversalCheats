@@ -1066,7 +1066,7 @@ async fn exchange<S, E>(
                     let key = settings.lock().unwrap().toggle_key;
                     if key != hotkey {
                         hotkey = key;
-                        frames.push(format!(r#"{{"type":"hotkey","code":{}}}"#, key.dom_code()));
+                        frames.push(key.message());
                     }
                 }
                 for text in frames {
@@ -1212,7 +1212,8 @@ async fn loopback_protocol() {
         assert_eq!(serde_json::from_str::<serde_json::Value>(frame.to_text().unwrap()).unwrap(), serde_json::json!({"type":"gold","value":123}));
         settings.lock().unwrap().toggle_key = crate::config::ToggleKey::F8;
         let frame = client.next().await.unwrap().unwrap();
-        assert_eq!(frame.to_text().unwrap(), r#"{"type":"hotkey","code":119}"#);
+        let hotkey: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!((&hotkey["type"], &hotkey["codes"]), (&"hotkey".into(), &serde_json::json!([119])));
         client.close(None).await.unwrap();
         drop(rx.wait_for(|s| s.edits.is_none()).await.unwrap());
     }).await.unwrap();
