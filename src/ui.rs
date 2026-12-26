@@ -11,6 +11,7 @@ use crate::{
 use eframe::egui::{self, Color32, RichText, Ui};
 use quick::Quick;
 use std::path::PathBuf;
+mod browse;
 mod bulk;
 mod launcher;
 #[cfg(target_os = "android")]

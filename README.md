@@ -471,7 +471,7 @@ A value in process memory has another address every time the game starts. When y
 
 ### Export and import a list
 
-**Export Quick List** saves the list as a `.json` file in `Downloads/UniversalCheats` (`Download/UniversalCheats` on Android). An existing file is never replaced. **Import Quick List** shows the files in that folder; outside Gaming Mode, desktop versions can also **Browse…** for one. The file includes the order, groups, names, locks, hotkeys and steps. Imported values are added to your list, and a file for another engine is refused. Only import files you trust: they can contain locks, which change the game right away, and hotkeys, which are active at once.
+**Export Quick List** saves the list as a `.json` file in `Downloads/UniversalCheats` (`Download/UniversalCheats` on Android). If you exported this list before, you are asked first: **Overwrite** replaces the last file, **New File** saves another one beside it, such as `My Game (2).json`, and **Cancel** changes nothing. **Import Quick List** shows that folder inside the overlay. Click a folder to open it, use **⬆ Up**, **Downloads** or **Home** to look somewhere else, and click a file to import it. The file includes the order, groups, names, locks, hotkeys and steps. Imported values are added to your list, and a file for another engine is refused. Only import files you trust: they can contain locks, which change the game right away, and hotkeys, which are active at once.
 
 ## Pointer Scan
 

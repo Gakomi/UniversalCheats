@@ -260,6 +260,108 @@ fn the_drawer_follows_its_value() {
 }
 
 #[test]
+fn an_earlier_export_is_only_replaced_when_asked() {
+    let temp = tempfile::tempdir().unwrap();
+    let (ctx, mut trainer) = pinned(temp.path(), &[1, 2]);
+    let folder = temp.path().join("shared");
+    trainer.quick.title = "Voyage".into();
+    trainer.quick.share.folder = Some(folder.clone());
+    // The files with the names of their values.
+    let files = || {
+        let files = std::fs::read_dir(&folder).unwrap().map(|file| {
+            let file = file.unwrap().path();
+            let list = crate::config::import_list(MV, &file).unwrap();
+            let label = list.entries[0].label.clone();
+            (
+                file.file_name().unwrap().to_str().unwrap().to_owned(),
+                label,
+            )
+        });
+        let mut files: Vec<_> = files.collect();
+        files.sort();
+        files
+    };
+    let file = |name: &str, label: &str| (name.to_owned(), label.to_owned());
+    let step = |trainer: &mut Trainer, label: &str, titles: &[&str]| {
+        trainer.quick.list.entries[0].label = label.into();
+        for title in titles {
+            click(&ctx, trainer, title);
+        }
+        deck_frame(&ctx, trainer, None)
+    };
+    let export = "Export Quick List";
+    // Nothing to ask about yet.
+    let texts = step(&mut trainer, "one", &[export]);
+    assert!(has(&texts, "Exported to ") && !has(&texts, "already exists"));
+    assert_eq!(files(), [file("Voyage.json", "one")]);
+    // Asking changes nothing.
+    let texts = step(&mut trainer, "two", &[export]);
+    assert!(has(&texts, "Voyage.json already exists.") && !has(&texts, "Exported"));
+    let texts = step(&mut trainer, "two", &["Cancel"]);
+    assert!(!has(&texts, "already exists"));
+    assert_eq!(files(), [file("Voyage.json", "one")]);
+
+    let texts = step(&mut trainer, "three", &[export, "Overwrite"]);
+    assert!(has(&texts, "Exported over ") && !has(&texts, "already exists"));
+    assert_eq!(files(), [file("Voyage.json", "three")]);
+
+    let old = std::fs::File::options()
+        .write(true)
+        .open(folder.join("Voyage.json"))
+        .unwrap();
+    old.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    let texts = step(&mut trainer, "four", &[export, "New File"]);
+    assert!(has(&texts, "Exported to ") && !has(&texts, "already exists"));
+    let both = [
+        file("Voyage (2).json", "four"),
+        file("Voyage.json", "three"),
+    ];
+    assert_eq!(files(), both);
+    // The last one is meant from now on.
+    let texts = step(&mut trainer, "five", &[export]);
+    assert!(has(&texts, "Voyage (2).json already exists."));
+    // Importing ends the question, and so does an empty list.
+    let texts = step(&mut trainer, "five", &["Import Quick List"]);
+    assert!(!has(&texts, "already exists") && has(&texts, "⬆ Up"));
+    let texts = step(&mut trainer, "five", &[export]);
+    assert!(has(&texts, "already exists") && !has(&texts, "⬆ Up"));
+    trainer.quick.list.entries.clear();
+    assert!(!has(
+        &deck_frame(&ctx, &mut trainer, None),
+        "already exists"
+    ));
+    assert_eq!(files(), both);
+}
+
+/// A window of the system would open below the overlay.
+#[test]
+fn a_file_to_import_is_found_inside_the_overlay() {
+    let temp = tempfile::tempdir().unwrap();
+    let (ctx, mut trainer) = pinned(temp.path(), &[1, 2]);
+    let shared = temp.path().join("shared");
+    let friend = temp.path().join("friend");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::create_dir_all(&friend).unwrap();
+    let text = crate::config::export_list(MV, "Voyage", &trainer.quick.list).unwrap();
+    std::fs::write(friend.join("Voyage.json"), text).unwrap();
+    std::fs::write(friend.join("broken.json"), "{}").unwrap();
+    trainer.quick.share.folder = Some(shared);
+    trainer.quick.list.entries.truncate(1);
+    for title in ["Import Quick List", "⬆ Up", "🗀  friend"] {
+        click(&ctx, &mut trainer, title);
+    }
+    // The wrong file can be followed by another one.
+    click(&ctx, &mut trainer, "🗋  broken.json");
+    assert_eq!(order(&trainer.quick.list), [1]);
+    let texts = deck_frame(&ctx, &mut trainer, None);
+    assert!(has(&texts, "Voyage.json") && !has(&texts, "Imported"));
+    click(&ctx, &mut trainer, "🗋  Voyage.json");
+    assert_eq!(order(&trainer.quick.list), [1, 2]);
+    let texts = deck_frame(&ctx, &mut trainer, None);
+    assert!(!has(&texts, "⬆ Up"));
+}
+
+#[test]
 fn values_count_by_their_step() {
     let step = |text: &str| parse_step(text).unwrap();
     let variable = |value: Value| Edit::Variable { id: 1, value };

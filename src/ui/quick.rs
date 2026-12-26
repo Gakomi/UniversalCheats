@@ -1792,7 +1792,8 @@ impl Quick {
             self.share
                 .buttons(ui, engine, &self.title, &self.list);
         });
-        if let Some(result) = self.share.take(ui, engine) {
+        let shared = self.share.take(ui, engine, &self.title, &self.list);
+        if let Some(result) = shared {
             self.note = match result {
                 Ok(list) => self.merge(engine, &list, held, far, connected),
                 Err(note) => note,

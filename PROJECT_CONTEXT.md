@@ -29,8 +29,8 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
   `world.rs` (world inspector of Unreal on Android),
   `wolfrpg.rs` (also generic), `native.rs` (Android apps), `phone.rs` (Unreal games
   on a phone at this computer),
-  `bulk.rs` (whole lists), `ram.rs` (Process RAM for Unreal) and `share.rs`
-  (list files).
+  `bulk.rs` (whole lists), `ram.rs` (Process RAM for Unreal), `share.rs`
+  (list files) and `browse.rs` (choosing a file inside our window).
 - Take every color from `theme.rs` and every shared control from `widgets.rs`.
   `theme::engine` gives each engine its own color. `text_stays_readable` checks
   the contrast of all of them. `theme::row` draws stripes, hover and lock tint.
@@ -517,7 +517,10 @@ the memory search.
   Steam AppID or root folder. Writes are atomic and follow a change after half
   a second. An unreadable file is renamed to `.json.damaged`. `share.rs` exports
   and imports lists with their engine as files in the user's download folder;
-  imports only add entries. Tests never use
+  imports only add entries. `share.rs` asks before it replaces a file, and only
+  offers the newest one with this title that is a list for the same engine.
+  Never open a file dialog of the system above a game: it lands below the
+  overlay, and the keyboard grab keeps its keys. Use `browse.rs`. Tests never use
   the real folder: `folder()` returns `None` in them.
 - An entry is a `LockKey`, a label, the locked `Edit`, three `Binding`s
   (`lock_binding`, `increase_binding`, `decrease_binding`), `step_amount` and
