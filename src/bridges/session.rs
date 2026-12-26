@@ -834,7 +834,7 @@ async fn memory_exchange(
     use tokio_util::codec::{Framed, LinesCodec};
     let (session, side) = tokio::io::duplex(1024 * 1024);
     tokio::join!(
-        super::generic_memory::run(process, side, token, role),
+        super::generic_memory::serve(process, side, token, role, Some(state.clone())),
         exchange(Framed::new(session, LinesCodec::new()), state, status, None),
     );
 }
@@ -904,7 +904,7 @@ async fn serve_app(
     mode: Mode,
 ) -> io::Result<String> {
     use super::{
-        generic_memory::{remote::Remote, run},
+        generic_memory::{remote::Remote, serve},
         unreal_android,
     };
     use tokio_util::codec::{Framed, LinesCodec};
@@ -926,6 +926,7 @@ async fn serve_app(
         let (session, side) = tokio::io::duplex(1024 * 1024);
         let (greeted, ready) = oneshot::channel();
         let token = token.clone();
+        let shared = state.clone();
         thread::Builder::new()
             .name("game-memory".into())
             .spawn(move || {
@@ -939,7 +940,7 @@ async fn serve_app(
                         if mode == Mode::UnrealApp {
                             runtime.block_on(unreal_android::run(game, side));
                         } else {
-                            runtime.block_on(run(game, side, "", Role::App));
+                            runtime.block_on(serve(game, side, "", Role::App, Some(shared)));
                         }
                     }
                     (Err(e), _) | (_, Err(e)) => eprintln!("Game refused: {e}"),

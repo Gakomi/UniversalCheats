@@ -1,11 +1,13 @@
 use super::{
     quick::{self, MEMORY_KINDS as KINDS, Quick, command, valid},
-    scan, submit, theme, widgets,
+    scan, submit, theme,
+    tools::Tools,
+    widgets,
 };
 use crate::{
     bridges::{DatabaseLabel, Edit, Session, database_labels},
     detector::{EngineKind, Game},
-    state::{Held, MATCH, SharedState, UnityRow, UnityState},
+    state::{Held, MATCH, PATH, SharedState, UnityRow, UnityState},
     translator::Translator,
 };
 use eframe::egui::{self, RichText, Ui};
@@ -15,6 +17,8 @@ enum Tab {
     #[default]
     Search,
     Labels,
+    Pointers,
+    Lua,
 }
 
 #[derive(Default)]
@@ -23,6 +27,7 @@ pub(super) struct Inspector {
     kind: usize,
     query: String,
     database: Vec<DatabaseLabel>,
+    pub tools: Tools,
 }
 
 impl Inspector {
@@ -50,6 +55,13 @@ impl Inspector {
         if !self.database.is_empty() {
             quick::tab(ui, quick, &mut self.tab, Tab::Labels, "Database Labels");
         }
+        quick::tab(ui, quick, &mut self.tab, Tab::Pointers, "Pointer Scan");
+        let lua = if self.tools.running() {
+            "● Lua (running)"
+        } else {
+            "Lua"
+        };
+        quick::tab(ui, quick, &mut self.tab, Tab::Lua, lua);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -64,6 +76,30 @@ impl Inspector {
         message: &mut String,
         mode: impl FnOnce(&mut Ui),
     ) {
+        if self.tools.running() && self.tab != Tab::Lua {
+            ui.colored_label(
+                theme::AMBER,
+                "● A Lua script is running and can change the game.",
+            );
+        }
+        match self.tab {
+            // Both take the lock of the state themselves.
+            Tab::Pointers => {
+                // Values that are pinned, locked or found by a path.
+                let known: Vec<UnityRow> = state
+                    .lock()
+                    .unwrap()
+                    .unity
+                    .rows
+                    .iter()
+                    .filter(|r| r.group == PATH || (r.group == MATCH && r.owner.is_empty()))
+                    .cloned()
+                    .collect();
+                return self.tools.pointers.show(ui, quick, state, &known);
+            }
+            Tab::Lua => return self.tools.lua.show(ui, state),
+            _ => (),
+        }
         let mut state = state.lock().unwrap();
         if self.tab == Tab::Labels {
             state.names = self.labels(ui, quick, translator);
@@ -122,16 +158,25 @@ impl Inspector {
             let edits = rows.iter().map(|row| edit_of(row)).collect();
             bar.bulk.apply(&action, edits, held);
         }
+        let mut chosen = None;
         widgets::list(ui, "wolf").show_rows(ui, 34., rows.len(), |ui, range| {
             for index in range {
                 let row = rows[index];
                 let locked = held.locks.contains_key(&edit_of(row).key());
                 theme::row(ui, index, locked, 32.);
                 ui.push_id(&row.id, |ui| {
-                    result(ui, quick, data, row, translator, held, &mut send);
+                    if result(ui, quick, data, row, translator, held, &mut send) {
+                        chosen = Some((row.name.clone(), row.kind.clone()));
+                    }
                 });
             }
         });
+        if let Some((address, kind)) = chosen {
+            let pointers = &mut self.tools.pointers;
+            pointers.target = address;
+            pointers.kind = KINDS.iter().position(|k| k.0 == kind).unwrap_or_default();
+            self.tab = Tab::Pointers;
+        }
     }
 
     /// Lists the database. Returns the names on screen, so that only those are
@@ -206,14 +251,19 @@ fn result(
     translator: &Translator,
     held: &mut Held,
     send: &mut impl FnMut(&mut Held, Edit),
-) {
+) -> bool {
     let now = edit_of(row);
+    let mut pointer_scan = false;
     ui.horizontal(|ui| {
         ui.set_height(32.);
         if valid(&row.kind, &row.value) {
             quick.lock_row(ui, data, row, held, &now);
         }
         quick.star_row(ui, data, row, held);
+        pointer_scan = ui
+            .small_button("⤳")
+            .on_hover_text("Pointer scan for this address")
+            .clicked();
         ui.monospace(&row.name);
         ui.weak(quick::kind_label(&row.kind));
         let label = quick.label(data, held, row).map(str::to_owned);
@@ -230,4 +280,5 @@ fn result(
             ui.add(egui::Label::new(label).truncate());
         }
     });
+    pointer_scan
 }

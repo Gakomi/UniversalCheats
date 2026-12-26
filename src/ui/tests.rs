@@ -355,7 +355,7 @@ fn glyphs_of_buttons_have_a_font() {
     let mut found = false;
     let _ = ctx.run(Default::default(), |ctx| {
         let font = egui::TextStyle::Button.resolve(&ctx.style());
-        found = ctx.fonts(|f| f.has_glyphs(&font, "🔒🔓★☆↑↓≠↺−×●…⌨±"));
+        found = ctx.fonts(|f| f.has_glyphs(&font, "⤳●✖★🔒🔓★☆↑↓≠↺−×●…⌨±"));
     });
     assert!(found);
 }
@@ -963,6 +963,13 @@ fn screens() -> Vec<Screen> {
                 "Press Key…",
             ],
         ),
+        (
+            "pointers",
+            EngineKind::GenericMemory,
+            Scripts::Memory,
+            &["Pointer Scan", "Options"],
+        ),
+        ("lua", EngineKind::GenericMemory, Scripts::Memory, &["Lua"]),
         ("home", mv, Scripts::Unavailable, &[]),
         ("settings", mv, Scripts::Unavailable, &["Settings"]),
     ]
@@ -975,6 +982,9 @@ fn prepare(name: &str, trainer: &mut Trainer) {
         trainer.game = None;
         trainer.phone_tab = true;
         trainer.phones = phone::Phones::test(name);
+    }
+    if name == "pointers" {
+        trainer.wolf.tools.pointers = tools::Pointers::filled();
     }
     if !name.starts_with("world") {
         return;

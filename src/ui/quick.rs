@@ -13,6 +13,7 @@ use crate::{
     bridges::{Edit, Session},
     config::{QuickList, Unsaved},
     detector::{EngineKind, Game},
+    script::{ListReply, ListRequest, Listed, Place},
     state::{
         ActorField, Followed, GameState, Held, LockKey, MATCH, MEMORY, PATH, QuickAction,
         QuickEntry, RouteState, SharedState, UnityRow, UnityState, is_memory_path, toggle_lock,
@@ -576,7 +577,125 @@ impl Drop for Quick {
     }
 }
 
+/// The current value of a memory entry.
+fn memory_value(data: &UnityState, id: &str) -> Option<String> {
+    let group = if id.starts_with(MEMORY) { PATH } else { MATCH };
+    data.row(group, id).map(|row| row.value.clone())
+}
+
+/// A value as the memory search shows it.
+pub(super) fn show_value(kind: &str, bytes: &[u8]) -> String {
+    let mut all = [0; 8];
+    all[..bytes.len().min(8)].copy_from_slice(&bytes[..bytes.len().min(8)]);
+    let low = u32::from_le_bytes(all[..4].try_into().unwrap());
+    match kind {
+        "Long" => i64::from_le_bytes(all).to_string(),
+        "Float" => f32::from_bits(low).to_string(),
+        "Double" => f64::from_le_bytes(all).to_string(),
+        "Short" => (low as u16 as i16).to_string(),
+        "Byte" => all[0].to_string(),
+        "Tagged" => (low as i32 >> 1).to_string(),
+        _ => (low as i32).to_string(),
+    }
+}
+
 impl Quick {
+    /// What a script or the pointer scanner asks of the list. `id` is the
+    /// address or path of an entry, or its name.
+    pub(super) fn script(
+        &mut self,
+        request: ListRequest,
+        state: &mut GameState,
+        live: bool,
+    ) -> Result<ListReply, String> {
+        if !live {
+            return Err("The game is not connected anymore.".into());
+        }
+        let memory = |entry: &QuickEntry| match &entry.key {
+            LockKey::Unity(_, id) if entry.in_memory() && !id.is_empty() => Some(id.clone()),
+            _ => None,
+        };
+        let find = |list: &QuickList, id: &str| {
+            let entries = &list.entries;
+            entries
+                .iter()
+                .position(|e| memory(e).is_some_and(|own| own == id))
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .position(|e| memory(e).is_some() && !id.is_empty() && e.label == id)
+                })
+                .ok_or_else(|| format!("There is no saved value {id}."))
+        };
+        match request {
+            ListRequest::Add { place, kind, label } => {
+                let (key, id) = match place {
+                    Place::Address(address) => {
+                        let id = format!("{address:x} {kind}");
+                        (LockKey::Unity(MATCH.into(), id.clone()), id)
+                    }
+                    Place::Path(path) => {
+                        let id = format!("{MEMORY}{kind}:{}", path.encode());
+                        (path_key(&id), id)
+                    }
+                };
+                if self.position(&key).is_none() {
+                    let mut entry = QuickEntry::new(key);
+                    entry.kind = kind.clone();
+                    entry.label = label;
+                    if entry.is_address() {
+                        let pin = command("pin", &id, &kind, "true".into());
+                        state.held.outbox.push_back(pin);
+                    } else {
+                        follow_entry(&mut state.held, &entry);
+                    }
+                    self.push(entry);
+                }
+                Ok(ListReply::Added(id))
+            }
+            ListRequest::Remove { id } => {
+                let index = find(&self.list, &id)?;
+                let entry = self.remove(index, &mut state.held);
+                state.held.locks.remove(&entry.key);
+                Ok(ListReply::Done)
+            }
+            ListRequest::List => {
+                let entries = self.list.entries.iter();
+                let entries = entries.filter_map(|entry| {
+                    let id = memory(entry)?;
+                    Some(Listed {
+                        value: memory_value(&state.unity, &id),
+                        frozen: state.held.locks.contains_key(&entry.key),
+                        label: entry.label.clone(),
+                        kind: entry.kind.clone(),
+                        id,
+                    })
+                });
+                Ok(ListReply::List(entries.collect()))
+            }
+            ListRequest::Freeze { id, frozen, value } => {
+                let entry = &self.list.entries[find(&self.list, &id)?];
+                let key = entry.key.clone();
+                if !frozen {
+                    state.held.locks.remove(&key);
+                    return Ok(ListReply::Done);
+                }
+                let LockKey::Unity(action, own) = &key else {
+                    return Err("This value cannot be frozen.".into());
+                };
+                let value = value
+                    .or_else(|| memory_value(&state.unity, own))
+                    .ok_or("Its value is not known yet. Give one to freeze at.")?;
+                if !valid(&entry.kind, &value) {
+                    return Err(format!("{value} does not fit the value's type."));
+                }
+                let lock = command(action, own, &entry.kind, value);
+                state.held.locks.insert(key.clone(), lock);
+                Ok(ListReply::Done)
+            }
+        }
+    }
+
     /// `title` names the game in shared lists.
     pub(super) fn new(game: &Game, title: String) -> Self {
         let (list, problem) = QuickList::open(game);

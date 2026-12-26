@@ -436,6 +436,9 @@ pub struct GameState {
     pub names: Vec<String>,
     #[serde(skip)]
     pub scan: Scan,
+    /// The process memory of a session which searches it.
+    #[serde(skip)]
+    pub memory: Option<std::sync::Arc<crate::bridges::Handle>>,
     #[serde(default)]
     pub unity: UnityState,
     #[serde(default)]
@@ -454,6 +457,7 @@ impl GameState {
             held: std::mem::take(&mut self.held),
             names: std::mem::take(&mut self.names),
             scan: std::mem::take(&mut self.scan),
+            memory: self.memory.take(),
             ..snapshot
         };
     }

@@ -29,6 +29,7 @@ mod tests;
 pub(crate) mod theme;
 #[cfg(not(target_os = "android"))]
 mod toast;
+mod tools;
 mod unity;
 pub(crate) mod widgets;
 mod wolfrpg;
@@ -766,6 +767,10 @@ impl Trainer {
             self.disconnect();
         }
         self.follow_values();
+        self.wolf
+            .tools
+            .pump(&mut self.quick, &self.state, self.session.as_ref());
+        self.ram.pump(&mut self.quick);
         self.quick.save_when_due(ctx);
         if let Some(speed) = self.state.lock().unwrap().held.chosen_speed.take() {
             self.recent.set_speed(&self.selection, speed);

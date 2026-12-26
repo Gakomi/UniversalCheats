@@ -440,6 +440,61 @@ A value in process memory has another address every time the game starts. When y
 
 **Export Quick List** saves the list as a `.json` file in `Downloads/UniversalCheats` (`Download/UniversalCheats` on Android). An existing file is never replaced. **Import Quick List** shows the files in that folder; outside Gaming Mode, desktop versions can also **Browse…** for one. The file includes the order, names, locks, hotkeys and steps. Imported values are added to your list, and a file for another engine is refused. Only import files you trust: they can contain locks, which change the game right away, and hotkeys, which are active at once.
 
+## Pointer Scan
+
+For games whose memory is searched (Generic, WOLF RPG, Unreal Engine 3, and **Process RAM** of Unreal). [Lasting paths](#lasting-paths) are found automatically; **Pointer Scan** lets you choose the limits, see every candidate and filter it yourself.
+
+1. Find the value with **Search by Value** and press **⤳** beside it, or open **Pointer Scan** and enter its address.
+2. Press **Scan**. Progress is shown and **Cancel** keeps what was found so far.
+3. Restart the game (or load another save), find the value again, enter its new address and press **Rescan**. Only the listed paths which now lead there remain. Repeat until few are left.
+4. Press **★** to add a path to **★ Quick**, where the value can be edited, locked and given hotkeys like any other.
+
+A path reads `game.exe+1A0 → +20 → +48`: take the pointer stored at `game.exe+1A0`, add `0x20`, take the pointer stored there, add `0x48`; the value is at that address. Each row shows the address and value it leads to now, or **✖** with the first step that fails. Results are checked once more at the end of a scan, shortest paths from the program itself first.
+
+| Option | Default | Meaning |
+|---|---|---|
+| Depth | 4 (at most 7) | Pointers on the way |
+| Offset up to / Negative offset up to | `0x800` / `0` | Distance from where a pointer leads to the next one |
+| Alignment | 4 | Addresses at which pointers are looked for |
+| Most results / Most places | 5,000 / 1,000,000 | Limits of the search |
+| Memory budget | 512 MiB | For the list of all pointers |
+| Only from modules / Pointers between | any | Restrict roots and the searched addresses |
+| Also list paths from absolute addresses | off | Marked **unstable**: they rarely survive a restart |
+
+A warning says when a limit was reached and paths are therefore missing. **Save** and **Load** keep one list per program in the settings folder; a list of another program or of a 32-bit versus 64-bit build is refused. **Check after reconnecting** revalidates the list by itself. A path into another version of its module stops working until **Rescan** confirms it.
+
+Limits: only pointers in writable data are followed; a place is followed back once, by its shortest way; thread stacks are not roots; an interrupted scan cannot be resumed; the pointer size is that of the game. A path that resolves is not proof that it leads to the right thing, so check the value before locking it.
+
+## Lua scripts
+
+The **Lua** tab beside it runs Lua 5.4 on the same connection. Nothing runs by itself: press **Run**. **Stop** ends the script, **Reset** also clears the output, and errors name the line. Scripts are saved as versioned `.json` files in the settings folder; two read-only examples are under **Load…**.
+
+```lua
+local path = uc.pointerPath{module = "game.exe", base = 0x1a0, offsets = {0x20, 0x48}, type = "i32"}
+local address, problem = path:resolve()
+if address then uc.log(path:read()) else uc.log(problem) end
+```
+
+Addresses are whole numbers. Types are `"i32"` (default), `"i64"`, `"f32"`, `"f64"`, `"i16"`, `"u8"` and `"tagged"`.
+
+| Functions | |
+|---|---|
+| `uc.getAttachedProcess()`, `uc.getModules()` | `{name, pointerSize}`, list of `{name, base, size}` |
+| `uc.resolveModuleAddress(name, offset)` | Address inside a module |
+| `uc.readInteger(a, type)`, `uc.writeInteger(a, v, type)` | Also `"i8"`, `"u16"`, `"u32"` |
+| `uc.readFloat/writeFloat`, `uc.readDouble/writeDouble`, `uc.readPointer(a)` | |
+| `uc.readBytes(a, n)`, `uc.writeBytes(a, bytes)` | At most 64 KiB |
+| `uc.readString(a, max, "utf8"/"utf16")`, `uc.writeString(a, text, encoding)` | Writing adds the final zero |
+| `uc.pointerPath(table or saved text)` | `:validate()`, `:resolve()`, `:read()`, `:write(v)`, `.module`, `.base`, `.offsets` |
+| `uc.resolvePointerPath(path)` | Address, or `nil` and the reason |
+| `uc.scanPointers(a, {depth, maxOffset, maxNegative, alignment, maxResults, memoryMB, maxNodes, modules, unstable, type})` | A task: `:done()`, `:progress()`, `:cancel()`, `:wait()` returns paths and warnings |
+| `uc.rescanPointers(paths, a)` | A task as above |
+| `uc.scanValue(v or nil, type or "all")`, `uc.nextScan(compare, v)`, `uc.getScanResults(limit)` | The scanner of **Search by Value**; `compare` is `"exact"`, `"increased"`, `"decreased"`, `"changed"` or `"unchanged"` |
+| `uc.addAddress{address= or path=, type=, label=}`, `uc.getAddresses()`, `uc.removeAddress(id)`, `uc.setFrozen(id, on, value)` | The **★ Quick** list; `id` can also be the label |
+| `uc.log(...)` (`print`), `uc.sleep(ms)` | |
+
+A script has no access to files, the shell, the network, `require` or bytecode, is limited to 128 MiB and a time limit (60 s unless changed), and can write nothing once the game is disconnected. This contains mistakes; **it is not a security boundary**, so only run scripts you understand. A single long call inside Lua itself, such as a pathological `string.find`, cannot be interrupted. Offline single-player games only, as everywhere in UniversalCheats.
+
 ## Bulk actions and quick amounts
 
 **Search by Value**, **Variables**, **Store Variables** and **★ Quick** can change every value of the list at once. Filter the list first; only what it shows is changed.

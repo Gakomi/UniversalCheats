@@ -177,6 +177,8 @@ pub(crate) struct Process {
     exe: String,
     header: super::Header,
     windows: OnceLock<Option<Windows>>,
+    /// Kept once found, as finding it reads the list of mappings.
+    image: OnceLock<super::route::Image>,
 }
 
 fn part(address: u64, len: usize) -> libc::iovec {
@@ -198,6 +200,7 @@ impl Process {
                 .into_owned(),
             header: super::Header::read(exe),
             windows: OnceLock::new(),
+            image: OnceLock::new(),
         };
         // Nothing is mapped at address zero, so this only checks for access.
         if process.read(0, &mut [0]) == 0
@@ -244,8 +247,66 @@ impl Process {
         ))
     }
 
+    /// Writable data of the program and its libraries.
+    pub(crate) fn data_regions(&self) -> io::Result<Vec<Range<u64>>> {
+        let maps = fs::read(format!("/proc/{}/maps", self.pid))?;
+        Ok(data(&String::from_utf8_lossy(&maps), self.header.limit))
+    }
+
+    /// Loaded program files and libraries, the program itself first.
+    pub(super) fn modules(&self) -> Vec<super::pointer::Module> {
+        let Ok(maps) = fs::read(format!("/proc/{}/maps", self.pid)) else {
+            return Vec::new();
+        };
+        let maps = String::from_utf8_lossy(&maps);
+        let read = |at: u64, buffer: &mut [u8]| self.read(at, buffer);
+        let mut seen = std::collections::HashSet::new();
+        let mut modules = Vec::new();
+        for (range, _, path) in maps.lines().filter_map(mapping) {
+            let Some(name) = path.strip_prefix('/').and_then(|p| p.rsplit('/').next()) else {
+                continue;
+            };
+            if path.starts_with("/dev/") || seen.contains(&name.to_lowercase()) {
+                continue;
+            }
+            // Fonts and other data are mapped too.
+            let mut magic = [0; 4];
+            if read(range.start, &mut magic) != 4 || magic != *b"\x7fELF" && magic[..2] != *b"MZ" {
+                continue;
+            }
+            seen.insert(name.to_lowercase());
+            let Some(mut whole) = file_range(&maps, name) else {
+                continue;
+            };
+            // Wine does not map every section of a Windows file from it.
+            if let Some(size) = super::Header::size(read, whole.start) {
+                whole.end = whole.start.saturating_add(size);
+            }
+            modules.push(super::pointer::Module {
+                name: name.to_owned(),
+                stamp: super::module_stamp(read, whole.start),
+                range: whole,
+            });
+        }
+        modules.sort_by_key(|m| (!m.name.eq_ignore_ascii_case(&self.exe), m.range.start));
+        modules
+    }
+
+    /// The kernel refuses to write where the game cannot.
+    pub(crate) fn write_data(&self, address: u64, bytes: &[u8]) -> bool {
+        self.write(address, bytes)
+    }
+
     /// Where the program file is loaded.
     pub(super) fn image(&self) -> Option<super::route::Image> {
+        if let Some(image) = self.image.get() {
+            return Some(image.clone());
+        }
+        let image = self.find_image()?;
+        Some(self.image.get_or_init(|| image).clone())
+    }
+
+    fn find_image(&self) -> Option<super::route::Image> {
         let maps = fs::read(format!("/proc/{}/maps", self.pid)).ok()?;
         let mut range = file_range(&String::from_utf8_lossy(&maps), &self.exe)?;
         // Wine does not map every section of a Windows program from its file.
@@ -449,6 +510,26 @@ fn file_range(maps: &str, exe: &str) -> Option<Range<u64>> {
         }
     }
     found
+}
+
+/// Private writable memory, without devices.
+fn data(maps: &str, limit: u64) -> Vec<Range<u64>> {
+    let mut last = 0;
+    maps.lines()
+        .filter_map(|line| {
+            let (range, access, path) = mapping(line)?;
+            (!path.starts_with("/dev/")
+                && access.starts_with("rw")
+                && access.ends_with('p')
+                && range.end <= limit)
+                .then_some(range)
+        })
+        .filter_map(|range| {
+            let start = range.start.max(last);
+            last = last.max(range.end);
+            (start < range.end).then_some(start..range.end)
+        })
+        .collect()
 }
 
 fn parse(maps: &str, exe: &str, limit: u64) -> Vec<Range<u64>> {

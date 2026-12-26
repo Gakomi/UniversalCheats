@@ -25,20 +25,25 @@ use sysinfo::System;
 use tokio::io::DuplexStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
+pub mod handle;
 #[cfg(target_os = "linux")]
 #[path = "wolfrpg/linux.rs"]
 mod memory;
 #[cfg(target_os = "windows")]
 #[path = "wolfrpg/windows.rs"]
 mod memory;
+pub mod pointer;
 pub(super) mod remote;
 mod route;
+
+use handle::{Answer, Found, Handle, Job, Request};
 #[cfg(not(target_os = "android"))]
 pub(super) use memory::Process;
 #[cfg(target_os = "linux")]
 pub(super) use memory::adopt_descendants;
 #[cfg(target_os = "linux")]
 pub(super) use memory::configure_speed;
+use pointer::{Module, PointerPath, Target as PointerTarget};
 
 #[cfg(not(target_os = "android"))]
 pub(super) struct GenericMemory;
@@ -153,6 +158,28 @@ pub(super) trait Access: route::Memory + Send + 'static {
     /// Where the program is, if it was found.
     fn image(&self) -> Option<route::Image>;
 
+    /// All writable data, also that of libraries.
+    fn data_regions(&self) -> io::Result<Vec<Range<u64>>> {
+        self.regions()
+    }
+    /// Loaded program files and libraries, the program itself first.
+    fn modules(&self) -> Vec<Module> {
+        self.image()
+            .map(|image| Module {
+                name: "program".into(),
+                range: image.range,
+                stamp: image.stamp,
+            })
+            .into_iter()
+            .collect()
+    }
+    /// Writes only where the game itself can write.
+    fn write_data(&self, address: u64, bytes: &[u8]) -> bool {
+        let end = address.saturating_add(bytes.len() as u64);
+        let inside = |r: &Range<u64>| r.start <= address && end <= r.end;
+        self.data_regions().is_ok_and(|all| all.iter().any(inside)) && self.write(address, bytes)
+    }
+
     /// Whether the game has a window, if that can be known.
     fn has_window(&self) -> Option<bool> {
         None
@@ -168,6 +195,72 @@ pub(super) trait Access: route::Memory + Send + 'static {
     fn set_speed(&self, _: f32) -> bool {
         false
     }
+}
+
+impl<P: Access> PointerTarget for P {
+    fn read(&self, address: u64, buffer: &mut [u8]) -> usize {
+        route::Memory::read(self, address, buffer)
+    }
+
+    fn write(&self, address: u64, bytes: &[u8]) -> bool {
+        self.write_data(address, bytes)
+    }
+
+    fn regions(&self) -> io::Result<Vec<Range<u64>>> {
+        self.data_regions()
+    }
+
+    fn modules(&self) -> Vec<Module> {
+        Access::modules(self)
+    }
+
+    fn width(&self) -> u8 {
+        if self.image().is_none_or(|image| image.wide) {
+            8
+        } else {
+            4
+        }
+    }
+
+    fn strip(&self, pointer: u64) -> u64 {
+        match self.image() {
+            Some(image) if image.android && image.wide => pointer & u64::MAX >> 8,
+            _ => pointer,
+        }
+    }
+
+    fn alive(&self) -> bool {
+        Access::alive(self)
+    }
+}
+
+/// What tells versions of a loaded Windows program or library apart. Its header
+/// in memory holds the address it was loaded to, so only some fields count.
+#[cfg(not(target_os = "android"))]
+fn module_stamp(read: impl Fn(u64, &mut [u8]) -> usize, base: u64) -> u32 {
+    let mut head = [0; 4096];
+    let length = read(base, &mut head);
+    let head = &head[..length];
+    if !head.starts_with(b"MZ") {
+        return stamp(head);
+    }
+    let word = |at: usize| head.get(at..at + 4);
+    let Some(nt) = word(0x3c).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else {
+        return 0;
+    };
+    // Time of the build, size in memory and checksum.
+    let parts = [
+        nt.checked_add(8),
+        nt.checked_add(0x50),
+        nt.checked_add(0x58),
+    ];
+    let bytes: Vec<u8> = parts
+        .into_iter()
+        .filter_map(|at| word(at?.min(head.len())))
+        .flatten()
+        .copied()
+        .collect();
+    stamp(&bytes)
 }
 
 #[cfg(target_os = "linux")]
@@ -393,6 +486,18 @@ impl Access for Process {
 
     fn image(&self) -> Option<route::Image> {
         Process::image(self)
+    }
+
+    fn data_regions(&self) -> io::Result<Vec<Range<u64>>> {
+        Process::data_regions(self)
+    }
+
+    fn modules(&self) -> Vec<Module> {
+        Process::modules(self)
+    }
+
+    fn write_data(&self, address: u64, bytes: &[u8]) -> bool {
+        Process::write_data(self, address, bytes)
     }
 
     fn has_window(&self) -> Option<bool> {
@@ -632,11 +737,18 @@ struct Command {
     value: String,
 }
 
+/// How a value is found again.
+enum Way {
+    /// Routes which were searched for a pinned address.
+    Routes(route::Routes, route::Hints),
+    /// One path which the user chose from a pointer scan.
+    Pointer(PointerPath),
+}
+
 /// A value that is found by its routes instead of its address.
 struct Tracked {
     kind: Kind,
-    routes: route::Routes,
-    hints: route::Hints,
+    way: Way,
     /// Where it is now, if the game has it.
     slot: Option<Slot>,
     lock: Option<[u8; 8]>,
@@ -647,10 +759,13 @@ struct Tracked {
 impl Tracked {
     fn parse(path: &str) -> Option<Self> {
         let (kind, routes) = path.strip_prefix(MEMORY)?.split_once(':')?;
+        let way = match PointerPath::decode(routes) {
+            Some(path) => Way::Pointer(path),
+            None => Way::Routes(routes.parse().ok()?, Default::default()),
+        };
         Some(Self {
             kind: Kind::named(kind)?,
-            routes: routes.parse().ok()?,
-            hints: Default::default(),
+            way,
             slot: None,
             lock: None,
             rest: 0,
@@ -885,7 +1000,17 @@ impl<P: Access> Engine<P> {
             }
             PATH => {
                 let op = command.op.as_deref();
-                let Some(value) = self.track(&command.id) else {
+                if self.track(&command.id).is_none() {
+                    return Ok(());
+                }
+                // Never write through a path as it was some time ago.
+                if let (Some(image), Some(value)) = (&self.image, self.tracked.get_mut(&command.id))
+                    && matches!(value.way, Way::Pointer(_))
+                {
+                    let modules = Access::modules(&*self.process);
+                    Self::locate(&self.process, image, &modules, value);
+                }
+                let Some(value) = self.tracked.get_mut(&command.id) else {
                     return Ok(());
                 };
                 if op == Some("unlock") {
@@ -1098,16 +1223,23 @@ impl<P: Access> Engine<P> {
     fn track(&mut self, path: &str) -> Option<&mut Tracked> {
         if !self.tracked.contains_key(path) {
             let mut value = Tracked::parse(path)?;
-            Self::locate(&self.process, self.image.as_ref()?, &mut value);
+            let modules = match value.way {
+                Way::Pointer(_) => Access::modules(&*self.process),
+                Way::Routes(..) => Vec::new(),
+            };
+            Self::locate(&self.process, self.image.as_ref()?, &modules, &mut value);
             self.tracked.insert(path.into(), value);
         }
         self.tracked.get_mut(path)
     }
 
-    fn locate(process: &P, image: &route::Image, value: &mut Tracked) {
+    fn locate(process: &P, image: &route::Image, modules: &[Module], value: &mut Tracked) {
         /// Checks between two attempts to find a value which is not there.
         const REST: u32 = 8;
-        let address = value.routes.resolve(process, image, &mut value.hints);
+        let address = match &mut value.way {
+            Way::Routes(routes, hints) => routes.resolve(process, image, hints),
+            Way::Pointer(path) => path.resolve(process, modules, true).ok(),
+        };
         value.slot = address.map(|address| Slot {
             address,
             kind: value.kind,
@@ -1118,11 +1250,18 @@ impl<P: Access> Engine<P> {
     /// Follows the values with a path to where they are now.
     fn follow(&mut self) {
         let Some(image) = &self.image else { return };
+        // Listed once for all pointer paths that are due.
+        let due = |v: &Tracked| v.rest == 0 && matches!(v.way, Way::Pointer(_));
+        let modules = if self.tracked.values().any(due) {
+            Access::modules(&*self.process)
+        } else {
+            Vec::new()
+        };
         for value in self.tracked.values_mut() {
             if value.rest > 0 {
                 value.rest -= 1;
             } else {
-                Self::locate(&self.process, image, value);
+                Self::locate(&self.process, image, &modules, value);
             }
         }
     }
@@ -1251,11 +1390,18 @@ impl<P: Access> Engine<P> {
             .map(|(slot, state)| (slot.id(), state.clone()))
             .collect();
         for (path, value) in &self.tracked {
-            if self
-                .image
-                .as_ref()
-                .is_some_and(|image| !value.routes.fit(image))
-            {
+            let outdated = |image: &route::Image| match &value.way {
+                Way::Routes(routes, _) => !routes.fit(image),
+                Way::Pointer(pointer) => {
+                    value.slot.is_none()
+                        && pointer.module.as_deref().is_some_and(|name| {
+                            pointer::module(&Access::modules(&*self.process), name).is_some_and(
+                                |m| pointer.module_stamp != 0 && m.stamp != pointer.module_stamp,
+                            )
+                        })
+                }
+            };
+            if self.image.as_ref().is_some_and(outdated) {
                 routes.insert(path.clone(), RouteState::Outdated);
             }
         }
@@ -1317,8 +1463,119 @@ impl Closing {
     }
 }
 
+/// Closes the handle when the session ends in any way.
+struct Shared(Option<(crate::state::SharedState, Arc<Handle>)>);
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some((state, handle)) = self.0.take() {
+            handle.close();
+            if let Ok(mut state) = state.lock()
+                && state
+                    .memory
+                    .as_ref()
+                    .is_some_and(|h| Arc::ptr_eq(h, &handle))
+            {
+                state.memory = None;
+            }
+        }
+    }
+}
+
+/// A script's request which waits for a scan to end.
+type Waiting = Option<std::sync::mpsc::Sender<Result<Answer, String>>>;
+
+impl<P: Access> Engine<P> {
+    fn answer(&self, limit: usize) -> Answer {
+        let count = self
+            .searches
+            .iter()
+            .map(|s| s.matches.addresses.len() + s.blocks.iter().map(Block::count).sum::<usize>())
+            .sum();
+        let found = self
+            .searches
+            .iter()
+            .flat_map(|s| {
+                let size = s.kind.size();
+                let values = s.matches.bytes.chunks_exact(size);
+                s.matches
+                    .addresses
+                    .iter()
+                    .zip(values)
+                    .take(limit)
+                    .filter_map(move |(&address, bytes)| {
+                        Some(Found {
+                            address,
+                            kind: s.kind.name(),
+                            value: s.kind.show(bytes)?,
+                        })
+                    })
+            })
+            .take(limit)
+            .collect();
+        Answer { count, found }
+    }
+
+    /// Starts what a script asks for, with the scanner of this session.
+    fn job(&mut self, job: Job, waiting: &mut Waiting) {
+        if self.searching() {
+            let _ = job.reply.send(Err("A scan is running already.".into()));
+            return;
+        }
+        self.message.clear();
+        match job.request {
+            Request::Results { limit } => {
+                let _ = job.reply.send(Ok(self.answer(limit.min(100_000))));
+                return;
+            }
+            Request::Scan { kind, text } => {
+                if Kind::named(&kind).is_none() && kind != "All" {
+                    let _ = job.reply.send(Err(format!("Unknown value type {kind}.")));
+                    return;
+                }
+                if let Err(e) = self.first(&kind, text.trim()) {
+                    let _ = job.reply.send(Err(e.to_string()));
+                    return;
+                }
+            }
+            Request::Next { compare, text } => {
+                if self.searches.is_empty() {
+                    let _ = job.reply.send(Err("Scan for a value first.".into()));
+                    return;
+                }
+                if !Compare::ALL.iter().any(|(_, name)| *name == compare) {
+                    let _ = job
+                        .reply
+                        .send(Err(format!("Unknown comparison {compare}.")));
+                    return;
+                }
+                self.next(&compare, text.trim());
+            }
+        }
+        if self.searching() {
+            *waiting = Some(job.reply);
+        } else if self.message.is_empty() {
+            let _ = job.reply.send(Ok(self.answer(0)));
+        } else {
+            let _ = job.reply.send(Err(self.message.clone()));
+        }
+    }
+}
+
 /// Serves one game process until it ends or the trainer disconnects.
-pub(super) async fn run(process: impl Access, stream: DuplexStream, _token: &str, role: Role) {
+#[cfg(test)]
+pub(super) async fn run(process: impl Access, stream: DuplexStream, token: &str, role: Role) {
+    serve(process, stream, token, role, None).await;
+}
+
+/// The same, with a handle in `state` for pointer scans and scripts.
+pub(super) async fn serve(
+    process: impl Access,
+    stream: DuplexStream,
+    _token: &str,
+    role: Role,
+    state: Option<crate::state::SharedState>,
+) {
     let mut lines = Framed::new(stream, LinesCodec::new());
     // Generic scans use exact bytes. The others match what a game displays.
     let mut engine = Engine::new(process, role != Role::Generic);
@@ -1328,16 +1585,31 @@ pub(super) async fn run(process: impl Access, stream: DuplexStream, _token: &str
     let mut tick = tokio::time::interval(FREEZE);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ticks = 0u32;
+    let (handle, mut jobs) = Handle::new(engine.process.clone());
+    let _shared = Shared(state.map(|state| {
+        state.lock().unwrap().memory = Some(handle.clone());
+        (state, handle.clone())
+    }));
+    let mut waiting: Waiting = None;
     loop {
         let mut show = false;
         tokio::select! {
+            Some(job) = jobs.recv() => {
+                engine.job(job, &mut waiting);
+                show = true;
+            }
             line = lines.next() => {
                 let mut regions = None;
                 let mut next = Some(line);
                 // One answer is enough for everything that has arrived.
                 while let Some(line) = next {
                     let Some(Ok(line)) = line else { return };
-                    if let Ok(command) = serde_json::from_str(&line) {
+                    if let Ok(command) = serde_json::from_str::<Command>(&line) {
+                        if ["find", "filter", "clear"].contains(&command.action.as_str())
+                            && let Some(reply) = waiting.take()
+                        {
+                            let _ = reply.send(Err("The scan was replaced from the window.".into()));
+                        }
                         if engine.command(command, &mut regions).is_err() { return; }
                     } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
                         && value["cmd"] == "set_speed"
@@ -1388,7 +1660,12 @@ pub(super) async fn run(process: impl Access, stream: DuplexStream, _token: &str
             }
             _ = tokio::task::yield_now(), if engine.searching() => {
                 engine.step();
-                show |= !engine.searching();
+                if !engine.searching() {
+                    show = true;
+                    if let Some(reply) = waiting.take() {
+                        let _ = reply.send(Ok(engine.answer(0)));
+                    }
+                }
             }
         }
         if show && lines.send(engine.snapshot()).await.is_err() {

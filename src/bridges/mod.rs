@@ -27,6 +27,10 @@ use crate::{
 };
 #[cfg(target_os = "linux")]
 pub use generic_memory::{end_strays, strays};
+pub use generic_memory::{
+    handle::{Handle, Request},
+    pointer,
+};
 pub use launcher::LaunchOptions;
 #[cfg(target_os = "linux")]
 pub use launcher::{Runner, proton_scripts};

@@ -102,6 +102,13 @@ impl Ram {
         }
     }
 
+    /// For the pointer scanner and scripts of this session.
+    pub(super) fn pump(&mut self, quick: &mut Quick) {
+        self.inspector
+            .tools
+            .pump(quick, &self.state, self.session.as_ref());
+    }
+
     pub(super) fn close(&mut self) {
         self.session = None;
         self.connected = false;

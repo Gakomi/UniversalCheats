@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.11
+# UniversalCheats · v0.4.12
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -432,6 +432,28 @@ the memory search.
   screen are translated, through `GameState::names`.
 - In 3.739 a database record is a row of plain `i32`: level, level limit, HP,
   maximum HP, SP and so on, in field order without the text fields.
+
+## Pointer scanner and Lua
+
+- `generic_memory/pointer.rs`: the `Target` trait, `PointerPath` (semantics and
+  the `ptr1;width;module;stamp;base;offsets` text in the module doc), scan,
+  rescan and the versioned `SavedScan` file. It is independent of the engine
+  inspectors. `route.rs` stays the automatic search for pinned values.
+- A Quick entry `memory:<Kind>:ptr1;…` is followed by the same `Tracked` loop as
+  a route (`Way::Pointer`), and is re-resolved before each write.
+- `generic_memory/handle.rs`: `run`/`serve` publishes a `Handle` in
+  `GameState::memory` and closes it when the session ends. Value scans of
+  scripts are `Job`s handled by the session's own `Engine`.
+- `Process` caches its image. `Target::width` and `strip` ask for it for every
+  pointer; without the cache a scan is hundreds of times slower.
+- `script.rs`: `mlua` 0.11 with vendored Lua 5.4 (not LuaJIT). Only
+  `set_global_hook`: `set_hook` would replace it and new coroutines would drop
+  their hook. The prelude makes `pcall`, `xpcall` and `resume` pass on a stop.
+  The saved list is changed by the window (`Quick::script`).
+- `ui/tools.rs`: both pages. `Tools::pump` runs every frame.
+- Tests: `pointer_tests.rs` has a fake target and a real child process (this
+  test binary). `UC_SYNTHETIC_EXE=<Windows test exe>` on Linux runs that child in
+  Wine. 32-bit: `cargo test --target i686-pc-windows-gnullvm`.
 
 ## Value search
 

@@ -462,7 +462,7 @@ impl AppSettings {
 }
 
 /// Where the trainer keeps its files. Tests must not use the user's own.
-fn folder() -> Option<PathBuf> {
+pub(crate) fn folder() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }

@@ -480,3 +480,59 @@ fn the_drawer_has_steps_to_click() {
     deck_frame(&ctx, &mut trainer, Some(rows[1].1.center()));
     assert_eq!(trainer.quick.drawer, None);
 }
+
+#[test]
+fn scripts_save_lock_and_remove_memory_values() {
+    use crate::{
+        bridges::pointer::PointerPath,
+        script::{ListReply, ListRequest, Place},
+    };
+    let mut quick = Quick::default();
+    quick.engine = Some(EngineKind::GenericMemory);
+    let mut state = GameState::default();
+    let path = PointerPath {
+        width: 8,
+        module: Some("My Game.exe".into()),
+        module_stamp: 5,
+        base: 0x10,
+        offsets: vec![8, -4],
+    };
+    let add = |place, label: &str| ListRequest::Add {
+        place,
+        kind: "Int".into(),
+        label: label.into(),
+    };
+    let mut ask = |quick: &mut Quick, request| quick.script(request, &mut state, true);
+    let saved = ask(&mut quick, add(Place::Path(path.clone()), "Gold")).unwrap();
+    let ListReply::Added(id) = saved else {
+        panic!("{saved:?}")
+    };
+    assert_eq!(id, format!("memory:Int:{}", path.encode()));
+    // Twice is once, and an address is pinned as usual.
+    ask(&mut quick, add(Place::Path(path), "Gold")).unwrap();
+    ask(&mut quick, add(Place::Address(0x1234), "Raw")).unwrap();
+    assert_eq!(quick.list.entries.len(), 2);
+    // A path can be shared, unlike an address.
+    assert!(fits(EngineKind::GenericMemory, &quick.list.entries[0]));
+    let freeze = |id: &str, value: Option<&str>| ListRequest::Freeze {
+        id: id.into(),
+        frozen: true,
+        value: value.map(Into::into),
+    };
+    assert!(
+        ask(&mut quick, freeze(&id, None)).is_err(),
+        "no value known"
+    );
+    assert!(ask(&mut quick, freeze(&id, Some("x"))).is_err());
+    ask(&mut quick, freeze("Gold", Some("5"))).unwrap();
+    let ListReply::List(list) = ask(&mut quick, ListRequest::List).unwrap() else {
+        panic!()
+    };
+    assert!(list[0].frozen && !list[1].frozen && list[1].id == "1234 Int");
+    ask(&mut quick, ListRequest::Remove { id }).unwrap();
+    assert!(ask(&mut quick, ListRequest::Remove { id: "gone".into() }).is_err());
+    assert_eq!(quick.list.entries.len(), 1);
+    assert!(state.held.locks.is_empty());
+    let closed = quick.script(ListRequest::List, &mut state, false);
+    assert!(closed.is_err());
+}

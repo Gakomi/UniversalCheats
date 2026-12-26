@@ -31,6 +31,7 @@ mod launchers;
 #[cfg(not(target_os = "android"))]
 mod overlay;
 mod scan;
+mod script;
 mod state;
 #[cfg(not(target_os = "android"))]
 mod steam;
