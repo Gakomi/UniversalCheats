@@ -1436,6 +1436,7 @@ fn row(slot: Slot, now: [u8; 8]) -> Option<UnityRow> {
         value: slot.kind.show(&now)?,
         previous: None,
         gone: false,
+        fixed: String::new(),
     })
 }
 

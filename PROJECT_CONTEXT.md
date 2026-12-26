@@ -25,7 +25,7 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - `src/ui.rs` holds `Trainer`, the header, speed bar, tab bar and render loop.
   `src/ui/` has one module per page or task: `launcher.rs` (home screen, recent
   games), `quick.rs`, `scan.rs`, `rpgmaker.rs`, `renpy.rs`, `unity.rs` (also
-  Unreal and Godot), `search.rs` (Search by Value for Unity and Unreal),
+  Unreal and Godot), `search.rs` (Search by Value for Unity, Unreal and Ren'Py),
   `world.rs` (world inspector of Unreal on Android),
   `wolfrpg.rs` (also generic), `native.rs` (Android apps), `phone.rs` (Unreal games
   on a phone at this computer),
@@ -169,8 +169,10 @@ the memory search.
   `Graphics.update`, Ren'Py periodic callbacks (about 20 Hz), Unity `Update`
   and the 40 ms UE4SS loop. JavaScript, RGSS and Lua remember the value stored
   after writing, so an engine-clamped value is not rewritten every frame.
-- RPG Maker and Ren'Py snapshots hold every value, so `Freeze` sends a lock only
-  once its value exists. A saved lock can name an actor who joins later.
+- RPG Maker snapshots hold every value, so `Freeze` sends a lock only once its
+  value exists. A saved lock can name an actor who joins later. Ren'Py snapshots
+  hold the plain variables of the default store in `store`. `Freeze` sends `follow`
+  with the paths of all other pinned or locked ones, whose values come in `deep`.
 - RPG Maker locks accept scalar variables only. Arrays and engine objects are
   copies in the snapshot and must not overwrite the originals.
 
@@ -465,7 +467,7 @@ the memory search.
 
 ## Value search
 
-- **Unity and Unreal** (`src/ui/search.rs`, `src/scan.rs`): the bridge keeps the
+- **Unity, Unreal and Ren'Py** (`src/ui/search.rs`, `src/scan.rs`): the bridge keeps the
   candidates, so a next scan only reads those again and never lists objects anew.
   `Session::scan` sends `{"cmd":"scan","step":…,"scope":…,"mode":…,"value":…,
   "tolerance":…,"kind":…,"object":…,"class":…,"field":…,"limit":…}`. `step` is
@@ -473,9 +475,9 @@ the memory search.
   `run`, generation, time, scope, mode, progress, lost), `matches`, `searching` and
   the rows of group `match` with `previous` and `gone`. Without `scan` in the state
   the bridge is an older one in a patched game, and the UI says so.
-- The four bridges (C#, C++, Lua, Rust for Unreal on Android) follow the rules of
+- The five bridges (C#, C++, Lua, Python, Rust for Unreal on Android) follow the rules of
   `Goal` and `Names` in `src/scan.rs`. Change them everywhere, and add a line to
-  `tests/scan_rules.txt`, which all four run.
+  `tests/scan_rules.txt`, which all five run.
   - The baseline is always the last scan, whatever its mode was.
   - `unknown` in a next scan keeps any value, so that only the names decide.
   - Texts are searched if one is entered or their type is chosen. A number finds
@@ -492,7 +494,10 @@ the memory search.
   Properties of the engine itself and vectors need a name filter.
 - **All others** (`src/ui/scan.rs`): `Compare` in `state.rs` lists the kinds of a next
   scan. Every scan moves the baseline here as well.
-- RPG Maker and Ren'Py are searched in the trainer. `GameState::scan` holds the
+- Ren'Py adds `reach` to a first scan (`Reach` in `variables.rs`) and `replaced` to
+  the report. Its scans have no scope `object`.
+- RPG Maker is searched in the trainer, and so are Ren'Py apps with a bridge from
+  before `values.py`. `GameState::scan` holds the
   previous value per `LockKey` and survives `replace`.
 - Godot, Cocos2d-x and both memory modes search inside the game, as millions of
   candidates do not fit in a snapshot. They send the first 500 results.
@@ -577,15 +582,42 @@ the memory search.
   initialization to finish. It uses standard-library sockets and the shared
   token-authenticated newline JSON protocol on loopback. Snapshots arrive
   roughly every 250 ms. Closing the authenticated connection ends the session.
-- The bridge reads public scalar entries from `renpy.store`, excluding
-  default-store names, private names and the `renpy` prefix. Supported values
-  are signed 64-bit integers, finite floats, booleans and strings of up to
-  256 characters. `Edit::Store` queues a main-thread callback which checks
-  the name and current type again before assignment. No expression evaluation,
-  nested objects, persistent data, skip or rollback changes are provided.
-- `ui/renpy.rs` implements Store Variables and Flags (Booleans). Only keys
-  enter the translation pipeline. Drafts clear on disconnect; selecting a game
-  clears searches.
+- `bridges/renpy/values.py` holds everything about variables. `script()` puts it
+  into `renpy.rpy` as one line of text, which `compile` and `FunctionType` turn into
+  a namespace of its own: Ren'Py replaces `eval`, `list` and `dict` in its stores. It
+  runs in Python 2.7 and 3, so no annotations, f-strings or coding line.
+- **Commands** (`Ask` in `variables.rs`): `view` (tab `tree`, `scan` or `none`, the open
+  paths with their first child, `engine`, `hidden`), `find`, `follow`, `trust` and `scan`.
+  The state answers with `tree`, only if it has changed since the last one, and
+  `GameState::replace` keeps it.
+- **Paths** are the identity: `money`, `hero.stats["str"]`, `store.gui.size`,
+  `persistent.x`, `@screens["shop"]["page"]`, and `[#3]` for a place in a set. Keys are
+  written as JSON. `LockKey::Store` holds a path, so old Quick lists stay valid. The
+  bridge resolves it again for every read. An edit from a list also needs the holder
+  to be the same object as in the last snapshot (`Values.seen`), and a list to have
+  the same length. No address or `id()` leaves the game.
+- **Never run code of the game.** Containers are read with the methods of `dict`,
+  `list` and so on (`dict.items(value)`), attributes from `__dict__` and slots, types
+  with `type()`. No `getattr`, `repr`, `len`, `==` or iteration on a value of the game.
+  Properties are only listed by name. `Trap` in the tests has a trap in each.
+- **Writing** happens on the main thread and goes to where the value is stored, with
+  Ren'Py's `mutator` around it, so that rollback knows. Setters of a class do not run.
+  The type must stay, and the value is read back. Values of a class are read-only,
+  as are tuples, sets, enums, `None` and whole numbers beyond 64 bits. Persistent data
+  needs `trust`, also when it is reached by another path. That ends with the connection.
+- **Engine or game** (`Values.engine`) is a guess from `renpy.dump.definitions`, the
+  names in `defaultstore`, and the module or script file of a class or function.
+- **Limits:** 100 children per page, 200 results per page, 1,500 rows and 64 open
+  entries per snapshot, 500 scan rows, 500,000 results, 3,000,000 visited values, 60 s
+  of work and a depth of 30. Searches work in steps of 4 ms and then sleep, as they
+  share the GIL with the game. An object is visited once, under its shortest path.
+- `ui/renpy.rs`: Store Variables and Flags read `store`, All Variables draws `tree`,
+  and Search by Value uses `search::Panel`. Only names enter the translation pipeline.
+  Drafts clear on disconnect; selecting a game clears searches and what is open.
+- Tests: `values_test.py` with a stand-in for Ren'Py, which `cargo test` runs with
+  `python3` and which also answers the commands of the trainer. The Python 2 inside
+  of Ren'Py SDKs skips every `assert`, so the file refuses to run there. Set
+  `Py_OptimizeFlag` to 0 through `ctypes` before it is compiled.
 
 ## Platform notes
 
@@ -796,7 +828,8 @@ cargo test --locked unreal_scans -- --ignored
 cargo test --locked official_ -- --ignored --test-threads=1
 # Optional JavaScript mock game (Node.js 22+ on Linux):
 cargo test --locked bridges::tests::end_to_end -- --ignored
-# Optional live Ren'Py tests (Linux display, verified with SDK 7.4.11 and 8.6.2):
+# Optional live Ren'Py tests (Linux display, verified with SDK 6.99.14.3, 7.3.5, 7.8.7
+# and 8.3.7):
 RENPY_SDK=/path/to/renpy-sdk cargo test --locked --lib renpy_ -- --ignored --test-threads=1
 # Optional check of patched APKs with Google's apksigner:
 APKSIGNER=/path/to/apksigner UNIVERSALCHEATS_APK=/path/to/game.apk cargo test --locked --lib official_tool -- --ignored

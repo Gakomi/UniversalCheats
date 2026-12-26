@@ -19,6 +19,7 @@ use crate::{
         QuickEntry, RouteState, SharedState, UnityRow, UnityState, is_memory_path, toggle_lock,
     },
     translator::Translator,
+    variables::is_path,
 };
 use eframe::egui::{self, RichText, Ui, containers::menu::MenuButton};
 use serde_json::Value;
@@ -443,7 +444,7 @@ fn forms(engine: EngineKind) -> &'static [(&'static str, &'static str)] {
             ("Gold", ""),
         ],
         EngineKind::ChronoTrigger => &[("Item ID", "260"), ("Story value ID", "0"), ("Gold", "")],
-        EngineKind::RenPy => &[("Variable name", "money")],
+        EngineKind::RenPy => &[("Variable", "money, hero.hp or persistent.x")],
         EngineKind::Unity(_) => &[
             ("Field", "PlayerStats.hp or Player/PlayerStats.hp"),
             ("PlayerPrefs key", "coins"),
@@ -493,10 +494,13 @@ fn typed_key(engine: EngineKind, form: usize, text: &str) -> Result<LockKey, &'s
             }
         }
         EngineKind::RenPy => {
-            let name = text.strip_prefix("store.").unwrap_or(text);
-            let plain = !name.is_empty() && name.chars().all(|c| c == '_' || c.is_alphanumeric());
-            if !plain || name.starts_with(|c: char| c.is_numeric()) {
-                return Err("Enter the name of a variable, such as money.");
+            // Other stores keep the word in front, as in `store.gui.size`.
+            let name = text.strip_prefix("store.");
+            let name = name
+                .filter(|name| !name.contains(['.', '[']))
+                .unwrap_or(text);
+            if name.len() > 1000 || !is_path(name) {
+                return Err("Enter the name of a variable, such as money or hero.stats[\"str\"].");
             }
             LockKey::Store(name.into())
         }
@@ -805,6 +809,15 @@ impl Quick {
     /// Keeps the list up to date with the running game.
     pub(super) fn sync(&mut self, session: Option<&Session>, state: &SharedState) {
         let Some(session) = session else { return };
+        if self.engine == Some(EngineKind::RenPy) {
+            let keys = self.list.entries.iter().map(|entry| &entry.key);
+            state.lock().unwrap().held.pinned = keys
+                .filter_map(|key| match key {
+                    LockKey::Store(path) => Some(path.clone()),
+                    _ => None,
+                })
+                .collect();
+        }
         self.adopt(state);
         self.remember_locks(state);
         let live = session.live();
@@ -2019,7 +2032,13 @@ fn values_can_be_added_by_name() {
             "store.好感度",
             Some(LockKey::Store("好感度".into())),
         ),
-        (EngineKind::RenPy, 0, "a.b", None),
+        (EngineKind::RenPy, 0, "a.b.", None),
+        (
+            EngineKind::RenPy,
+            0,
+            "store.gui.a[\"b\"]",
+            Some(LockKey::Store("store.gui.a[\"b\"]".into())),
+        ),
         (EngineKind::RenPy, 0, "2a", None),
         (
             unity,

@@ -1,4 +1,4 @@
-# What a scan keeps. All four bridges are tested with these lines, see src/scan.rs.
+# What a scan keeps. All five bridges are tested with these lines, see src/scan.rs.
 # "types" is what the user chose, "kind" the type of the value. Enums are number:name.
 # mode | value | tolerance | types | step | kind | last | now | kept
 

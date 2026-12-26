@@ -406,6 +406,9 @@ impl Trainer {
         ) {
             self.unity.request(session, engine, self.quick.open);
         }
+        if engine == EngineKind::RenPy {
+            self.renpy.request(session, self.quick.open);
+        }
         let quick = &mut self.quick;
         let (state, translator, message) = (&self.state, &self.translator, &mut self.message);
         if quick.open {

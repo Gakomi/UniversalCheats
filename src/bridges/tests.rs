@@ -860,6 +860,182 @@ label main_menu:
     assert!(!dir.join("00_universal_cheats_bridge.rpyc").exists());
 }
 
+/// Named stores, persistent data and what is inside of objects, in a real engine.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires RENPY_SDK pointing to a Linux Ren'Py SDK and a display"]
+fn renpy_sdk_variables() {
+    use crate::{
+        scan::{Mode, Request, Step},
+        state::GameState,
+        variables::{Ask, Reach, Within},
+    };
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    let _lock = PORT_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("game");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(temp.path().join("renpy")).unwrap();
+    fs::write(
+        dir.join("script.rpy"),
+        r#"
+define config.name = "UniversalCheats Variables"
+define config.has_sound = False
+init python:
+    class Hero(object):
+        def __init__(self):
+            self.hp = 72.5
+            self.stats = {"str": 5}
+            self.friend = self
+        @property
+        def level(self):
+            store.touched = True
+        def __repr__(self):
+            store.touched = True
+            return "hero"
+default hero = Hero()
+default touched = False
+default strength = 0
+default best = 0
+default stats.gold = 7
+default persistent.best = 900
+define gui.size = 22
+label main_menu:
+    $ import time
+    $ deadline = time.time() + 30
+    while time.time() < deadline and best != 901:
+        $ renpy.pause(0.1, hard=True)
+        $ strength = hero.stats["str"]
+        $ best = persistent.best
+    $ renpy.pause(1.0, hard=True)
+    $ renpy.quit()
+"#,
+    )
+    .unwrap();
+    let game = detect(temp.path()).unwrap();
+    let sdk = PathBuf::from(std::env::var_os("RENPY_SDK").unwrap());
+    let options = LaunchOptions {
+        wrapped: vec![
+            sdk.join("renpy.sh").into_os_string(),
+            temp.path().as_os_str().into(),
+        ],
+        ..Default::default()
+    };
+    let state = crate::state::SharedState::default();
+    let mut session = launch_and_connect(&game, state.clone(), &options).unwrap();
+    let start = Instant::now();
+    let wait = |what: &str, done: &dyn Fn(&GameState) -> bool| {
+        while !(session.live() && done(&state.lock().unwrap())) {
+            let log = fs::read_to_string(temp.path().join("log.txt"));
+            assert!(
+                start.elapsed() < Duration::from_secs(28) && !session.finished(),
+                "{what}, status: {}, log: {log:?}",
+                session.status(),
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let set = |key: &str, value: serde_json::Value| {
+        let key = key.into();
+        session.send(Edit::Store { key, value }).unwrap();
+    };
+    let view = |tab, open: &[&str]| Ask::View {
+        tab,
+        open: open.iter().map(|path| (path.to_string(), 0)).collect(),
+        from: 0,
+        engine: false,
+        hidden: false,
+    };
+    wait("start", &|state| state.store.contains_key("strength"));
+
+    let open = ["", "hero", "hero.stats", "store.stats", "persistent"];
+    session.ask(&view("tree", &open)).unwrap();
+    wait("tree", &|state| state.tree.is_some());
+    {
+        let state = state.lock().unwrap();
+        let tree = state.tree.as_ref().unwrap();
+        let text = serde_json::to_string(tree).unwrap();
+        let stores: Vec<_> = tree.stores.iter().map(|place| &*place.path).collect();
+        for store in ["", "store.stats", "store.gui", "persistent"] {
+            assert!(stores.contains(&store), "{store} in {stores:?}");
+        }
+        let rows = tree.open.iter().flat_map(|branch| &branch.rows);
+        let rows: std::collections::BTreeMap<_, _> = rows.map(|row| (&*row.path, row)).collect();
+        for (path, value) in [
+            ("hero.hp", json!(72.5)),
+            ("hero.stats[\"str\"]", json!(5)),
+            ("store.stats.gold", json!(7)),
+            ("persistent.best", json!(900)),
+        ] {
+            assert_eq!(rows[path].value, Some(value), "{path} in {text}");
+        }
+        assert!(rows["hero.friend"].around, "{text}");
+        assert_eq!(tree.open[1].computed, ["level"], "{text}");
+        eprintln!("{} shows {stores:?}", tree.runtime);
+    }
+
+    // The game itself notices a change inside of its object.
+    set("hero.stats[\"str\"]", json!(50));
+    wait("nested edit", &|state| state.store["strength"] == 50);
+
+    let find = Ask::Find {
+        text: Some("gold".into()),
+        stop: false,
+        within: Within::Name,
+        editable: false,
+        limit: 1000,
+        reach: Reach::default(),
+    };
+    session.ask(&find).unwrap();
+    wait("find", &|state| {
+        let found = state.tree.as_ref().and_then(|tree| tree.found.as_ref());
+        found.is_some_and(|found| {
+            !found.running && found.rows.iter().any(|row| row.path == "store.stats.gold")
+        })
+    });
+
+    session.ask(&view("scan", &[])).unwrap();
+    let mut request = Request {
+        step: Step::First,
+        value: "72.5".into(),
+        reach: Some(Reach::default()),
+        ..Default::default()
+    };
+    session.scan(&request).unwrap();
+    let finished = |scans| {
+        move |state: &GameState| {
+            let report = state.unity.scan.as_ref();
+            report.is_some_and(|report| report.generation == scans)
+                && state.unity.rows.iter().any(|row| row.id == "hero.hp")
+        }
+    };
+    wait("first scan", &finished(1));
+    set("hero.hp", json!(80.5));
+    wait("edit of a result", &|state| {
+        state.unity.rows.iter().any(|row| row.value == "80.5")
+    });
+    request.step = Step::Next;
+    request.mode = Mode::Increased;
+    session.scan(&request).unwrap();
+    wait("next scan", &finished(2));
+    assert_eq!(state.lock().unwrap().unity.matches, 1);
+
+    // Persistent data only changes after a permission.
+    set("persistent.best", json!(901));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(state.lock().unwrap().store["best"], 900);
+    session.ask(&Ask::Trust { on: true }).unwrap();
+    set("persistent.best", json!(901));
+    wait("persistent edit", &|state| state.store["best"] == 901);
+    assert_eq!(state.lock().unwrap().store["touched"], false);
+    while !session.finished() && start.elapsed() < Duration::from_secs(35) {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(session.finished());
+    session.disconnect().unwrap();
+}
+
 #[test]
 fn reversible_install_and_collision_protection() {
     for mv in [true, false] {

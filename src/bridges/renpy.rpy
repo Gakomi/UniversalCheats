@@ -1,16 +1,15 @@
 init 999 python:
     def _uc_start():
-        import json, math, re, select, socket, threading, time
+        import json, select, socket, sys, threading, time, types
         import renpy
 
-        try:
-            # Ren'Py 7 can replace `str`. Names of variables that a script creates
-            # are still byte strings in Python 2.
-            texts, integers, char = (bytes, unicode), (int, long), unichr
-        except NameError:
-            texts, integers, char = (str,), (int,), chr
-
-        defaults = vars(renpy.defaultstore) if hasattr(renpy, "defaultstore") else {}
+        # Everything about variables is in renpy/values.py. Ren'Py has an `eval` of
+        # its own, and `exec` is written differently in Python 2.
+        python = sys.modules.get("__builtin__") or sys.modules["builtins"]
+        module = {"__name__": "universal_cheats_values", "__builtins__": python}
+        code = compile(__VALUES__, "universal_cheats_values.py", "exec", 0, True)
+        types.FunctionType(code, module)()
+        values = module["Values"](renpy)
         closed = threading.Event()
         timing = {"speed": 1.0}
         saved = []
@@ -68,39 +67,16 @@ init 999 python:
                 del saved[:]
             timing["speed"] = value
 
-        # Half of a surrogate pair is not valid JSON. Ren'Py also decodes broken
-        # byte strings to these, and Ren'Py 7 crashes if a script contains one.
-        broken = re.compile(u"[{0}-{1}](?![{2}-{3}])|(?<![{0}-{1}])[{2}-{3}]".format(
-            *[char(n) for n in (0xD800, 0xDBFF, 0xDC00, 0xDFFF)]))
-
-        def kind(value):
-            if type(value) is bool:
-                return "bool"
-            if type(value) in integers and -(2**63) <= value < 2**63:
-                return "int"
-            if type(value) is float and not (math.isnan(value) or math.isinf(value)):
-                return "float"
-            if type(value) in texts and len(value) <= 256:
-                try:
-                    text = value.decode("utf-8") if type(value) is bytes else value
-                except UnicodeDecodeError:
-                    return None
-                if not broken.search(text):
-                    return "str"
-
-        def allowed(key, value):
-            return (type(key) in texts and key and not key.startswith(("_", "renpy"))
-                    and key not in defaults and kind(value) is not None)
-
         def apply(key, value):
-            current = renpy.store.__dict__.get(key)
-            if not closed.is_set() and allowed(key, current) and kind(current) == kind(value):
-                setattr(renpy.store, key, value)
+            if not closed.is_set():
+                values.apply(key, value)
 
-        # Only touched on the main thread.
-        locks = {}
+        # Only touched on the main thread. The second one has the locks that cannot
+        # be held, and why.
+        locks, failed = {}, {}
 
         def lock(op, key, value):
+            failed.pop(key, None)
             if op == "lock":
                 locks[key] = value
             else:
@@ -125,8 +101,10 @@ init 999 python:
             if not locks or renpy.game.context().init_phase:
                 return
             for key, value in locks.items():
-                if renpy.store.__dict__.get(key) != value:
-                    apply(key, value)
+                problem = values.hold(key, value)
+                if problem and failed.get(key) != problem:
+                    values.problems.append(problem)
+                failed[key] = problem
 
         # Runs about 20 times per second while the game is interacting.
         if hasattr(renpy.config, "periodic_callbacks"):
@@ -141,43 +119,71 @@ init 999 python:
 
             renpy.config.periodic_callback = periodic
 
+        def obey(cmd):
+            if cmd.get("cmd") == "set_speed":
+                call(set_speed, float(cmd["speed"]))
+            elif cmd.get("op"):
+                call(lock, cmd["op"], cmd["key"], cmd["value"])
+            elif cmd.get("type") == "store":
+                call(apply, cmd["key"], cmd["value"])
+            else:
+                values.command(cmd)
+
         def run():
             conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+
+            def say(line):
+                conn.sendall((line + "\n").encode("ascii"))
+
             try:
                 conn.settimeout(3)
                 conn.connect(("127.0.0.1", 18492))
-                conn.sendall("__SESSION__\n".encode("ascii"))
+                say("__SESSION__")
                 pending = b""
+                due = 0
                 while True:
                     if renpy.game.context().init_phase:
                         closed.wait(0.1)
                         continue
-                    store = {k: v for k, v in renpy.store.__dict__.copy().items() if allowed(k, v)}
-                    state = dict(speed=timing["speed"], store=store, gold=0, actors={}, items={}, switches={}, variables={})
-                    frame = json.dumps(dict(type="snapshot", state=state), ensure_ascii=True)
-                    conn.sendall((frame + "\n").encode("ascii"))
-                    if not select.select([conn], [], [], 0.25)[0]:
+                    now = time.time()
+                    if not now < due <= now + 1:
+                        due = now + 0.25
+                        try:
+                            say(values.frame(timing["speed"]))
+                        except (OSError, socket.error):
+                            raise
+                        except Exception as e:
+                            # One strange object must not end the connection.
+                            due = now + 1
+                            values.problems.append("Cannot read this: " + type(e).__name__)
+                        while values.problems:
+                            say(json.dumps(dict(type="error", message=values.problems.popleft())))
+                    # Searches take turns with the game, which needs the same lock
+                    # of Python for every step.
+                    busy = values.work(0.004)
+                    wait = 0.006 if busy else max(0, min(0.25, due - time.time()))
+                    if not select.select([conn], [], [], wait)[0]:
                         continue
-                    chunk = conn.recv(8192)
+                    chunk = conn.recv(65536)
                     if not chunk:
                         return
                     pending += chunk
                     while b"\n" in pending:
                         line, pending = pending.split(b"\n", 1)
-                        cmd = json.loads(line.decode("utf-8"))
-                        if cmd.get("cmd") == "set_speed":
-                            call(set_speed, float(cmd["speed"]))
-                        elif cmd.get("op"):
-                            call(lock, cmd["op"], cmd["key"], cmd["value"])
-                        elif cmd.get("type") == "store":
-                            call(apply, cmd["key"], cmd["value"])
-                    if len(pending) > 65536:
+                        try:
+                            obey(json.loads(line.decode("utf-8")))
+                        except (ValueError, KeyError, TypeError, AttributeError):
+                            values.problems.append("The game did not understand a command.")
+                    if len(pending) > 4194304:
                         return
-            except (OSError, socket.error, ValueError):
+                    # The answer should not take long.
+                    due = min(due, time.time() + 0.03)
+            except (OSError, socket.error):
                 pass
             finally:
                 closed.set()
                 conn.close()
+                values.reset()
                 if timing["speed"] != 1.0:
                     call(set_speed, 1.0)
 

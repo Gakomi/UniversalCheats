@@ -1,5 +1,6 @@
-//! Value search: the controls of all engines but Unity and Unreal, and the results
-//! of RPG Maker and Ren'Py, whose snapshots hold every value.
+//! Value search: the controls of all engines but Unity, Unreal and Ren'Py, and the
+//! results of RPG Maker, whose snapshots hold every value. Ren'Py apps with an older
+//! bridge are searched like this, too.
 use super::{
     bulk::Bulk,
     lock_button,

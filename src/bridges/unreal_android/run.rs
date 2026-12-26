@@ -923,6 +923,7 @@ impl Engine {
                 value: value.unwrap_or_default(),
                 previous,
                 gone,
+                fixed: String::new(),
                 group,
             });
         }

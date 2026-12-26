@@ -211,7 +211,7 @@ impl Inspector {
                     ram::mode(ui, ram);
                 }
             };
-            scanned = self.finder.show(ui, unreal, session, data, mode).err();
+            scanned = self.finder.show(ui, engine, session, data, mode).err();
         } else if self.tab == SEARCH {
             let rows = data.rows.iter().filter(|row| row.group == MATCH).count();
             let progress = scan::Progress {
@@ -302,7 +302,7 @@ impl Inspector {
         }
         let columns = search::Columns::of(ui).filter(|_| self.tab == SEARCH && !godot);
         if let Some(columns) = columns.as_ref().filter(|_| !rows.is_empty()) {
-            columns.header(ui, unreal);
+            columns.header(ui, engine);
         }
         let height = if columns.is_some() { 32. } else { 60. };
         scroll.show_rows(ui, height, rows.len(), |ui, range| {

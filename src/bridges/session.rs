@@ -6,11 +6,12 @@ use crate::{
     config::SharedSettings,
     detector::Game,
     state::{ActorField, GameState, Held, LockKey, Locks, PATH, SharedState, is_memory_path},
+    variables::Ask,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     io, thread,
     time::{Duration, Instant},
 };
@@ -87,6 +88,8 @@ const LOCK_BATCH: usize = 32;
 struct Freeze {
     sent: Locks,
     tracked: HashSet<String>,
+    /// Ren'Py variables that the game sends in addition to the plain ones.
+    paths: BTreeSet<String>,
     drifted: HashSet<LockKey>,
 }
 
@@ -109,10 +112,26 @@ impl Freeze {
             .ok()
         };
         let mut state = state.lock().unwrap();
+        let mut out = Vec::new();
+        let paths: BTreeSet<_> = {
+            let locks = state.held.locks.keys().filter_map(|key| match key {
+                LockKey::Store(path) => Some(path),
+                _ => None,
+            });
+            let paths = locks.chain(&state.held.pinned);
+            let paths = paths.filter(|path| !state.store.contains_key(*path));
+            paths.cloned().collect()
+        };
+        if paths != self.paths {
+            let ask = Ask::Follow {
+                paths: paths.iter().cloned().collect(),
+            };
+            out.extend(serde_json::to_string(&ask).ok());
+            self.paths = paths;
+        }
         let Held {
             locks, followed, ..
         } = &mut state.held;
-        let mut out = Vec::new();
         self.sent.retain(|key, edit| {
             if out.len() >= LOCK_BATCH || locks.contains_key(key) {
                 return true;
@@ -372,7 +391,11 @@ impl Session {
         }
         self.enqueue(speed_command(speed))
     }
-    /// Searches inside a Unity or Unreal game.
+    /// Asks a Ren'Py game for variables.
+    pub fn ask(&self, ask: &Ask) -> Result<(), String> {
+        self.enqueue(serde_json::to_string(ask).map_err(|e| e.to_string())?)
+    }
+    /// Searches inside a Unity, Unreal or Ren'Py game.
     pub fn scan(&self, request: &crate::scan::Request) -> Result<(), String> {
         #[derive(serde::Serialize)]
         struct Command<'a> {
@@ -1032,9 +1055,11 @@ async fn exchange<S, E>(
         };
     });
     {
+        let state = &mut *state.lock().unwrap();
+        state.tree = None;
         // Objects have other numbers after a restart, so only locks by name
         // still mean the same value. Unsent edits are stale.
-        let held = &mut state.lock().unwrap().held;
+        let held = &mut state.held;
         held.outbox.clear();
         held.locks.retain(|key, _| match key {
             // The user has to see first that its path still leads to the value.
@@ -1306,4 +1331,37 @@ async fn a_new_connection_gets_everything_again() {
     assert_eq!(state.lock().unwrap().held.followed.len(), 1);
     assert_eq!(freeze.commands(&state).len(), 10);
     assert!(freeze.commands(&state).is_empty());
+}
+
+/// Ren'Py always sends its plain variables, and others while they are pinned or
+/// locked.
+#[test]
+fn pinned_paths_are_asked_for() {
+    let state = SharedState::default();
+    {
+        let state = &mut *state.lock().unwrap();
+        state.store.insert("gold".into(), 5.into());
+        state.held.pinned = ["gold", "hero.hp"].map(String::from).into();
+        let lock = Edit::Store {
+            key: "persistent.best".into(),
+            value: 3.into(),
+        };
+        state.held.locks.insert(lock.key(), lock);
+    }
+    let follow = |paths: &str| format!(r#"{{"cmd":"follow","paths":[{paths}]}}"#);
+    let both = follow(r#""hero.hp","persistent.best""#);
+    let mut freeze = Freeze::default();
+    // A lock waits until its value exists.
+    assert_eq!(freeze.commands(&state), [&*both]);
+    assert!(freeze.commands(&state).is_empty());
+    let deep = [("persistent.best".to_owned(), 1.into())];
+    state.lock().unwrap().deep = deep.into();
+    let lock = freeze.commands(&state);
+    assert!(lock.len() == 1 && lock[0].contains(r#""op":"lock""#));
+    state.lock().unwrap().held.pinned.clear();
+    let one = follow(r#""persistent.best""#);
+    assert_eq!(freeze.commands(&state), [one]);
+    // The next connection starts with it again.
+    state.lock().unwrap().held.pinned.insert("hero.hp".into());
+    assert_eq!(Freeze::default().commands(&state)[0], both);
 }

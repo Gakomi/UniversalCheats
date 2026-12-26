@@ -1,12 +1,13 @@
 use crate::{
     bridges::Edit,
     config::{Binding, lenient},
+    variables::Tree,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -256,7 +257,8 @@ impl Target {
     }
 }
 
-/// Search results of RPG Maker and Ren'Py, whose snapshots hold every value.
+/// Search results of RPG Maker, whose snapshots hold every value, and of Ren'Py
+/// apps that were patched before their bridge could search.
 /// Other bridges search inside the game, keep the previous values there and
 /// send them with the results shown (`UnityRow::previous`).
 #[derive(Default)]
@@ -283,6 +285,9 @@ pub struct UnityRow {
     /// Search results only: the object is gone, so there is no value any more.
     #[serde(default)]
     pub gone: bool,
+    /// Ren'Py only: why it cannot be edited, see `variables::reason`.
+    #[serde(default)]
+    pub fixed: String,
 }
 
 fn yes() -> bool {
@@ -422,6 +427,8 @@ pub struct Held {
     pub chosen_speed: Option<f32>,
     /// Edits to send once, in small batches.
     pub outbox: VecDeque<Edit>,
+    /// The paths of pinned Ren'Py variables.
+    pub pinned: BTreeSet<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -441,8 +448,16 @@ pub struct GameState {
     pub memory: Option<std::sync::Arc<crate::bridges::Handle>>,
     #[serde(default)]
     pub unity: UnityState,
+    /// The plain variables of a Ren'Py game's default store.
     #[serde(default)]
     pub store: BTreeMap<String, serde_json::Value>,
+    /// Its other variables that are pinned or locked, by path.
+    #[serde(default)]
+    pub deep: BTreeMap<String, serde_json::Value>,
+    /// Everything it has. Snapshots only contain it if it is on screen and has
+    /// changed.
+    #[serde(default)]
+    pub tree: Option<Tree>,
     pub gold: u64,
     pub actors: BTreeMap<u32, Actor>,
     pub items: BTreeMap<u32, Named<u32>>,
@@ -458,6 +473,7 @@ impl GameState {
             names: std::mem::take(&mut self.names),
             scan: std::mem::take(&mut self.scan),
             memory: self.memory.take(),
+            tree: snapshot.tree.or(self.tree.take()),
             ..snapshot
         };
     }
@@ -523,7 +539,7 @@ impl GameState {
             },
             LockKey::Store(key) => Edit::Store {
                 key: key.clone(),
-                value: self.store.get(key)?.clone(),
+                value: self.store.get(key).or(self.deep.get(key))?.clone(),
             },
             LockKey::Unity(action, id) => {
                 let (kind, value) = if action == "scale" {
@@ -612,6 +628,11 @@ impl GameState {
             .chain(self.variables.values().map(|v| v.name.as_str()))
             .chain(self.store.keys().map(String::as_str))
             .chain(self.names.iter().map(String::as_str))
+            .chain(self.tree.iter().flat_map(|tree| {
+                let found = tree.found.iter().flat_map(|found| &found.rows);
+                let rows = tree.open.iter().flat_map(|branch| &branch.rows);
+                rows.chain(found).map(|row| row.name.as_str())
+            }))
             .chain(self.unity.rows.iter().flat_map(|row| {
                 [
                     row.name.as_str(),

@@ -1,11 +1,12 @@
-//! Search by Value for Unity and Unreal games. Their bridges keep the candidates
-//! of a scan, so every next one only reads those again: see `crate::scan`.
+//! Search by Value for Unity, Unreal and Ren'Py games. Their bridges keep the
+//! candidates of a scan, so every next one only reads those again: see `crate::scan`.
 use super::{
     quick, theme,
     widgets::{self, chip},
 };
 use crate::{
     bridges::Session,
+    detector::EngineKind,
     scan::{GROUPS, Goal, Mode, Report, Request, Scope, Step},
     state::{MATCH, UnityState},
 };
@@ -17,7 +18,7 @@ const LIMITS: [usize; 5] = [20_000, 50_000, 100_000, 200_000, 500_000];
 
 pub(super) struct Panel {
     /// What was entered, for the next request.
-    request: Request,
+    pub request: Request,
     /// The comparisons of the first scan and of those after it.
     first: Mode,
     next: Mode,
@@ -80,7 +81,19 @@ fn summary(report: &Report, values: usize, shown: usize) -> String {
     if report.lost > 0 {
         text += &format!(" · {} no longer exist", report.lost);
     }
+    if report.replaced > 0 {
+        text += &format!(" · {} in new objects", report.replaced);
+    }
     text
+}
+
+/// What the names of a result are called: its object, class and field.
+fn names(engine: EngineKind) -> [&'static str; 3] {
+    match engine {
+        EngineKind::Unreal => ["Object", "Class", "Property"],
+        EngineKind::RenPy => ["Inside of", "Class", "Name"],
+        _ => ["Object", "Class", "Field"],
+    }
 }
 
 /// Drop-down lists do not move to the next line by themselves.
@@ -91,7 +104,7 @@ fn room(ui: &mut Ui, width: f32) {
 }
 
 impl Panel {
-    fn choices(&mut self, ui: &mut Ui, unreal: bool, started: bool) {
+    fn scope(&mut self, ui: &mut Ui, unreal: bool) {
         let scope = &mut self.request.scope;
         let fields = if unreal { "Properties" } else { "Fields" };
         let name = |scope| {
@@ -119,6 +132,18 @@ impl Panel {
             })
             .response
             .on_hover_text("What a scan narrows down");
+    }
+
+    fn choices(&mut self, ui: &mut Ui, engine: EngineKind, started: bool) {
+        // Python has one type for all whole numbers, and one for decimal ones.
+        let kinds = match engine {
+            EngineKind::Unreal => &GROUPS[..],
+            EngineKind::RenPy => &GROUPS[..7],
+            _ => &GROUPS[..GROUPS.len() - 1],
+        };
+        if engine != EngineKind::RenPy {
+            self.scope(ui, engine == EngineKind::Unreal);
+        }
         let kind = &mut self.request.kind;
         let known = GROUPS.iter().find(|(name, _)| name == kind);
         room(ui, 130.);
@@ -126,7 +151,7 @@ impl Panel {
             .selected_text(known.map_or("All types", |(_, title)| title))
             .width(130.)
             .show_ui(ui, |ui| {
-                for (value, title) in GROUPS.iter().filter(|(name, _)| unreal || *name != "Name") {
+                for (value, title) in kinds {
                     ui.selectable_value(kind, (*value).into(), *title);
                 }
             })
@@ -155,7 +180,7 @@ impl Panel {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        unreal: bool,
+        engine: EngineKind,
         session: &Session,
         data: &UnityState,
         before: impl FnOnce(&mut Ui),
@@ -177,7 +202,7 @@ impl Panel {
         });
         ui.horizontal_wrapped(|ui| {
             before(ui);
-            self.choices(ui, unreal, started);
+            self.choices(ui, engine, started);
             let mode = if started { self.next } else { self.first };
             let mut enter = false;
             if mode.takes_value() {
@@ -231,11 +256,10 @@ impl Panel {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            let field = if unreal { "Property" } else { "Field" };
-            let (class, object) = if unreal {
-                ("Class, such as BP_Hero", "Object or component")
-            } else {
-                ("Class or component", "GameObject")
+            let (object, class, field) = match engine {
+                EngineKind::Unreal => ("Object or component", "Class, such as BP_Hero", "Property"),
+                EngineKind::RenPy => ("Path, such as hero.stats", "Class or dict", "Name or key"),
+                _ => ("GameObject", "Class or component", "Field"),
             };
             let Request {
                 object: a,
@@ -349,12 +373,12 @@ impl Columns {
         })
     }
 
-    pub(super) fn header(&self, ui: &mut Ui, unreal: bool) {
-        let field = if unreal { "Property" } else { "Field" };
+    pub(super) fn header(&self, ui: &mut Ui, engine: EngineKind) {
+        let [object, class, field] = names(engine);
         ui.horizontal(|ui| {
             ui.set_height(20.);
             ui.add_space(BUTTONS);
-            for (title, width) in ["Object", "Class", field, "Type", "Previous"]
+            for (title, width) in [object, class, field, "Type", "Previous"]
                 .into_iter()
                 .zip(self.widths)
             {
@@ -460,7 +484,8 @@ fn frame(
         }
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                panel.show(ui, false, session, data, |_| ()).unwrap();
+                let engine = EngineKind::Unity(crate::detector::UnityBackend::Mono);
+                panel.show(ui, engine, session, data, |_| ()).unwrap();
             });
         });
         // Pressed on the text of the frame before.

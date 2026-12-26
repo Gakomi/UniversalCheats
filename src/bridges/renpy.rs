@@ -25,9 +25,13 @@ impl Bridge for RenPy {
 const SOURCE: &str = "00_universal_cheats_bridge.rpy";
 const COMPILED: &str = "00_universal_cheats_bridge.rpyc";
 const TEMPLATE: &str = include_str!("renpy.rpy");
+/// Runs in a namespace of its own, so it travels as one line of text.
+const VALUES: &str = include_str!("renpy/values.py");
 
 pub(super) fn script(token: &str, permanent: bool) -> String {
+    let values = serde_json::to_string(VALUES).expect("a text");
     TEMPLATE
+        .replace("__VALUES__", &format!("u{values}"))
         .replace("__SESSION__", token)
         .replace("__PERMANENT__", if permanent { "True" } else { "False" })
 }
@@ -133,6 +137,154 @@ impl Drop for Installation {
 mod tests {
     use super::*;
     use crate::detector::detect;
+
+    #[cfg(target_os = "linux")]
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/bridges/renpy/values_test.py"
+    );
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn variables_are_found_and_changed_in_python() {
+        let rules = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/scan_rules.txt");
+        let output = std::process::Command::new("python3")
+            .args(["-B", FIXTURE, rules])
+            .output()
+            .expect("python3 is needed for this test");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}{errors}");
+    }
+
+    /// The commands of the trainer, and what it reads from the answers.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn python_and_rust_understand_each_other() {
+        use crate::{
+            bridges::Edit,
+            scan::{Request, Step},
+            state::GameState,
+            variables::{Ask, Leaf, Reach, Within},
+        };
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Command, Stdio},
+        };
+        let mut python = Command::new("python3")
+            .args(["-B", FIXTURE])
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("python3 is needed for this test");
+        let mut to = python.stdin.take().unwrap();
+        let mut from = BufReader::new(python.stdout.take().unwrap());
+        let mut say = |command: String| -> (GameState, Vec<String>) {
+            writeln!(to, "{command}").unwrap();
+            let mut line = String::new();
+            from.read_line(&mut line).unwrap();
+            let mut answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let problems = serde_json::from_value(answer["problems"].take()).unwrap();
+            let state = serde_json::from_value(answer["state"].take()).unwrap();
+            (state, problems)
+        };
+        let view = |open: &[&str]| Ask::View {
+            tab: "tree",
+            open: open.iter().map(|path| (path.to_string(), 0)).collect(),
+            from: 0,
+            engine: false,
+            hidden: false,
+        };
+        let json = |ask: &Ask| serde_json::to_string(ask).unwrap();
+
+        let (state, _) = say(json(&view(&["", "hero", "store.nothing"])));
+        assert_eq!(state.store["day"], 1);
+        assert!(state.unity.scan.is_some(), "it can search");
+        let tree = state.tree.unwrap();
+        assert!(tree.runtime.contains("Python") && !tree.trusted && !tree.full);
+        let stores: Vec<_> = tree
+            .stores
+            .iter()
+            .map(|place| place.path.as_str())
+            .collect();
+        assert_eq!(stores, ["", "store.gui", "persistent", "@screens"]);
+        assert!(tree.open[0].hidden > 0 && tree.open[2].gone);
+        let leaf = |path: &str| -> &Leaf {
+            let mut rows = tree.open.iter().flat_map(|branch| &branch.rows);
+            rows.find(|leaf| leaf.path == path).unwrap()
+        };
+        let hero = leaf("hero");
+        assert_eq!(
+            (&*hero.kind, &*hero.class, &*hero.text),
+            ("object", "Thing", "夏")
+        );
+        assert_eq!(leaf("hero.hp").value, Some(72.5.into()));
+        assert!(leaf("hero.friend").around && leaf("hero.friend").same.as_deref() == Some("hero"));
+        // Pinned and locked values always come. Persistent data needs a permission.
+        let paths = ["hero.hp", "persistent.best"].map(String::from).to_vec();
+        let (state, _) = say(json(&Ask::Follow { paths }));
+        assert_eq!(state.deep["hero.hp"], 72.5);
+        assert!(state.tree.is_none(), "it has not changed");
+        let edit = |key: &str, value: serde_json::Value| {
+            let key = key.into();
+            serde_json::to_string(&Edit::Store { key, value }).unwrap()
+        };
+        let (state, problems) = say(edit("persistent.best", 1.into()));
+        assert!(state.deep["persistent.best"] == 900 && problems[0].contains("All Variables"));
+        say(json(&Ask::Trust { on: true }));
+        let (state, problems) = say(edit("persistent.best", 1.into()));
+        assert!(state.deep["persistent.best"] == 1 && problems.is_empty());
+
+        let find = |text: Option<&str>| Ask::Find {
+            text: text.map(String::from),
+            stop: false,
+            within: Within::Value,
+            editable: false,
+            limit: 100,
+            reach: Reach::default(),
+        };
+        let found = say(json(&find(Some("key")))).0.tree.unwrap().found.unwrap();
+        assert_eq!((found.total, found.running, &*found.cut), (1, false, ""));
+        assert_eq!(found.rows[0].path, "hero.bag[0]");
+        assert!(say(json(&find(None))).0.tree.unwrap().found.is_none());
+
+        let scan = |step, value: &str, reach| {
+            let value = value.into();
+            let request = Request {
+                step,
+                value,
+                reach,
+                ..Default::default()
+            };
+            let mut command = serde_json::to_value(&request).unwrap();
+            command["cmd"] = "scan".into();
+            command.to_string()
+        };
+        say(json(&Ask::View {
+            tab: "scan",
+            open: vec![],
+            from: 0,
+            engine: false,
+            hidden: false,
+        }));
+        let state = say(scan(Step::First, "72.5", Some(Reach::default()))).0;
+        assert_eq!(state.unity.matches, 1);
+        say(edit("hero.hp", 80.5.into()));
+        let state = say(scan(Step::Next, "80.5", None)).0;
+        let (row, report) = (&state.unity.rows[0], state.unity.scan.unwrap());
+        assert_eq!(
+            (&*row.id, &*row.owner, &*row.class_name, &*row.name),
+            ("hero.hp", "hero", "Thing", "hp")
+        );
+        assert_eq!((&*row.kind, &*row.value), ("Double", "80.5"));
+        assert_eq!(
+            (row.previous.as_deref(), report.generation),
+            (Some("72.5"), 2)
+        );
+        drop(to);
+        assert!(python.wait().unwrap().success());
+    }
 
     #[test]
     fn restores_original_source_and_bytecode_on_drop() {

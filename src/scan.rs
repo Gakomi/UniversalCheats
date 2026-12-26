@@ -1,7 +1,7 @@
-//! Searching the values of a Unity or Unreal game again and again. The bridge in
-//! the game keeps the candidates and only ever reads those again, so here is what
-//! the trainer and the bridges have to agree on. The rules are written four times,
-//! as the other bridges are not in Rust. tests/scan_rules.txt keeps them the same.
+//! Searching the values of a Unity, Unreal or Ren'Py game again and again. The
+//! bridge in the game keeps the candidates and only ever reads those again, so here
+//! is what the trainer and the bridges have to agree on. The rules are written five
+//! times, as most bridges are not in Rust. tests/scan_rules.txt keeps them the same.
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -98,6 +98,9 @@ pub struct Request {
     pub field: String,
     /// The most values that a first scan records. 0 for what the bridge likes.
     pub limit: usize,
+    /// Where a first scan looks. Ren'Py only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach: Option<crate::variables::Reach>,
 }
 
 /// What `Request::kind` can be, and what the user reads.
@@ -142,6 +145,9 @@ pub struct Report {
     pub objects: usize,
     /// Candidates which the last scan lost because their object was gone.
     pub lost: usize,
+    /// Candidates which belong to another object with the same path now, as after
+    /// loading a save. Ren'Py only.
+    pub replaced: usize,
     /// Of the running scan, in objects or values.
     pub done: usize,
     pub total: usize,

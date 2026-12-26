@@ -38,6 +38,7 @@ mod steam;
 mod translator;
 mod ui;
 mod updater;
+mod variables;
 
 #[cfg(not(target_os = "android"))]
 static GAMESCOPE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {

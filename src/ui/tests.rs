@@ -16,22 +16,23 @@ pub(super) fn deck_frame(
     let size = egui::vec2(1280., 800.) / DECK_ZOOM;
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
     let mut texts = Vec::new();
-    // Press, release, and one frame to show the result.
-    for step in 0..3 {
+    // Move, press, release, and one frame to show the result. A press where the
+    // pointer has not been yet would drag the list there.
+    for step in 0..4 {
         let mut input = egui::RawInput {
             screen_rect: Some(screen),
             ..Default::default()
         };
-        if let Some(pos) = click.filter(|_| step < 2) {
-            input.events = vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
+        if let Some(pos) = click.filter(|_| step < 3) {
+            input.events = vec![egui::Event::PointerMoved(pos)];
+            if step > 0 {
+                input.events.push(egui::Event::PointerButton {
                     pos,
                     button: egui::PointerButton::Primary,
-                    pressed: step == 0,
+                    pressed: step == 1,
                     modifiers: Default::default(),
-                },
-            ];
+                });
+            }
         }
         texts.clear();
         for egui::epaint::ClippedShape { clip_rect, shape } in
@@ -145,6 +146,7 @@ fn deck_game_panels_fit() {
         value: value.into(),
         previous: (group == "match").then(|| value.into()),
         gone: false,
+        fixed: String::new(),
     };
     let rpg = &[
         "Party & Gold",
@@ -163,7 +165,12 @@ fn deck_game_panels_fit() {
         (
             EngineKind::RenPy,
             Scripts::Unavailable,
-            &["Store Variables", "Flags (Booleans)", "Search by Value"],
+            &[
+                "Store Variables",
+                "Flags (Booleans)",
+                "All Variables",
+                "Search by Value",
+            ],
         ),
         (EngineKind::Unity(UnityBackend::Mono), Scripts::Unity, unity),
         (
@@ -280,6 +287,23 @@ fn deck_game_panels_fit() {
                 let value = value[id as usize - 1].clone();
                 state.store.insert(format!("{id} {long}"), value);
             }
+            if engine == EngineKind::RenPy {
+                let state = &mut *state;
+                let mut tree = renpy::samples::tree(false);
+                for leaf in &mut tree.open[0].rows {
+                    leaf.path = format!("hero[\"{} {long}\"]", leaf.name);
+                    leaf.name = long.clone();
+                    if let Some(serde_json::Value::Number(_)) = leaf.value {
+                        leaf.value = Some(long.as_str().into());
+                        state.deep.insert(leaf.path.clone(), long.as_str().into());
+                    }
+                }
+                state.tree = Some(tree);
+                for row in &mut state.unity.rows {
+                    row.id = format!("hero.{}", row.kind);
+                    state.deep.insert(row.id.clone(), long.as_str().into());
+                }
+            }
         }
         let click = |trainer: &mut Trainer, title: &str| {
             let texts = deck_frame(&ctx, trainer, None);
@@ -301,7 +325,10 @@ fn deck_game_panels_fit() {
                     );
                 }
             }
-            let bridge = matches!(engine, EngineKind::Unity(_) | EngineKind::Unreal);
+            let bridge = matches!(
+                engine,
+                EngineKind::Unity(_) | EngineKind::Unreal | EngineKind::RenPy
+            );
             let snapshot = !bridge && !matches!(engine, EngineKind::Godot { .. }) && !memory;
             if *tab == "Search by Value" && snapshot {
                 texts = click(&mut trainer, "Unknown Initial Value");
@@ -553,6 +580,7 @@ pub(super) fn demo(engine: EngineKind, title: &str, scripts: Scripts) -> Trainer
                 value: value.into(),
                 previous: Some("40".into()),
                 gone: false,
+                fixed: String::new(),
             });
         }
     }
@@ -623,7 +651,8 @@ fn shapes(
                 whole.pixels[start..start + row.len()].copy_from_slice(row);
             }
         }
-        if step < 2 || last > 0 && step < last {
+        // What a click opens is drawn one frame later.
+        if step < 2 || step % 2 == 1 || last > 0 && step < last {
             continue;
         }
         let next = clicks.next();
@@ -915,6 +944,24 @@ fn screens() -> Vec<Screen> {
             &["Store Variables", "🔒"],
         ),
         (
+            "renpy-all",
+            EngineKind::RenPy,
+            Scripts::Unavailable,
+            &["All Variables", "hero"],
+        ),
+        (
+            "renpy-found",
+            EngineKind::RenPy,
+            Scripts::Unavailable,
+            &["All Variables", "🔒"],
+        ),
+        (
+            "renpy-scan",
+            EngineKind::RenPy,
+            Scripts::Unavailable,
+            &["Search by Value", "☆"],
+        ),
+        (
             "unity",
             unity,
             Scripts::Unity,
@@ -1020,6 +1067,17 @@ fn prepare(name: &str, trainer: &mut Trainer) {
     if name == "pointers" {
         trainer.wolf.tools.pointers = tools::Pointers::filled();
     }
+    if name.starts_with("renpy") {
+        let mut state = trainer.state.lock().unwrap();
+        state.unity.scan = Some(crate::scan::Report {
+            generation: 2,
+            objects: 3,
+            ..Default::default()
+        });
+        state.unity.matches = 3;
+        state.unity.rows = renpy::samples::rows();
+        state.tree = Some(renpy::samples::tree(name == "renpy-found"));
+    }
     if !name.starts_with("world") {
         return;
     }
@@ -1118,6 +1176,7 @@ fn prepare(name: &str, trainer: &mut Trainer) {
             value: value.into(),
             previous: None,
             gone: false,
+            fixed: String::new(),
         });
     }
     state.unity.rows.extend(rows);

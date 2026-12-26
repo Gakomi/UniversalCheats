@@ -49,7 +49,7 @@ Choose **Launch & Connect**. If the game needs a mod loader (Unity and Unreal), 
 | Engine | Tabs |
 | --- | --- |
 | RPG Maker | Party & Gold, Items, Switches, Variables |
-| Ren'Py | Store Variables, Flags |
+| Ren'Py | Store Variables, Flags, All Variables |
 | Unity | PlayerPrefs, Class & Object Inspector |
 | Unreal | Globals, Object & Property Inspector |
 | Godot | Autoloads & Globals, Node & Property Inspector |
@@ -117,7 +117,7 @@ Desktop updates replace the running copy in its current directory and relaunch i
 | Engine | Compatibility |
 | --- | --- |
 | RPG Maker | XP/VX/VX Ace with accessible RGSS scripts; MV/MZ with unpacked JavaScript |
-| Ren'Py | Live store variables and boolean flags |
+| Ren'Py | Every variable of the running game, also in named stores, objects, lists and persistent data. Ren'Py 6.99.14 to 8.5 tested |
 | Unity | Experimental Mono and IL2CPP inspector. On desktop, BepInEx is installed temporarily if missing. Android apps get a native bridge |
 | Unreal Engine 4/5 | Experimental Win64 shipping builds; UE4SS is installed temporarily if missing. Android games get a native bridge, on the phone or [from a computer](#unreal-games-on-a-phone-from-a-computer) |
 | Godot (3.x / 4.x) | GDScript and C# games on desktop; no loader needed |
@@ -349,7 +349,7 @@ Generic searches match the exact bytes for each selected type. Other modes match
 
 ### Unity and Unreal
 
-Here the search knows the names and types of the values. It works the same on desktop and Android, except for **Process RAM** in Unreal games.
+Here the search knows the names and types of the values. It works the same on desktop and Android, except for **Process RAM** in Unreal games. Ren'Py games have the same search, with a few differences [below](#values-in-renpy-games).
 
 1. Enter a value, or choose **Unknown Initial Value** from the list, and press **First Scan**.
 2. Change the value in the game, choose how it changed and press **Next Scan**. This only reads the results again, never the whole game, and can be repeated as often as you like.
@@ -373,6 +373,15 @@ For example, for a health of 100: **First Scan** for `100`, get hit, **Next Scan
 
 Not found: in Unity, objects that no active component or static field leads to, the position of a `Transform`, which Unity keeps outside of C#, and on desktop the entries of dictionaries; in Unreal, everything that the game has not registered with the engine. Enums that Unreal stores as a plain byte show their number on desktop.
 
+### Values in Ren'Py games
+
+The steps, comparisons and options are those of [Unity and Unreal](#unity-and-unreal). These things differ:
+
+- **Where to search** chooses persistent data, open screens and how deep lists and objects are opened. **Names with _** and **Engine & Python** add the names that are hidden at first.
+- **Names:** The path (`hero.stats`), the class or kind of what holds the value, and its own name or key.
+- **Types:** Python has one type for whole numbers and one for decimal ones. `true` and `false` only find flags, never the numbers 1 and 0.
+- Results stay with their path. After loading a save the next scan reads the same paths in the loaded story, and says how many of them are **in new objects**. A path that no longer exists counts as gone.
+
 ## ★ Quick tab
 
 The first tab of every game holds the values you use most. Choose **☆** beside any value in another tab to pin it. In the Quick tab you can edit it, lock it, give it a name of your own, [move it](#change-the-order), give it [hotkeys](#hotkeys-and-step), or remove it with **★**.
@@ -382,7 +391,7 @@ To pin a value without searching for it, use **Add**:
 | Engine | Enter |
 | --- | --- |
 | RPG Maker | Variable, switch or item ID, such as `42`, or choose Gold |
-| Ren'Py | Variable name, such as `money` |
+| Ren'Py | A variable or its path, such as `money`, `hero.stats["str"]`, `store.gui.text_size` or `persistent.best` |
 | Unity | `Class.field` or `Object/Class.field`, such as `PlayerStats.hp` or `Player/PlayerStats.hp`, or a PlayerPrefs key |
 | Unreal | `Class.Property`, such as `BP_Hero_C.Health`, `BP_Game_C.Items[0].Count`, `BP_Game_C.Currency["Gold"]` or `BP_Game_C.Unlocked{2}` |
 | Godot | `Node.variable`, such as `Global.gold` or `Player.stats["vit"]` |
@@ -513,8 +522,45 @@ Choose a game with a writable `game/` directory; its scripts may be loose or in 
 
 - **Store Variables:** Search by name, translated label or value. Use **− / +** to step numbers, or type a value and press **Set** or Enter. Strings are limited to 256 characters.
 - **Flags (Booleans):** Toggle a flag with its checkbox. Game logic and rollback can change edited values again.
-- **Search by Value:** Find a number by how it changes. See [Search by Value](#search-by-value).
-- **☆** pins a variable or flag to the [★ Quick tab](#-quick-tab).
+- **All Variables:** Everything else, as described below.
+- **Search by Value:** Find a value by how it changes, anywhere in the game. See [Search by Value](#values-in-renpy-games).
+- **☆** pins a value to the [★ Quick tab](#-quick-tab), also one inside of an object.
+
+### All Variables
+
+A tree of everything the running game has. Click a name to look inside.
+
+| Place | Holds |
+| --- | --- |
+| **Default store** | The variables of the story. Scripts use them by their name alone |
+| **store.…** | Named stores, such as `store.gui` |
+| **Persistent data** | What all saves share, such as endings and unlocked pictures |
+| **Open screens** | The variables of the screens that are visible right now |
+
+Each row shows the path, the type and the value. Whole and decimal numbers, flags and texts of up to 256 characters can be edited, locked and pinned, also in lists, dictionaries and objects. All others are shown with the reason why they stay as they are: point at the value to read it. Long lists come in pages of 100. If the same object is in several places, the second one says **Same as …**, and **Leads back to …** marks a circle.
+
+**Search** looks through names, paths, values or types. `hero.` with a dot finds paths, `"100"` in quotes only finds texts. It opens three levels of lists and objects, which you can change under **Where to search**. If it could not look at everything, the line above the results says so: a limit was reached, you pressed **Stop**, or some entries are deeper. Large games need some seconds; the game goes on meanwhile.
+
+**What is hidden at first**
+
+- Names of a store that start with an underscore. **Names with _** shows them. Inside of objects they are always listed.
+- What belongs to Ren'Py and Python. **Engine & Python** shows it. Ren'Py does not note who created a variable, so this is a good guess and not exact.
+
+**Good to know**
+
+- An edit changes the running story. Loading a save, rolling back or the game's own scripts can bring the old value back, and only saving keeps a new one. Values that a game defines once and never saves keep an edit until the game closes.
+- **Persistent data** is read-only until you choose **Allow changes to persistent data**. The game writes it to disk by itself, all saves share it, and loading does not undo a change. Back it up first.
+- Values that the game works out when asked (Python properties) are only listed by name, as reading one would run the game's code. The number behind it is usually nearby, such as `_hp` for `hp`.
+- An edit goes straight to where the value is stored, so code that the game runs on a change does not run.
+- An empty value (`None`) cannot be edited, as the type that the game expects is unknown.
+
+**If a variable is missing**
+
+1. Start or load a story. Many variables do not exist in the main menu.
+2. Search for it under **All Variables** instead of looking for it in the default store.
+3. Turn on **Names with _** and then **Engine & Python**, and raise **How deep** under **Where to search**.
+4. On Android, patch the game again if the page asks for it: the bridge inside is an older one.
+5. Local variables of a running function, and values that only exist inside of the engine's compiled code, cannot be reached.
 
 On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.rpy` and its `.rpyc` and restores any originals. If the trainer crashes, close the game and check `.universalcheats-renpy-backup/` in the game root. Save copies of both locations before recovery. Remove only the generated bridge and its compiled copy, move any originals from the backup directory back into `game/`, then remove the empty backup directory.
 
@@ -568,7 +614,7 @@ Choose **🔒** beside a value to hold it at its current amount, or at the amoun
 | Engine | Lockable values |
 | --- | --- |
 | RPG Maker | Gold, actor level/HP/MP/EXP and stats, items, switches, and number, text or true/false variables |
-| Ren'Py | Store variables and flags |
+| Ren'Py | Every value that can be edited |
 | Unity | Time scale, PlayerPrefs, inspected fields, search results and pinned values |
 | Unreal | Time dilation, globals, inspected properties, results of both searches and pinned values |
 | Godot | Time scale, autoload values, node properties, values inside them, search results and pinned values |
