@@ -520,7 +520,8 @@ the memory search.
   imports only add entries. Tests never use
   the real folder: `folder()` returns `None` in them.
 - An entry is a `LockKey`, a label, the locked `Edit`, three `Binding`s
-  (`lock_binding`, `increase_binding`, `decrease_binding`) and `step_amount`.
+  (`lock_binding`, `increase_binding`, `decrease_binding`), `step_amount` and
+  `group`.
   Empty ones are left out of the file, and `lenient` drops only what it cannot
   read. `restore` puts
   the locks into `Held::locks` right after a launch, and `sync` copies
@@ -538,11 +539,28 @@ the memory search.
   (`Quick::address`), or it could be locked twice.
 - `Quick::rows` places the rows itself, as the open drawer (one at a time) has
   another height. A drag starts at the handle, which only senses drags, so it is
-  no stop for controller navigation. The payload `Lifted` has the index, the
-  number of entries and the last position, since egui forgets the pointer
-  outside of the window. A press while a value is lifted means that the system
-  took the first touch away. `reorder` saves at once. There are no buttons to
-  move entries, by request.
+  no stop for controller navigation. The payload `Lifted` has the row, the
+  number of rows and the last position, since egui forgets the pointer
+  outside of the window. A press while a row is lifted means that the system
+  took the first touch away. `place` saves at once. There are no buttons to
+  move entries in the rows, by request; **Move Up** and **Move Down** are in the menu.
+- `src/groups.rs` has the model of the groups. `QuickList::entries` stays one flat
+  list in the order on the screen, because hotkeys, scripts and the drawer use
+  its indexes. An entry names its `group`, a `Group` its `parent`, and `at` is
+  the number of entries before the header. All of it is optional in the file,
+  so there is no version to raise: old lists load at the top level, and 0.4.15
+  reads every entry and ignores the groups. `mend` runs after loading and
+  importing. It moves what has no valid parent to the top, breaks cycles, gives
+  repeated IDs a new one, keeps to `DEPTH` and never drops an entry.
+- Change the list only through `put`, `remove`, `dissolve` and `mend`, which keep
+  `at` right. `put` returns where the entries were before, for `drawer`.
+- `collapsed` only hides rows. Nothing that locks, follows, sends or saves may ask
+  for it. Only `visible` does, for drawing and for the bulk actions, which
+  promise to change just what is shown.
+- `ui/quick/groups.rs` holds the header, the menu (`Order`) and the place where a
+  dragged row goes (`Goal`). `menu_button` has an ID of its own, or the menu
+  would close when its row moves. `Ui::skip_ahead_auto_ids` stands in for rows
+  out of sight, so that the others keep their IDs.
 - `ui/quick/hotkeys.rs` holds the drawer and `Quick::act`, which locks and
   counts for hotkeys and for the buttons of the drawer. A step starts at the
   lock if there is one. `Recent` remembers what was sent for 1.5 s, or quick

@@ -128,6 +128,13 @@ pub struct QuickEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub step_amount: Option<serde_json::Number>,
+    /// The ID of the group it is in.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub group: Option<u32>,
 }
 
 /// What a shortcut does with a pinned value.
@@ -149,6 +156,7 @@ impl QuickEntry {
             increase_binding: Binding::default(),
             decrease_binding: Binding::default(),
             step_amount: None,
+            group: None,
         }
     }
 

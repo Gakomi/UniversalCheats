@@ -1,6 +1,7 @@
 //! User settings shared by the UI, the overlay input loop and the bridges.
 use crate::{
     detector::{EngineKind, Game},
+    groups::{self, Group},
     state::QuickEntry,
 };
 #[cfg(not(target_os = "android"))]
@@ -548,7 +549,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut file, value)?;
+    io::Write::write_all(&mut file, &serde_json::to_vec_pretty(value)?)?;
     file.persist(path)?;
     Ok(())
 }
@@ -686,11 +687,17 @@ impl Drop for RecentGames {
 
 /// The pinned values of one game, saved as `quick_lists/<hash>.json`. The hash
 /// covers `engine` and `game`, which are in the file for the user to read.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct QuickList {
     engine: String,
     game: String,
     pub entries: Vec<QuickEntry>,
+    #[serde(
+        default,
+        deserialize_with = "groups::readable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub groups: Vec<Group>,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -730,6 +737,7 @@ impl QuickList {
             entry.lock.take_if(|lock| lock.key() != entry.key);
             entry.step_amount.take_if(|step| !is_step(step));
         }
+        list.mend();
         list.engine = engine.into();
         list.game = game.into();
         list.path = path;
@@ -740,20 +748,15 @@ impl QuickList {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if self.entries.is_empty() {
+        if self.is_empty() {
             return match fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             };
         }
-        let mut entries = self.entries.clone();
-        entries.iter_mut().for_each(QuickEntry::unbind);
-        write_json(
-            path,
-            &serde_json::json!({
-                "engine": self.engine, "game": self.game, "entries": entries,
-            }),
-        )
+        let mut list = self.clone();
+        list.entries.iter_mut().for_each(QuickEntry::unbind);
+        write_json(path, &list)
     }
 }
 
@@ -766,6 +769,13 @@ struct Shared {
     engine: String,
     title: String,
     entries: Vec<QuickEntry>,
+    /// Versions before 0.4.16 leave these out and read the entries.
+    #[serde(
+        default,
+        deserialize_with = "groups::readable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    groups: Vec<Group>,
 }
 
 const FORMAT: &str = "UniversalCheats Quick List";
@@ -776,9 +786,13 @@ const ENTRIES: usize = 1000;
 pub fn export_list(
     engine: EngineKind,
     title: &str,
-    entries: &[QuickEntry],
+    list: &QuickList,
 ) -> serde_json::Result<String> {
-    let mut entries = entries.to_vec();
+    let QuickList {
+        mut entries,
+        groups,
+        ..
+    } = list.clone();
     entries.iter_mut().for_each(QuickEntry::unbind);
     serde_json::to_string_pretty(&Shared {
         format: FORMAT.into(),
@@ -786,12 +800,13 @@ pub fn export_list(
         engine: engine.family().into(),
         title: title.into(),
         entries,
+        groups,
     })
 }
 
 /// Reads a shared list. The file can come from anyone, so everything the user
 /// interface could not have created itself is refused.
-pub fn import_list(engine: EngineKind, path: &Path) -> Result<Vec<QuickEntry>, String> {
+pub fn import_list(engine: EngineKind, path: &Path) -> Result<QuickList, String> {
     use io::Read;
     let mut text = String::new();
     fs::File::open(path)
@@ -803,7 +818,7 @@ pub fn import_list(engine: EngineKind, path: &Path) -> Result<Vec<QuickEntry>, S
     parse_list(engine, &text)
 }
 
-fn parse_list(engine: EngineKind, text: &str) -> Result<Vec<QuickEntry>, String> {
+fn parse_list(engine: EngineKind, text: &str) -> Result<QuickList, String> {
     let mut list = serde_json::from_str::<Shared>(text)
         .ok()
         .filter(|list| list.format == FORMAT)
@@ -818,19 +833,28 @@ fn parse_list(engine: EngineKind, text: &str) -> Result<Vec<QuickEntry>, String>
             engine.family()
         ));
     }
+    let name = |text: &str| -> String {
+        let text = text.chars().filter(|c| !c.is_control());
+        text.take(groups::NAME).collect()
+    };
     list.entries.truncate(ENTRIES);
+    list.groups.truncate(ENTRIES);
+    for group in &mut list.groups {
+        group.name = name(&group.name);
+    }
     for entry in &mut list.entries {
         entry.unbind();
-        entry.label = entry
-            .label
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect();
+        entry.label = name(&entry.label);
         entry.lock.take_if(|lock| lock.key() != entry.key);
         entry.step_amount.take_if(|step| !is_step(step));
     }
-    Ok(list.entries)
+    let mut read = QuickList {
+        entries: list.entries,
+        groups: list.groups,
+        ..Default::default()
+    };
+    read.mend();
+    Ok(read)
 }
 
 /// The direction comes from the shortcut, so an amount has no sign.
@@ -957,6 +981,68 @@ fn quick_lists_are_kept_per_game() {
 }
 
 #[test]
+fn groups_are_saved_with_the_list() {
+    use crate::{bridges::Edit, state::LockKey};
+    let temp = tempfile::tempdir().unwrap();
+    let open = || QuickList::open_in(Some(temp.path().into()), "Engine", "/games/a").0;
+    let mut list = open();
+    let mut gold = QuickEntry::new(LockKey::Gold);
+    gold.lock = Some(Edit::Gold { value: 999 });
+    gold.step_amount = Some(250.into());
+    gold.lock_binding = serde_json::from_str(r#"{"key":"Ctrl+1"}"#).unwrap();
+    let mut typed = QuickEntry::new(LockKey::Unity("path".into(), "Player/Stats.hp".into()));
+    typed.kind = "Int".into();
+    list.entries = vec![gold, typed, QuickEntry::new(LockKey::Variable(42))];
+    list.save().unwrap();
+
+    // A list from before there were groups. Saving it again adds nothing.
+    let file = list.path.clone().unwrap();
+    let old = fs::read_to_string(&file).unwrap();
+    assert!(!old.contains("group"), "{old}");
+    let mut list = open();
+    assert_eq!((list.entries.len(), list.groups.len()), (3, 0));
+    list.save().unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), old);
+
+    let entries = list.entries.clone();
+    let [stats, skills, empty] = ["Stats", "Stats", "Empty"].map(|name| list.add_group(name));
+    let entry = groups::Node::Entry;
+    list.put(groups::Node::Group(skills), Some(stats), None);
+    list.put(entry(0), Some(skills), None);
+    list.group_mut(stats).unwrap().collapsed = true;
+    list.group_mut(empty).unwrap().collapsed = true;
+    list.save().unwrap();
+    let again = open();
+    assert_eq!(
+        (&again.entries, &again.groups),
+        (&list.entries, &list.groups)
+    );
+    assert!(again.group(stats).unwrap().collapsed && !again.group(skills).unwrap().collapsed);
+    // Only the place has changed.
+    let mut same = again.entries.clone();
+    same.iter_mut().for_each(|entry| entry.group = None);
+    let place = |entry: &QuickEntry| entries.iter().position(|e| e.key == entry.key);
+    same.sort_by_key(place);
+    assert_eq!(same, entries);
+
+    // Groups that cannot be read cost no value.
+    let mut text: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for broken in ["7", "null", r#"[{"id":"x"}]"#, r#"{"id":1}"#] {
+        text["groups"] = serde_json::from_str(broken).unwrap();
+        fs::write(&file, text.to_string()).unwrap();
+        let read = open();
+        assert_eq!((read.entries.len(), read.groups.len()), (3, 0), "{broken}");
+        assert!(read.entries.iter().all(|entry| entry.group.is_none()));
+    }
+    // A list of only headers is kept as well.
+    list.entries.clear();
+    list.groups.retain(|group| group.id == empty);
+    list.mend();
+    list.save().unwrap();
+    assert_eq!(open().groups.len(), 1);
+}
+
+#[test]
 fn recent_games_keep_their_choices() {
     use crate::detector::Engine;
     let temp = tempfile::tempdir().unwrap();
@@ -1000,9 +1086,14 @@ fn shared_lists_are_checked() {
     let mut gold = QuickEntry::new(LockKey::Gold);
     gold.label = "Money".into();
     gold.lock = Some(Edit::Gold { value: 999 });
-    let entries = [gold, QuickEntry::new(LockKey::Variable(42))];
-    let text = export_list(engine, "My Game", &entries).unwrap();
-    assert_eq!(parse_list(engine, &text).unwrap(), entries);
+    let list = QuickList {
+        entries: vec![gold, QuickEntry::new(LockKey::Variable(42))],
+        ..Default::default()
+    };
+    let entries = &list.entries;
+    let text = export_list(engine, "My Game", &list).unwrap();
+    assert!(!text.contains("group"));
+    assert_eq!(parse_list(engine, &text).unwrap().entries, *entries);
     // Versions of one engine share their kinds of values.
     assert!(parse_list(EngineKind::RpgMaker(Engine::XP), &text).is_ok());
     let error = parse_list(EngineKind::RenPy, &text).unwrap_err();
@@ -1017,12 +1108,15 @@ fn shared_lists_are_checked() {
         assert!(parse_list(engine, broken).is_err(), "{broken}");
     }
     let other = text.replace("\"value\": 999", "\"value\": 999, \"x\": 1");
-    assert_eq!(parse_list(engine, &other).unwrap()[0], entries[0]);
+    assert_eq!(parse_list(engine, &other).unwrap().entries[0], entries[0]);
     // The lock belongs to another value.
     let other = text.replace("\"type\": \"gold\"", "\"type\": \"item\", \"id\": 1");
-    assert_eq!(parse_list(engine, &other).unwrap()[0].lock, None);
+    assert_eq!(parse_list(engine, &other).unwrap().entries[0].lock, None);
     let long = text.replace("Money", &"x".repeat(500));
-    assert_eq!(parse_list(engine, &long).unwrap()[0].label.len(), 64);
+    assert_eq!(
+        parse_list(engine, &long).unwrap().entries[0].label.len(),
+        64
+    );
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("list.json");
     fs::write(&file, " ".repeat(2 << 20)).unwrap();
@@ -1188,7 +1282,8 @@ fn shortcuts_of_values_are_saved_and_shared() {
     assert!(!address.lock_binding.is_empty() && address.step_amount.is_some());
     let entries = vec![gold, address];
     assert_eq!(open().0.entries, entries);
-    let file = list.path.unwrap();
+    let file = list.path.take().unwrap();
+    list.entries.clone_from(&entries);
     let saved = fs::read_to_string(&file).unwrap();
     for name in [
         "lock_binding",
@@ -1201,11 +1296,13 @@ fn shortcuts_of_values_are_saved_and_shared() {
     }
 
     let engine = EngineKind::RpgMaker(Engine::MZ);
-    let shared = export_list(engine, "My Game", &entries).unwrap();
-    assert_eq!(parse_list(engine, &shared).unwrap(), entries);
+    let shared = export_list(engine, "My Game", &list).unwrap();
+    assert_eq!(parse_list(engine, &shared).unwrap().entries, entries);
     // A key of a newer version costs neither the entry nor its other shortcuts.
     for (old, new) in [("Ctrl+1", "Hyper+1"), ("250", "-250"), ("250", "\"x\"")] {
-        let read = parse_list(engine, &shared.replace(old, new)).unwrap();
+        let read = parse_list(engine, &shared.replace(old, new))
+            .unwrap()
+            .entries;
         assert_eq!((read.len(), &read[1]), (2, &entries[1]));
         assert_eq!(read[0].lock_binding, entries[0].lock_binding);
         let kept = read[0].step_amount.is_some();

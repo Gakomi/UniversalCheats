@@ -24,6 +24,7 @@ mod fonts;
 mod gamepad;
 #[cfg(target_os = "linux")]
 mod gamescope;
+mod groups;
 #[cfg(not(target_os = "android"))]
 pub mod installer;
 #[cfg(not(target_os = "android"))]

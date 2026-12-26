@@ -13,6 +13,7 @@ use crate::{
     bridges::{Edit, Session},
     config::{QuickList, Unsaved},
     detector::{EngineKind, Game},
+    groups::{Line, Node},
     script::{ListReply, ListRequest, Listed, Place},
     state::{
         ActorField, Followed, GameState, Held, LockKey, MATCH, MEMORY, PATH, QuickAction,
@@ -22,8 +23,10 @@ use crate::{
     variables::is_path,
 };
 use eframe::egui::{self, RichText, Ui, containers::menu::MenuButton};
+use groups::{Goal, HEADER, Look, Order};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+mod groups;
 mod hotkeys;
 #[cfg(all(test, not(target_os = "android")))]
 mod tests;
@@ -399,10 +402,14 @@ fn star(ui: &mut Ui, pinned: bool) -> bool {
 /// Opens the step and the shortcuts of an entry. It stands out if there are any.
 fn drawer_button(ui: &mut Ui, entry: &QuickEntry, open: bool) -> bool {
     #[cfg(target_os = "android")]
-    let (glyph, set, hint) = ("±", entry.step_amount.is_some(), "Step (+ / −)".to_owned());
+    let (glyph, set, hint) = (
+        "±",
+        entry.step_amount.is_some(),
+        "Step (+ / −) & Group".to_owned(),
+    );
     #[cfg(not(target_os = "android"))]
     let (glyph, set, hint) = {
-        let mut hint = String::from("Hotkeys & Step (+ / − / 🔒)");
+        let mut hint = String::from("Hotkeys, Step (+ / − / 🔒) & Group");
         let set = entry.bindings().into_iter().filter(|(_, b)| !b.is_empty());
         let set = set.map(|(action, binding)| {
             hint += &format!("\n{action:?}: {}", binding.label());
@@ -555,24 +562,32 @@ pub(super) struct Quick {
     drawer_height: f32,
     /// What is typed as its step.
     step_text: Option<String>,
+    /// The group whose name is typed next.
+    rename: Option<u32>,
+    /// What to scroll to.
+    reveal: Option<Node>,
     recent: hotkeys::Recent,
     #[cfg(not(target_os = "android"))]
     keys: hotkeys::Keys,
 }
 
-/// An entry on its way to another place in the list.
+/// An entry or a group on its way to another place in the list.
+#[derive(Clone, Copy)]
 struct Lifted {
-    index: usize,
-    /// Of the whole list. The drag ends if an entry comes or goes.
-    entries: usize,
+    node: Node,
+    /// How many entries and groups there are. The drag ends if one comes or goes.
+    count: (usize, usize),
     /// Where it was last held. egui forgets this outside of the window.
     at: egui::Pos2,
+    /// Where it was taken. The way to the side leads into groups and out.
+    from: f32,
 }
 
 /// What to do after a row was drawn.
 enum Chosen {
     Remove,
     Step(QuickAction),
+    Order(Order),
 }
 
 impl Drop for Quick {
@@ -705,7 +720,7 @@ impl Quick {
         let (list, problem) = QuickList::open(game);
         let mut quick = Self::default();
         // Saved values are what the user came for.
-        quick.open = !list.entries.is_empty();
+        quick.open = !list.is_empty();
         quick.list = list;
         quick.engine = Some(game.engine);
         quick.title = title;
@@ -858,25 +873,21 @@ impl Quick {
         }
         #[cfg(not(target_os = "android"))]
         self.keys.reset();
-        self.list.entries.remove(index)
+        self.list.remove(index)
     }
 
-    /// Moves an entry in front of the one that is at `gap` now, and saves the
-    /// new order right away.
-    fn reorder(&mut self, index: usize, gap: usize) {
-        let to = gap - usize::from(gap > index);
-        if to == index {
+    /// Moves something into a group or to the top, in front of `before` or to the
+    /// end, and saves the new order right away.
+    fn place(&mut self, node: Node, parent: Option<u32>, before: Option<Node>) {
+        let Some(places) = self.list.put(node, parent, before) else {
             return;
-        }
-        let entry = self.list.entries.remove(index);
-        self.list.entries.insert(to, entry);
-        self.drawer = self.drawer.map(|open| {
-            if open == index {
-                return to;
-            }
-            let open = open - usize::from(open > index);
-            open + usize::from(open >= to)
-        });
+        };
+        let now = |old: usize| places.iter().position(|place| *place == old);
+        self.drawer = self.drawer.and_then(now);
+        self.reveal = match node {
+            Node::Entry(old) => now(old).map(Node::Entry),
+            group => Some(group),
+        };
         #[cfg(not(target_os = "android"))]
         self.keys.reset();
         self.unsaved.mark();
@@ -899,6 +910,18 @@ impl Quick {
             _ => (),
         }
         entry
+    }
+
+    /// Takes an entry out of the list for good. `far` is for the memory of an
+    /// Unreal game.
+    fn discard(&mut self, index: usize, near: &mut Held, far: &mut Held) {
+        let apart = is_apart(self.engine, &self.list.entries[index]);
+        let held = if apart { far } else { near };
+        let entry = self.remove(index, held);
+        // Without its row, this lock would be hard to find again.
+        if matches!(entry.key, LockKey::Unity(..)) {
+            held.locks.remove(&entry.key);
+        }
     }
 
     fn push(&mut self, entry: QuickEntry) {
@@ -1109,6 +1132,35 @@ impl Quick {
             .map(String::as_str)
     }
 
+    /// Values of the demo in groups, one of them closed.
+    #[cfg(test)]
+    pub(super) fn sort_sample(&mut self, state: &mut GameState) {
+        self.push(QuickEntry::new(LockKey::Gold));
+        for (group, parent, ids) in [
+            ("Player Stats", None, &[2, 3][..]),
+            ("Skills", Some(0), &[1]),
+            ("Inventory", None, &[6, 7]),
+            ("Story", None, &[]),
+        ] {
+            let id = self.list.add_group(group);
+            let parent: Option<usize> = parent;
+            let parent = parent.map(|index| self.list.groups[index].id);
+            self.place(Node::Group(id), parent, None);
+            for value in ids {
+                self.push(QuickEntry::new(LockKey::Variable(*value)));
+                let last = self.list.entries.len() - 1;
+                self.place(Node::Entry(last), Some(id), None);
+            }
+            self.list.group_mut(id).unwrap().collapsed = group == "Inventory";
+        }
+        for id in [2, 6] {
+            let now = state.current(&LockKey::Variable(id)).unwrap();
+            state.held.locks.insert(now.key(), now);
+        }
+        self.reveal = None;
+        self.open = true;
+    }
+
     #[cfg(test)]
     pub(super) fn name_first(&mut self, label: &str) {
         self.list.entries[0].label = label.into();
@@ -1208,7 +1260,7 @@ impl Quick {
             widgets::banner(ui, &self.note);
         }
         state.names = self.names();
-        if self.list.entries.is_empty() {
+        if self.list.is_empty() {
             ui.weak("Choose ☆ next to any value to pin it here, or add one above. The list is saved for this game.");
             return;
         }
@@ -1220,13 +1272,24 @@ impl Quick {
             _ => "Saved for this game, including names and locks.",
         });
         if live.or(ram.live()).is_some() {
+            // Values in a collapsed group are not shown, and stay as they are.
             let entries = &self.list.entries;
-            let chosen = self
-                .bulk
-                .show(ui, &format!("{} values", entries.len()), entries.len());
+            let shown = self.list.visible().into_iter();
+            let shown: Vec<_> = shown
+                .filter_map(|line| match line.node {
+                    Node::Entry(index) => entries.get(index),
+                    Node::Group(_) => None,
+                })
+                .collect();
+            let label = if shown.len() < entries.len() {
+                format!("{} of {} values shown", shown.len(), entries.len())
+            } else {
+                format!("{} values", entries.len())
+            };
+            let chosen = self.bulk.show(ui, &label, shown.len());
             if let Some(action) = chosen {
                 let rows = |state: &GameState, far: bool| -> Vec<_> {
-                    let entries = entries.iter().filter(|e| apart(e) == far);
+                    let entries = shown.iter().filter(|e| apart(e) == far);
                     entries.filter_map(|e| state.current(&e.key)).collect()
                 };
                 let (near, far) = (rows(state, false), rows(&memory, true));
@@ -1240,78 +1303,128 @@ impl Quick {
             }
         }
         let mut chosen = None;
-        self.rows(ui, |quick, ui, index, stacked, lifted| {
-            let (live, state) = if apart(&quick.list.entries[index]) {
-                (ram.live().or(live), &mut *memory)
-            } else {
-                (live, &mut *state)
+        self.rows(ui, |quick, ui, node, look| {
+            let action = match node {
+                Node::Entry(index) => {
+                    let (live, state) = if apart(&quick.list.entries[index]) {
+                        (ram.live().or(live), &mut *memory)
+                    } else {
+                        (live, &mut *state)
+                    };
+                    quick.row(ui, index, look, live, state, translator, message)
+                }
+                Node::Group(id) => {
+                    let locked = |entry: &QuickEntry| {
+                        let (live, held) = if apart(entry) {
+                            (ram.live(), &memory.held)
+                        } else {
+                            (live, &state.held)
+                        };
+                        held.locks.contains_key(&entry.key)
+                            || live.is_none() && entry.lock.is_some()
+                    };
+                    quick.header(ui, id, look, locked).map(Chosen::Order)
+                }
             };
-            if let Some(action) =
-                quick.row(ui, index, stacked, lifted, live, state, translator, message)
-            {
-                chosen = Some((index, action));
+            if let Some(action) = action {
+                chosen = Some((node, action));
             }
         });
-        let Some((index, action)) = chosen else {
-            return;
+        let (index, action) = match chosen {
+            Some((Node::Entry(index), Chosen::Step(action))) => (index, action),
+            Some((Node::Entry(index), Chosen::Remove)) => {
+                return self.discard(index, &mut state.held, &mut memory.held);
+            }
+            Some((_, Chosen::Order(Order::Delete(id)))) => {
+                let inside = self.list.inside(id);
+                for node in inside.iter().rev() {
+                    if let Node::Entry(index) = node {
+                        self.discard(*index, &mut state.held, &mut memory.held);
+                    }
+                }
+                let gone = |id: u32| inside.contains(&Node::Group(id));
+                self.list.groups.retain(|g| g.id != id && !gone(g.id));
+                return self.unsaved.mark();
+            }
+            Some((_, Chosen::Order(order))) => return self.obey(order),
+            _ => return,
         };
         let (live, state) = if apart(&self.list.entries[index]) {
             (ram.live(), &mut *memory)
         } else {
             (live, state)
         };
-        match action {
-            Chosen::Step(action) => {
-                let done = self.act(index, action, live, state, translator);
-                *message = done.err().unwrap_or_default();
-            }
-            Chosen::Remove => {
-                let entry = self.remove(index, &mut state.held);
-                // Without its row, this lock would be hard to find again.
-                if matches!(entry.key, LockKey::Unity(..)) {
-                    state.held.locks.remove(&entry.key);
-                }
-            }
-        }
+        let done = self.act(index, action, live, state, translator);
+        *message = done.err().unwrap_or_default();
     }
 
-    /// The list, whose entries can be dragged to another place. `row` draws one
-    /// of them. While it is dragged, it is drawn above the others.
-    fn rows(&mut self, ui: &mut Ui, mut row: impl FnMut(&mut Self, &mut Ui, usize, bool, bool)) {
+    /// The list, whose rows can be dragged to another place. `row` draws one of
+    /// them. While it is dragged, it is drawn above the others.
+    fn rows(&mut self, ui: &mut Ui, mut row: impl FnMut(&mut Self, &mut Ui, Node, Look)) {
         let stacked = ui.available_width() < 820.;
         let height = if stacked { 68. } else { 34. };
-        let count = self.list.entries.len();
+        let step = if stacked { 12. } else { 22. };
         let (pressed, pointer) = ui.input(|i| {
             let pointer = &i.pointer;
             (pointer.any_pressed(), pointer.interact_pos())
         });
-        let mut lifted = egui::DragAndDrop::payload::<Lifted>(ui.ctx());
-        lifted.take_if(|l| l.entries != count);
+        let count = (self.list.entries.len(), self.list.groups.len());
+        let lines = self.list.visible();
+        let mut lifted = egui::DragAndDrop::payload::<Lifted>(ui.ctx()).map(|lifted| *lifted);
+        lifted.take_if(|l| l.count != count);
         if lifted.is_some() && pressed {
             // The system took the finger away without letting go. This is a new
             // touch somewhere else.
             egui::DragAndDrop::clear_payload(ui.ctx());
             lifted = None;
         }
-        let pointer = pointer.or(lifted.as_ref().map(|l| l.at));
-        let lifted = lifted.map(|l| l.index);
-        let (open, drawer) = (self.drawer, self.drawer_height);
+        // The lifted row, and what a group takes along.
+        let own = lifted.and_then(|l| lines.iter().position(|line| line.node == l.node));
+        let own = own.map_or(0..0, |own| {
+            let inside = lines[own + 1..].iter();
+            let inside = inside.take_while(|line| line.depth > lines[own].depth);
+            own..own + 1 + inside.count()
+        });
+        let pointer = pointer.or(lifted.map(|l| l.at));
+        let (open, drawer) = (self.drawer.map(Node::Entry), self.drawer_height);
+        let tall = |node: Node| match node {
+            Node::Group(_) => HEADER,
+            _ if open == Some(node) => height + drawer,
+            Node::Entry(_) => height,
+        };
         widgets::list(ui, "quick").show_viewport(ui, |ui, _| {
             let gap = ui.spacing().item_spacing.y;
             let area = ui.max_rect();
-            let top = |index: usize| {
-                let above = open.is_some_and(|open| open < index);
-                area.top() + index as f32 * (height + gap) + if above { drawer } else { 0. }
+            // Where every row starts, and where the next one would.
+            let mut tops = vec![area.top()];
+            for line in &lines {
+                tops.push(tops[tops.len() - 1] + tall(line.node) + gap);
+            }
+            ui.set_height(tops[lines.len()] - gap - area.top());
+            let place = |index: usize| {
+                let line = &lines[index];
+                let left = area.left() + line.depth as f32 * step;
+                let size = egui::vec2(area.right() - left, tall(line.node));
+                egui::Rect::from_min_size(egui::pos2(left, tops[index]), size)
             };
-            ui.set_height(top(count) - gap - area.top());
+            if let Some(index) = self.revealed(&lines) {
+                ui.scroll_to_rect(place(index), None);
+            }
             let seen = ui.clip_rect();
-            for index in 0..count {
-                let extra = if open == Some(index) { drawer } else { 0. };
-                let size = egui::vec2(area.width(), height + extra);
-                let place = egui::Rect::from_min_size(egui::pos2(area.left(), top(index)), size);
-                let builder = egui::UiBuilder::new().id_salt(index).max_rect(place);
-                if lifted == Some(index) {
-                    let slot = place.with_max_y(place.top() + height);
+            for (number, line) in lines.iter().enumerate() {
+                let place = place(number);
+                let builder = egui::UiBuilder::new().id_salt(line.node).max_rect(place);
+                let look = Look {
+                    number,
+                    indent: place.left() - area.left(),
+                    stacked,
+                    lifted: !own.is_empty() && own.start == number,
+                };
+                if look.lifted {
+                    let slot = match line.node {
+                        Node::Entry(_) => place.with_max_y(place.top() + height),
+                        Node::Group(_) => place,
+                    };
                     let line = egui::Stroke::new(1_f32, theme::tint(theme::CYAN, 70));
                     ui.painter().rect_stroke(
                         slot,
@@ -1329,51 +1442,108 @@ impl Quick {
                             .corner_radius(theme::RADIUS)
                             .shadow(ui.visuals().popup_shadow);
                         ui.painter().add(card.paint(slot.expand(2.)));
-                        row(self, ui, index, stacked, true);
+                        row(self, ui, lines[number].node, look);
                     });
                     let up = pointer.map_or(0., |pointer| pointer.y - slot.center().y);
                     let moved = egui::emath::TSTransform::from_translation(egui::vec2(0., up));
                     ui.ctx().transform_layer_shapes(layer, moved);
                 } else if place.intersects(seen) {
-                    ui.scope_builder(builder, |ui| row(self, ui, index, stacked, false));
+                    for level in 0..line.depth {
+                        // Shows how far the group goes.
+                        let x = area.left() + level as f32 * step + step / 2. - 3.;
+                        let stroke = egui::Stroke::new(1_f32, theme::tint(theme::CYAN, 60));
+                        let y = place.top() - gap..=place.bottom();
+                        ui.painter().vline(x, y, stroke);
+                    }
+                    ui.scope_builder(builder, |ui| {
+                        if own.contains(&number) {
+                            ui.multiply_opacity(0.4);
+                        }
+                        row(self, ui, line.node, look);
+                    });
+                } else {
+                    // The widgets keep their numbers while the list scrolls.
+                    ui.skip_ahead_auto_ids(1);
                 }
             }
-            if let (Some(index), Some(pointer)) = (lifted, pointer) {
-                let before = |index: &usize| top(*index) + height / 2. < pointer.y;
-                self.drag(ui, index, (0..count).filter(before).count(), pointer, &top);
+            if let (Some(lifted), Some(at), false) = (lifted, pointer, own.is_empty()) {
+                let goal = self.goal(&lines, &tops, height, own, at, lifted.from);
+                self.drag(ui, Lifted { at, ..lifted }, goal, &lines, &tops, step);
             }
         });
     }
 
-    /// Shows where a dragged entry would go, and puts it there.
+    /// The row to scroll to, or that of the collapsed group it is in.
+    fn revealed(&mut self, lines: &[Line]) -> Option<usize> {
+        let mut node = self.reveal.take()?;
+        loop {
+            if let Some(index) = lines.iter().position(|line| line.node == node) {
+                return Some(index);
+            }
+            node = Node::Group(self.list.parent(node)?);
+        }
+    }
+
+    /// Shows where a dragged row would go, and puts it there.
     fn drag(
         &mut self,
         ui: &Ui,
-        index: usize,
-        gap: usize,
-        pointer: egui::Pos2,
-        top: &impl Fn(usize) -> f32,
+        lifted: Lifted,
+        goal: Goal,
+        lines: &[Line],
+        tops: &[f32],
+        step: f32,
     ) {
         if ui.input(|i| i.pointer.any_released()) {
             egui::DragAndDrop::clear_payload(ui.ctx());
-            self.reorder(index, gap);
+            match goal {
+                Goal::Into { id, .. } => self.place(lifted.node, Some(id), None),
+                Goal::Gap { row, parent, .. } => {
+                    let before = lines.get(row).map(|line| line.node);
+                    self.place(lifted.node, parent, before);
+                }
+                Goal::Stay | Goal::Refused { .. } => (),
+            }
             return;
         }
-        self.lift(ui, index, pointer);
+        egui::DragAndDrop::set_payload(ui.ctx(), lifted);
         let seen = ui.clip_rect();
-        if gap != index && gap != index + 1 {
-            let y = top(gap) - ui.spacing().item_spacing.y / 2.;
-            let y = y.clamp(seen.top() + 2., seen.bottom() - 2.);
-            let across = ui.max_rect().x_range();
-            // Above the lifted row, which is at the same place.
-            let layer = egui::LayerId::new(egui::Order::Debug, "drop value".into());
-            let painter = ui.ctx().layer_painter(layer);
-            painter.hline(across, y, egui::Stroke::new(3_f32, theme::CYAN));
-            painter.circle_filled(egui::pos2(across.min + 3., y), 5., theme::CYAN);
+        let area = ui.max_rect();
+        // Above the lifted row, which is at the same place.
+        let layer = egui::LayerId::new(egui::Order::Debug, "drop value".into());
+        let painter = ui.ctx().layer_painter(layer);
+        match goal {
+            Goal::Stay => (),
+            Goal::Into { row, .. } | Goal::Refused { row } => {
+                let left = area.left() + lines[row].depth as f32 * step;
+                let size = egui::vec2(area.right() - left, HEADER);
+                let header = egui::Rect::from_min_size(egui::pos2(left, tops[row]), size);
+                let color = if matches!(goal, Goal::Refused { .. }) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                    theme::ROSE
+                } else {
+                    theme::CYAN
+                };
+                painter.with_clip_rect(seen).rect(
+                    header.expand2(egui::vec2(3., 1.)),
+                    theme::RADIUS - 2,
+                    theme::tint(color, 50),
+                    egui::Stroke::new(3_f32, color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            Goal::Gap { row, depth, .. } => {
+                let y = tops[row] - ui.spacing().item_spacing.y / 2.;
+                let y = y.clamp(seen.top() + 2., seen.bottom() - 2.);
+                let across = area.left() + depth as f32 * step..=area.right();
+                let left = *across.start();
+                painter.hline(across, y, egui::Stroke::new(3_f32, theme::CYAN));
+                painter.circle_filled(egui::pos2(left + 3., y), 5., theme::CYAN);
+            }
         }
         // Near an edge, the list moves on.
         let past =
-            (pointer.y - seen.bottom() + 34.).max(0.) - (seen.top() + 34. - pointer.y).max(0.);
+            (lifted.at.y - seen.bottom() + 34.).max(0.) - (seen.top() + 34. - lifted.at.y).max(0.);
         if past != 0. {
             let time = ui.input(|i| i.stable_dt).min(0.1);
             let delta = egui::vec2(0., -past.clamp(-60., 60.) * 12. * time);
@@ -1382,19 +1552,21 @@ impl Quick {
         ui.ctx().request_repaint();
     }
 
-    fn lift(&self, ui: &Ui, index: usize, at: egui::Pos2) {
-        let entries = self.list.entries.len();
-        egui::DragAndDrop::set_payload(ui.ctx(), Lifted { index, entries, at });
-    }
-
     /// The handle on the left. It takes no part in the way of the controller
     /// from one button to the next.
-    fn handle(&self, ui: &mut Ui, index: usize, lifted: bool) {
+    fn handle(&self, ui: &mut Ui, node: Node, lifted: bool) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(22., 30.), egui::Sense::empty());
-        let id = egui::Id::new(("quick handle", index));
+        let id = egui::Id::new(("quick handle", node));
         let grip = ui.interact(rect.expand2(egui::vec2(3., 1.)), id, egui::Sense::DRAG);
         if grip.drag_started() {
-            self.lift(ui, index, rect.center());
+            let from = grip.interact_pointer_pos().unwrap_or(rect.center());
+            let lifted = Lifted {
+                node,
+                count: (self.list.entries.len(), self.list.groups.len()),
+                at: rect.center(),
+                from: from.x,
+            };
+            egui::DragAndDrop::set_payload(ui.ctx(), lifted);
             ui.ctx().request_repaint();
         }
         let color = if lifted || grip.hovered() {
@@ -1410,34 +1582,38 @@ impl Quick {
         }
         if !lifted {
             grip.on_hover_cursor(egui::CursorIcon::Grab)
-                .on_hover_text("Drag to change the order");
+                .on_hover_text("Drag to change the order, or onto a group");
         }
     }
 
-    /// Returns what was chosen in the row. `lifted` is while it is dragged.
+    /// Returns what was chosen in the row.
     #[allow(clippy::too_many_arguments)]
     fn row(
         &mut self,
         ui: &mut Ui,
         index: usize,
-        stacked: bool,
-        lifted: bool,
+        look: Look,
         live: Option<&Session>,
         state: &mut GameState,
         translator: &Translator,
         message: &mut String,
     ) -> Option<Chosen> {
         let engine = self.engine;
+        let Look {
+            stacked, lifted, ..
+        } = look;
         let key = self.list.entries[index].key.clone();
         let now = live.and_then(|_| state.current(&key));
         let held = state.held.locks.get(&key).cloned();
         let locked = held.is_some() || live.is_none() && self.list.entries[index].lock.is_some();
-        theme::row(ui, index, locked, if stacked { 66. } else { 32. });
+        let height = if stacked { 66. } else { 32. };
+        theme::row(ui, look.number, locked, height);
+        let mut background = groups::background(ui, Node::Entry(index), height);
         let mut chosen = None;
         let mut unbind = false;
         ui.horizontal(|ui| {
             ui.set_height(32.);
-            self.handle(ui, index, lifted);
+            self.handle(ui, Node::Entry(index), lifted);
             let (editor, entry) = (&mut self.editor, &mut self.list.entries[index]);
             // A lock can wait for its value, but only a value can be locked.
             match (&now, held) {
@@ -1489,10 +1665,11 @@ impl Quick {
                 // Values in memory have the button Unbind, too.
                 let unbind = if entry.in_memory() { 72. } else { 0. };
                 // The handle and the button of the drawer are only in this tab.
-                let editor = editor_width(ui.max_rect().width() - 74.);
+                let editor = editor_width(ui.max_rect().width() + look.indent - 74.);
                 ui.available_width() - editor - unbind
             };
-            name_label(ui, width.max(60.), &name);
+            // Its text can be selected, so it takes the clicks itself.
+            background |= name_label(ui, width.max(60.), &name);
             if !stacked {
                 unbind = value(
                     ui,
@@ -1527,13 +1704,15 @@ impl Quick {
         }
         if self.drawer == Some(index) && !lifted {
             let drawer = ui.scope(|ui| self.drawer(ui, index, now.as_ref()));
-            chosen = chosen.or(drawer.inner.map(Chosen::Step));
+            chosen = chosen.or(drawer.inner);
             let height = drawer.response.rect.height() + ui.spacing().item_spacing.y;
             if (height - self.drawer_height).abs() > 0.5 {
                 self.drawer_height = height;
                 ui.ctx().request_repaint();
             }
         }
+        let order = self.context(&background, Node::Entry(index));
+        chosen = chosen.or(order.map(Chosen::Order));
         if unbind {
             let entry = &mut self.list.entries[index];
             match &key {
@@ -1602,13 +1781,20 @@ impl Quick {
             );
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             add = ui.button("Add").clicked() || enter && fields.iter().any(|f| f.lost_focus());
+            let group = ui.button("New Group").on_hover_text(
+                "Add a header to sort values under. It takes the name typed beside it, if there is one.",
+            );
+            if group.clicked() {
+                let name = std::mem::take(&mut self.form.label);
+                self.add_group(name.trim());
+            }
             ui.separator();
             self.share
-                .buttons(ui, engine, &self.title, &self.list.entries);
+                .buttons(ui, engine, &self.title, &self.list);
         });
         if let Some(result) = self.share.take(ui, engine) {
             self.note = match result {
-                Ok(entries) => self.merge(engine, entries, held, far, connected),
+                Ok(list) => self.merge(engine, &list, held, far, connected),
                 Err(note) => note,
             };
         }
@@ -1666,13 +1852,38 @@ impl Quick {
     fn merge(
         &mut self,
         engine: EngineKind,
-        entries: Vec<QuickEntry>,
+        list: &QuickList,
         held: &mut Held,
         mut far: Option<&mut Held>,
         connected: bool,
     ) -> String {
+        let empty = self.list.is_empty();
+        let mut new = Vec::new();
+        // The groups of the file and what they are here.
+        let mut groups = HashMap::new();
         let (mut added, mut known, mut unusable) = (0, 0, 0);
-        for mut entry in entries {
+        for line in list.lines() {
+            let mut entry = match line.node {
+                Node::Entry(index) => list.entries[index].clone(),
+                Node::Group(id) => {
+                    let Some(group) = list.group(id) else {
+                        continue;
+                    };
+                    let parent = group.parent.and_then(|id| groups.get(&id).copied());
+                    // The same one, if this list was exported here.
+                    let own = self.list.group(id).filter(|own| own.name == group.name);
+                    let own = own.map(|own| own.id).filter(|id| !new.contains(id));
+                    let own = own.unwrap_or_else(|| {
+                        let own = self.list.add_group(&group.name);
+                        new.push(own);
+                        let copy = self.list.group_mut(own).unwrap();
+                        (copy.parent, copy.collapsed) = (parent, group.collapsed);
+                        own
+                    });
+                    groups.insert(id, own);
+                    continue;
+                }
+            };
             if !fits(engine, &entry) {
                 unusable += 1;
                 continue;
@@ -1698,9 +1909,20 @@ impl Quick {
                     held.locks.insert(lock.key(), lock.clone());
                 }
             }
+            entry.group = entry.group.and_then(|id| groups.get(&id).copied());
             self.push(entry);
             added += 1;
         }
+        let places = self.list.mend();
+        let now = |old: usize| places.iter().position(|place| *place == old);
+        self.drawer = self.drawer.and_then(now);
+        // Its values can all be here already, in other places.
+        for id in new.into_iter().rev().filter(|_| !empty) {
+            if self.list.inside(id).is_empty() {
+                self.list.dissolve(id);
+            }
+        }
+        self.unsaved.mark();
         let mut note = format!("Imported {added} values.");
         if known > 0 {
             note += &format!(" {known} were already in the list.");
@@ -1825,18 +2047,19 @@ fn value(
 }
 
 /// A name that takes a fixed width, so that the values line up.
-pub(super) fn name_label(ui: &mut Ui, width: f32, name: &str) {
-    column(ui, width, name.into());
+pub(super) fn name_label(ui: &mut Ui, width: f32, name: &str) -> egui::Response {
+    column(ui, width, name.into())
 }
 
-fn column(ui: &mut Ui, width: f32, text: RichText) {
+fn column(ui: &mut Ui, width: f32, text: RichText) -> egui::Response {
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     ui.allocate_ui_with_layout(egui::vec2(width, 24.), layout, |ui| {
         ui.set_width(width);
         let name = text.text().to_owned();
         ui.add(egui::Label::new(text).truncate())
-            .on_hover_text(name);
-    });
+            .on_hover_text(name)
+    })
+    .inner
 }
 
 fn wolf_name(entry: &QuickEntry) -> String {

@@ -7,9 +7,8 @@ use super::{
     widgets::{self, chip},
 };
 use crate::{
-    config::{export_list, import_list},
+    config::{QuickList, export_list, import_list},
     detector::EngineKind,
-    state::QuickEntry,
 };
 use eframe::egui::{self, RichText, Ui};
 use std::{
@@ -17,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-type Imported = Result<Vec<QuickEntry>, String>;
+type Imported = Result<QuickList, String>;
 
 #[derive(Default)]
 pub(super) struct Share {
@@ -100,15 +99,15 @@ impl Share {
         ui: &mut Ui,
         engine: EngineKind,
         title: &str,
-        entries: &[QuickEntry],
+        list: &QuickList,
     ) {
         if ui
-            .add_enabled(!entries.is_empty(), egui::Button::new("Export Quick List"))
+            .add_enabled(!list.is_empty(), egui::Button::new("Export Quick List"))
             .on_hover_text("Save this list as a .json file, to keep or to share")
             .clicked()
         {
             let saved = folder().and_then(|dir| {
-                let text = export_list(engine, title, entries).map_err(|e| e.to_string())?;
+                let text = export_list(engine, title, list).map_err(|e| e.to_string())?;
                 write(&dir, title, &text).map_err(|e| e.to_string())
             });
             self.result = Some(Err(match saved {
@@ -128,7 +127,7 @@ impl Share {
         }
     }
 
-    /// Shows the files to choose from. Returns imported entries, or a message.
+    /// Shows the files to choose from. Returns an imported list, or a message.
     pub(super) fn take(&mut self, ui: &mut Ui, engine: EngineKind) -> Option<Imported> {
         if let Some(files) = &self.files {
             let mut chosen = None;

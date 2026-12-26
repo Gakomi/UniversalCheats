@@ -14,6 +14,7 @@ use crate::{
 };
 use egui::{Event, Pos2, Rect};
 use serde_json::json;
+mod groups;
 
 const MV: EngineKind = EngineKind::RpgMaker(Engine::MV);
 
@@ -80,9 +81,10 @@ fn grip(texts: &[(String, Rect)], id: u32) -> Pos2 {
     let row = row.unwrap_or_else(|| panic!("no {name} in {texts:?}")).1;
     let star = stars.map(|(_, place)| place.center());
     let star = star.min_by_key(|star| (star.y - row.center().y).abs() as i32);
-    let lock = texts.iter().filter(|(text, _)| text == "🔒");
-    let left = lock.map(|(_, place)| place.left()).fold(f32::MAX, f32::min);
-    egui::pos2(left - 24., star.unwrap().y)
+    let y = star.unwrap().y;
+    let mut locks = texts.iter().filter(|(text, _)| text == "🔒");
+    let lock = locks.find(|(_, place)| (place.center().y - y).abs() < 6.);
+    egui::pos2(lock.unwrap().1.left() - 24., y)
 }
 
 fn click(ctx: &egui::Context, trainer: &mut Trainer, title: &str) -> Vec<(String, Rect)> {
@@ -241,7 +243,8 @@ fn the_drawer_follows_its_value() {
             for open in 0..ids.len() {
                 quick.list.entries = ids.map(|id| QuickEntry::new(LockKey::Variable(id))).into();
                 quick.drawer = Some(open);
-                quick.reorder(index, gap);
+                let before = (gap < ids.len()).then_some(Node::Entry(gap));
+                quick.place(Node::Entry(index), None, before);
                 assert_eq!(order(&quick.list)[quick.drawer.unwrap()], ids[open]);
                 let moved = quick.list.entries.len();
                 assert_eq!(moved, ids.len());

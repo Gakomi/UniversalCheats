@@ -1044,6 +1044,9 @@ fn screens() -> Vec<Screen> {
                 "Press Key…",
             ],
         ),
+        ("quick-groups", mv, Scripts::Unavailable, &[]),
+        ("quick-groups-menu", mv, Scripts::Unavailable, &["…"]),
+        ("quick-groups-drawer", mv, Scripts::Unavailable, &["⌨"]),
         (
             "pointers",
             EngineKind::GenericMemory,
@@ -1063,6 +1066,11 @@ fn prepare(name: &str, trainer: &mut Trainer) {
         trainer.game = None;
         trainer.phone_tab = true;
         trainer.phones = phone::Phones::test(name);
+    }
+    if name.starts_with("quick-groups") {
+        trainer
+            .quick
+            .sort_sample(&mut trainer.state.lock().unwrap());
     }
     if name == "pointers" {
         trainer.wolf.tools.pointers = tools::Pointers::filled();

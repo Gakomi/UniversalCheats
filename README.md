@@ -384,7 +384,7 @@ The steps, comparisons and options are those of [Unity and Unreal](#unity-and-un
 
 ## ★ Quick tab
 
-The first tab of every game holds the values you use most. Choose **☆** beside any value in another tab to pin it. In the Quick tab you can edit it, lock it, give it a name of your own, [move it](#change-the-order), give it [hotkeys](#hotkeys-and-step), or remove it with **★**.
+The first tab of every game holds the values you use most. Choose **☆** beside any value in another tab to pin it. In the Quick tab you can edit it, lock it, give it a name of your own, [move it](#change-the-order), sort it into a [group](#groups), give it [hotkeys](#hotkeys-and-step), or remove it with **★**.
 
 To pin a value without searching for it, use **Add**:
 
@@ -397,7 +397,7 @@ To pin a value without searching for it, use **Add**:
 | Godot | `Node.variable`, such as `Global.gold` or `Player.stats["vit"]` |
 | Generic / Memory Trainer and WOLF RPG Editor | A name and a type. Choose **Bind…** beside a search result to connect it, or pin a result with **☆**. For Process RAM in Unreal games, use **☆** |
 
-The list is saved for each game with its order, names, locks, hotkeys and steps in `~/.config/UniversalCheats/quick_lists/` (`%APPDATA%\UniversalCheats\quick_lists\` on Windows). At the next launch the tab opens by itself, and **locked values are held again as soon as they exist in the game**. This also applies to a new game, so remove locks you no longer want.
+The list is saved for each game with its order, groups, names, locks, hotkeys and steps in `~/.config/UniversalCheats/quick_lists/` (`%APPDATA%\UniversalCheats\quick_lists\` on Windows). At the next launch the tab opens by itself, and **locked values are held again as soon as they exist in the game**. This also applies to a new game, so remove locks you no longer want.
 
 - Unity, Unreal and Godot values are found again by their path, also after a scene change. Values whose object does not exist yet show **Not in the game right now**. If several objects have the same path, add ` [2]` for the second one, and so on. Their order can differ between sessions.
 - After a game update, a renamed value is no longer found. Remove it and pin the new one.
@@ -408,9 +408,31 @@ The list is saved for each game with its order, names, locks, hotkeys and steps 
 
 Drag the handle **⋮⋮** on the left of a value up or down with the mouse, a trackpad or a finger. A line shows where the value will go, and the list scrolls when you reach its edge. Let go to drop it there; the new order is saved right away. Press Escape before letting go to leave everything as it was.
 
+Without a mouse, use **Move Up** and **Move Down** in the menu of the value: right-click it, hold a finger on it, or open its **⌨** drawer and choose the button beside **Group**.
+
+### Groups
+
+Groups are headers that you can name, such as "Player Stats" or "Inventory", with values below them. Choose **New Group** and type a name. If you typed a name beside **Add** before, the group gets that one.
+
+| To | Do this |
+| --- | --- |
+| Put a value into a group | Drag it by **⋮⋮** onto the header or between two of its values, or choose **Move to Group** in its menu |
+| Take it out again | Drag it to another place, or choose **Move Out of Group**. Below the last value of a group, move the pointer to the left to leave the group and to the right to stay in it |
+| Hide or show what is inside | Choose the arrow in the header |
+| Rename a group | Click its name, or choose **Rename** in its menu |
+| Move a group with everything inside | Drag its header, or use its menu |
+| Delete a group | Choose **Delete Group** in its menu, then **Keep What Is Inside**, or **Remove What Is Inside, Too** to take its values out of the Quick tab |
+
+The menu of a group is behind **…** in its header, or a right click. Everything works with the keyboard and a controller, too: go to the arrow, to **…** or to the **Group** button in the drawer.
+
+- **Hiding values only hides them.** Locks keep holding, hotkeys keep working, and **Keep Pinned Values Visible** still shows them. The header shows how many values are inside and how many of them are locked (**🔒 2**). There is no button that locks or releases a whole group.
+- A group can be in another group, up to four levels deep. A header with a red frame cannot take what you are dragging.
+- Two groups can have the same name.
+- The [bulk actions](#bulk-actions-and-quick-amounts) leave out hidden values, and tell how many are shown.
+
 ### Hotkeys and step
 
-Choose **⌨** beside a value to open its **Hotkeys & Step** drawer. The button is lit if the value has a hotkey; point at it to see which.
+Choose **⌨** beside a value to open its **Hotkeys, Step & Group** drawer. The button is lit if the value has a hotkey; point at it to see which.
 
 | Setting | What it does |
 | --- | --- |
@@ -449,7 +471,7 @@ A value in process memory has another address every time the game starts. When y
 
 ### Export and import a list
 
-**Export Quick List** saves the list as a `.json` file in `Downloads/UniversalCheats` (`Download/UniversalCheats` on Android). An existing file is never replaced. **Import Quick List** shows the files in that folder; outside Gaming Mode, desktop versions can also **Browse…** for one. The file includes the order, names, locks, hotkeys and steps. Imported values are added to your list, and a file for another engine is refused. Only import files you trust: they can contain locks, which change the game right away, and hotkeys, which are active at once.
+**Export Quick List** saves the list as a `.json` file in `Downloads/UniversalCheats` (`Download/UniversalCheats` on Android). An existing file is never replaced. **Import Quick List** shows the files in that folder; outside Gaming Mode, desktop versions can also **Browse…** for one. The file includes the order, groups, names, locks, hotkeys and steps. Imported values are added to your list, and a file for another engine is refused. Only import files you trust: they can contain locks, which change the game right away, and hotkeys, which are active at once.
 
 ## Pointer Scan
 
@@ -508,7 +530,7 @@ A script has no access to files, the shell, the network, `require` or bytecode, 
 
 ## Bulk actions and quick amounts
 
-**Search by Value**, **Variables**, **Store Variables** and **★ Quick** can change every value of the list at once. Filter the list first; only what it shows is changed.
+**Search by Value**, **Variables**, **Store Variables** and **★ Quick** can change every value of the list at once. Filter the list first; only what it shows is changed. In **★ Quick**, values in a closed [group](#groups) are left out.
 
 - **🔒 Lock All Shown** holds every value as it is now. **🔓 Unlock All Shown** releases them. **🔓 Unlock All** in the top bar releases every lock of the game.
 - Enter an amount and choose **Set All**, or **× Multiply** to multiply every number by it. Switches take `on` or `off`. Text is left alone.
@@ -575,7 +597,7 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
   - Toggle the overlay with **`PageUp`** on PC, or **`View/Select + A`** / **`L1 + R1 + View/Select`** on Steam Deck and XInput controllers. These are defaults; see [Custom overlay shortcuts](#custom-overlay-shortcuts).
   - On Android, a draggable bubble opens the trainer above the running game. See [Floating Overlay Bubble](#floating-overlay-bubble).
   - Navigate the UI with a controller (D-pad Up/Down to cycle controls, Left/Right to adjust values, A/Start to activate, B to cancel, Y for backspace, X for the built-in on-screen keyboard, triggers for Arrow Up/Down, bumpers to scroll).
-- **★ Quick tab:** Pin, name and lock favorite values in all seven modes, and drag them into your own order. Give each value its own keyboard or controller hotkeys to lock it and to increase or decrease it by a step you choose, without leaving the game. Pinned values are found again after a restart, also in process memory if there is a [lasting path](#lasting-paths). The list is saved for each game and can be exported and imported. See [★ Quick tab](#-quick-tab).
+- **★ Quick tab:** Pin, name and lock favorite values in all seven modes, and drag them into your own order. Sort them into named groups that fold away. Give each value its own keyboard or controller hotkeys to lock it and to increase or decrease it by a step you choose, without leaving the game. Pinned values are found again after a restart, also in process memory if there is a [lasting path](#lasting-paths). The list is saved for each game and can be exported and imported. See [★ Quick tab](#-quick-tab).
 - **Recent Games:** Relaunch one of your last 8 games with one click, at its preferred speed. See [Recent Games](#recent-games).
 - **Bulk actions:** Lock, set or multiply every value of a filtered list. See [Bulk actions](#bulk-actions-and-quick-amounts).
 - **Value Lock (`🔒`):** Hold editable values in place in all seven modes. See [Value Lock](#value-lock-).

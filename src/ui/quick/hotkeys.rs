@@ -1,11 +1,14 @@
 //! What the shortcuts of pinned values do, and the drawer to choose them.
 use super::{
     super::{submit, theme, widgets},
-    Quick, amounts, column, describe, is_number, lockable, text, with,
+    Chosen, Quick, amounts, column, describe,
+    groups::shown_name,
+    is_number, lockable, text, with,
 };
 use crate::{
     bridges::{Edit, Session},
     config::parse_step,
+    groups::Node,
     state::{ActorField, GameState, LockKey, QuickAction, QuickEntry, same_value, toggle_lock},
     translator::Translator,
 };
@@ -200,13 +203,13 @@ impl Quick {
         Ok(message)
     }
 
-    /// The step and the shortcuts of an entry. Returns a step to take.
+    /// The step, the shortcuts and the group of an entry. Returns what was chosen.
     pub(super) fn drawer(
         &mut self,
         ui: &mut Ui,
         index: usize,
         now: Option<&Edit>,
-    ) -> Option<QuickAction> {
+    ) -> Option<Chosen> {
         let mut chosen = None;
         egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
@@ -215,14 +218,15 @@ impl Quick {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if cfg!(target_os = "android") {
-                    ui.weak("Step (+ / −)");
+                    ui.weak("Step (+ / −) & Group");
                 } else {
-                    ui.weak("Hotkeys & Step (+ / − / 🔒)");
+                    ui.weak("Hotkeys, Step (+ / − / 🔒) & Group");
                 }
                 let entry = &mut self.list.entries[index];
                 if now.is_none_or(is_number) {
                     ui.horizontal_wrapped(|ui| {
-                        chosen = step_field(ui, entry, &mut self.step_text, &mut self.unsaved, now);
+                        let (draft, unsaved) = (&mut self.step_text, &mut self.unsaved);
+                        chosen = step_field(ui, entry, draft, unsaved, now).map(Chosen::Step);
                     });
                 } else {
                     ui.weak("Only numbers can be increased and decreased.");
@@ -231,6 +235,16 @@ impl Quick {
                 self.bindings(ui, index, now);
                 #[cfg(target_os = "android")]
                 ui.weak("Hotkeys need UniversalCheats on a computer. Those of an imported list are kept.");
+                ui.horizontal_wrapped(|ui| {
+                    title(ui, "Group");
+                    let node = Node::Entry(index);
+                    let group = self.list.parent(node).and_then(|id| self.list.group(id));
+                    let name = group.map_or("None", |group| shown_name(&group.name));
+                    // Only one drawer is open at a time.
+                    let own = egui::Id::new("quick drawer menu");
+                    let order = self.menu_button(ui, own, name, 190., node);
+                    chosen = chosen.take().or(order.map(Chosen::Order));
+                });
             });
         chosen
     }
