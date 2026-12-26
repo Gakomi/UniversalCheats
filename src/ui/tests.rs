@@ -98,6 +98,40 @@ fn deck_launcher_and_settings_fit() {
 }
 
 #[test]
+fn the_library_shows_the_games_that_were_searched() {
+    let ctx = egui::Context::default();
+    let mut trainer = Trainer::new(None);
+    trainer.install_style(&ctx);
+    trainer.scanning = None;
+    let hint = "Search by name or engine";
+    let frame = |trainer: &mut Trainer, click| {
+        let texts = deck_frame(&ctx, trainer, click);
+        let names = texts.iter().filter(|(text, _)| text.starts_with("Voyage"));
+        let names: Vec<_> = names.map(|(text, _)| text[..8].to_owned()).collect();
+        (texts, names)
+    };
+    // There is nothing to search yet.
+    let (texts, _) = frame(&mut trainer, None);
+    assert!(!texts.iter().any(|(text, _)| text == hint));
+
+    trainer.library = App::samples("Voyage");
+    let all = trainer.library.len();
+    let (texts, names) = frame(&mut trainer, None);
+    assert!(texts.iter().any(|(text, _)| text == hint) && names.len() == all);
+    trainer.library_search = "unreal".into();
+    let (texts, names) = frame(&mut trainer, None);
+    assert_eq!(names, ["Voyage 2"]);
+    // The cross shows them all again.
+    let cross = texts.iter().find(|(text, _)| text == "×").unwrap().1;
+    let (_, names) = frame(&mut trainer, Some(cross.center()));
+    assert!(trainer.library_search.is_empty() && names.len() == all);
+    trainer.library_search = "voyage 9".into();
+    let (texts, names) = frame(&mut trainer, None);
+    let none = |(text, _): &(String, _)| text.starts_with("No installed game");
+    assert!(names.is_empty() && texts.iter().any(none));
+}
+
+#[test]
 fn deck_game_panels_fit() {
     let long = "とても長い名前 A very long name that does not fit into one line ".repeat(4);
     let row = |group: &str, kind: &str, value: &str| UnityRow {

@@ -27,7 +27,7 @@ Download the file for your platform from [GitHub Releases](https://github.com/Ga
 
 Back up your saves first. Then use one of these:
 
-- **Installed Games:** Games from **Steam**, **Epic Games** (Windows) and **Heroic** (Linux and Steam Deck) appear by themselves. A badge shows the launcher, and each entry shows the engine. Click one to select it.
+- **Installed Games:** Games from **Steam**, **Epic Games** (Windows) and **Heroic** (Linux and Steam Deck) appear by themselves. A badge shows the launcher, and each entry shows the engine. Click one to select it. The search field above the list finds games by name or engine, such as `love`, `renpy` or `unity`.
 - **Recent Games:** Click a card to launch one of your last 8 games again, with the same settings.
 - **Select Game** or **Select Folder:** For any other game, choose its program (`.exe` or Linux executable) or its folder.
 - **Android:** Choose an installed app, or **Select .apk File…**. Windows games for GameNative or Winlator have their own tab.
@@ -140,6 +140,8 @@ UniversalCheats checks the game directory for anti-cheat markers including EasyA
 | **Heroic** | Linux, Steam Deck | `~/.config/heroic`, or `~/.var/app/com.heroicgameslauncher.hgl/config/heroic` for the Flatpak: games from Epic, GOG and Amazon, and games you added |
 
 If several launchers know the same folder, the game is listed once.
+
+**Search by name or engine** shows only the games that match. With several words, each has to match: `rpg maker roots` finds an RPG Maker game with "roots" in its name. Capital letters and signs do not matter, so `renpy` finds Ren'Py.
 
 **Epic Games on Windows:** **Launch & Connect** starts the game's program directly. Many games start this way, but one that needs its Epic login may close at once or open the launcher. Then turn on **Launch via Epic Games**, which starts it through the Epic Games Launcher.
 
@@ -518,7 +520,7 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
 
 ## Features
 
-- **Game library:** Lists installed games from Steam, Epic Games and Heroic with their engine. See [Steam, Epic Games and Heroic](#steam-epic-games-and-heroic).
+- **Game library:** Lists installed games from Steam, Epic Games and Heroic with their engine, and searches them by name or engine. See [Steam, Epic Games and Heroic](#steam-epic-games-and-heroic).
 - **Launch via Steam for Achievements:** For eligible offline RPG Maker, Ren'Py and Godot games, uses the Steam client or a `steam://rungameid/<appid>` URL. Keep Steam in offline mode during play.
 - **Direct Wine/Proton & native launch:** Standalone / non-Steam games (or Steam games with the checkbox unchecked) can be launched directly with runner selection and custom launch options (including `SPEEDHACK_SPEED=...` presets on SpeedHack-enabled Proton builds).
 - **Reversible temporary bridges:** Script-based modes restore original game files when the game exits or you disconnect. Generic and WOLF memory searches add no game files.

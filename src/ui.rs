@@ -133,6 +133,9 @@ pub struct Trainer {
     phone_tab: bool,
     #[cfg(not(target_os = "android"))]
     library: Vec<crate::launchers::App>,
+    /// Shows only these games of the library.
+    #[cfg(not(target_os = "android"))]
+    library_search: String,
     #[cfg(not(target_os = "android"))]
     scanning: Option<std::sync::mpsc::Receiver<Vec<crate::launchers::App>>>,
     #[cfg(not(target_os = "android"))]
@@ -222,6 +225,8 @@ impl Trainer {
             phone_tab: false,
             #[cfg(not(target_os = "android"))]
             library: Vec::new(),
+            #[cfg(not(target_os = "android"))]
+            library_search: String::new(),
             #[cfg(not(target_os = "android"))]
             scanning: wrapped
                 .as_ref()

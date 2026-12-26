@@ -471,11 +471,22 @@ impl Trainer {
                 }
             });
             if !self.library.is_empty() {
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 40.).min(320.);
+                    let search = &mut self.library_search;
+                    widgets::search(ui, search, "Search by name or engine", width);
+                });
                 egui::ScrollArea::vertical()
                     .id_salt("library")
                     .max_height(132.)
                     .show(ui, |ui| {
-                        for app in &self.library {
+                        let search = &self.library_search;
+                        let mut found =
+                            self.library.iter().filter(|a| a.matches(search)).peekable();
+                        if found.peek().is_none() {
+                            ui.weak("No installed game has this name or engine.");
+                        }
+                        for app in found {
                             let current = self.game.as_ref().is_some_and(|g| g.root == app.root);
                             let row = ui.push_id(&app.root, |ui| library_row(ui, app, current));
                             if row.inner {

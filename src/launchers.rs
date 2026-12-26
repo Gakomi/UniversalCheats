@@ -130,6 +130,19 @@ impl App {
         }
     }
 
+    /// Whether each word of the search is in the title or in the name of the
+    /// engine. Signs do not count, so that "renpy" finds Ren'Py.
+    pub fn matches(&self, search: &str) -> bool {
+        let plain = |text: &str| -> String {
+            let letters = text.chars().filter(|c| c.is_alphanumeric());
+            letters.flat_map(char::to_lowercase).collect()
+        };
+        // "Unreal 4/5" is also found as "Unreal Engine".
+        let places = [plain(&self.title), plain(self.engine.label()) + "engine"];
+        let mut words = search.split_whitespace().map(plain);
+        words.all(|word| places.iter().any(|place| place.contains(&word)))
+    }
+
     /// The title, and where the game is from if the badge does not tell.
     pub fn label(&self) -> String {
         match &self.source {
@@ -139,6 +152,30 @@ impl App {
             Source::Heroic(entry) => format!("{}  ·  {}", self.title, entry.store),
         }
     }
+}
+
+#[test]
+fn games_are_found_by_name_and_engine() {
+    use EngineKind::*;
+    let mut app = App::samples("Love & Sex: Second Base").remove(0);
+    let mut found = |engine, search: &str| {
+        app.engine = engine;
+        app.matches(search)
+    };
+    for search in [
+        "", "  ", "second", "SEX base", "love&sex", "renpy", "Ren'Py", "base ren",
+    ] {
+        assert!(found(RenPy, search), "{search}");
+    }
+    for search in ["unity", "second unity", "basement", "steam"] {
+        assert!(!found(RenPy, search), "{search}");
+    }
+    for engine in [Unreal, Unreal3] {
+        assert!(found(engine, "unreal engine") && !found(engine, "unity engine"));
+    }
+    assert!(found(Unreal, "4/5") && !found(Unreal3, "4/5"));
+    let maker = RpgMaker(detector::Engine::MZ);
+    assert!(found(maker, "rpgmaker") && found(maker, "rpg mz") && !found(maker, "mv"));
 }
 
 pub fn scan() -> Vec<App> {
