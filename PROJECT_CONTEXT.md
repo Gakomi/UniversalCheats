@@ -152,6 +152,10 @@ the memory search.
   there is one. A digit is two keys, so `hotkeys()`, `keysyms()` and the message
   hold lists. `rest_hotkey` gives a letter back while our own window has the
   focus, for its text fields. `hotkey` stays `Some` then, as `can_hide` needs it.
+- Escape closes an open overlay besides the toggle key, and is never part of the
+  settings or reserved. `Overlay::escape` reads it from the window before `poll`
+  adds the Escape of the B button, which must not close it. It acts on the
+  release, or a game would get the repeated press and open its menu.
 - `global-hotkey` 0.7 does not flush after it unregisters keys on X11, so they stay
   reserved until its next request. Use `give_back`. Test it on a desktop with
   `cargo test --locked --lib a_key_is_given_back -- --ignored`.

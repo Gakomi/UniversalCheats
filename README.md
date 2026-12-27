@@ -77,6 +77,7 @@ In **Unreal** games, choose what to search next to **First Scan**. Start with **
 ### Linux and Windows
 
 - Press **`PageUp`** to show or hide the overlay. To use **`Home`** or another key, open **Settings → Keyboard toggle**.
+- **`Esc`** always closes the overlay as well, whichever key you chose, and the game does not notice. It never opens it; your toggle key does that. While you record a hotkey, drag a value or have a menu open, the first `Esc` only cancels that.
 - On Linux the overlay opens above the game without taking the focus from it, also above a full screen game. The game stays visible and active, but gets no keys while the overlay is open. Clicks beside the overlay still reach the game.
 - **Keep Pinned Values Visible** shows the values of the [★ Quick tab](#-quick-tab) in a corner while the overlay is closed. The game keeps the keyboard and the mouse.
 - The **Opacity** slider in the top bar lets you see the game behind the overlay.

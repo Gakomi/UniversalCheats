@@ -310,6 +310,10 @@ pub struct Overlay {
     pub recorded: Option<Result<Press, &'static str>>,
     /// Whether keys go to our window.
     focused: bool,
+    /// Escape is held, and whether letting go of it closes the overlay.
+    escape: Option<bool>,
+    /// It was let go.
+    close: bool,
     keyboard: Option<Keyboard>,
     active: bool,
     manual: bool,
@@ -391,6 +395,8 @@ impl Overlay {
             for_value: false,
             recorded: None,
             focused: false,
+            escape: None,
+            close: false,
             keyboard: None,
             active: start_hidden,
             manual: start_hidden,
@@ -692,7 +698,40 @@ impl Overlay {
         }
     }
 
+    /// Escape closes the overlay, whichever shortcut toggles it. What can be
+    /// cancelled comes first. The game would get the rest of a key press, so this
+    /// waits for its end. The B button of a controller only sends Escape to egui.
+    fn escape(&mut self, ctx: &egui::Context, raw: &RawInput) {
+        if self.focused && !raw.focused {
+            // Another window gets the end.
+            self.escape = None;
+        }
+        let busy = self.capturing
+            || self.pads.capture.is_some()
+            || egui::Popup::is_any_open(ctx)
+            || egui::DragAndDrop::has_any_payload(ctx);
+        for event in &raw.events {
+            let Event::Key {
+                key: Key::Escape,
+                pressed,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            if *pressed {
+                // The system repeats a key that is held.
+                let closes = self.is_overlay() && !busy && modifiers.is_none();
+                self.escape.get_or_insert(closes);
+            } else {
+                self.close |= self.escape.take() == Some(true);
+            }
+        }
+    }
+
     pub fn input(&mut self, ctx: &egui::Context, raw: &mut RawInput) {
+        self.escape(ctx, raw);
         // Someone switched to the hidden window in the taskbar or with Alt+Tab.
         if cfg!(windows) && self.hidden && self.active && raw.focused && !self.focused {
             self.toggle = true;
@@ -995,6 +1034,7 @@ impl Overlay {
         self.hidden = !visible;
         self.cancel_capture();
         self.keyboard = None;
+        (self.escape, self.close) = (None, false);
         #[cfg(target_os = "linux")]
         {
             self.reopen = None;
@@ -1185,6 +1225,9 @@ impl Overlay {
                 self.visible(ctx, self.hidden);
             }
         }
+        if std::mem::take(&mut self.close) && self.active && !self.hidden && self.can_hide() {
+            self.visible(ctx, false);
+        }
         // A controller could still open it, but nobody expects a hidden window
         // without a game.
         if self.hidden && !self.manual && !(self.active && self.can_hide()) {
@@ -1257,7 +1300,11 @@ impl Overlay {
             return;
         }
         if self.can_hide() {
-            if ui.button("Resume Game / Hide Overlay").clicked() {
+            if ui
+                .button("Resume Game / Hide Overlay")
+                .on_hover_text("Esc does the same")
+                .clicked()
+            {
                 self.visible(ui.ctx(), false);
             }
             if self.can_watch() {
@@ -1637,6 +1684,73 @@ fn capture_rebinds_live_and_swallows_the_key() {
         });
     });
     assert!(!press(&mut overlay, Key::G).0);
+}
+
+#[test]
+fn escape_closes_the_overlay_once_it_is_let_go() {
+    let settings = SharedSettings::default();
+    let before = *settings.lock().unwrap();
+    let mut overlay = Overlay::new(false, settings.clone());
+    let ctx = egui::Context::default();
+    let send = |overlay: &mut Overlay, pressed: bool, modifiers, focused| {
+        let event = Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let mut raw = RawInput {
+            focused,
+            events: vec![event],
+            ..Default::default()
+        };
+        overlay.input(&ctx, &mut raw);
+        assert!(!overlay.toggle);
+        std::mem::take(&mut overlay.close)
+    };
+    let press = |overlay: &mut Overlay| {
+        // Held for a while.
+        for _ in 0..3 {
+            assert!(!send(overlay, true, Modifiers::NONE, true));
+        }
+        send(overlay, false, Modifiers::NONE, true)
+    };
+    // Nothing is above a game.
+    assert!(!press(&mut overlay));
+    overlay.active = true;
+    assert!(press(&mut overlay) && press(&mut overlay));
+    // It opened with the key held down, or another window got one half.
+    assert!(!send(&mut overlay, false, Modifiers::NONE, true));
+    send(&mut overlay, true, Modifiers::NONE, true);
+    overlay.input(&ctx, &mut RawInput::default());
+    let away = RawInput {
+        focused: false,
+        ..Default::default()
+    };
+    overlay.input(&ctx, &mut away.clone());
+    assert!(!send(&mut overlay, false, Modifiers::NONE, true));
+    // Shortcuts of the desktop.
+    send(&mut overlay, true, Modifiers::CTRL, true);
+    assert!(!send(&mut overlay, false, Modifiers::CTRL, true));
+    overlay.hidden = true;
+    assert!(!press(&mut overlay));
+    overlay.hidden = false;
+
+    // The first one only cancels.
+    overlay.capturing = true;
+    assert!(!press(&mut overlay) && !overlay.capturing);
+    overlay.record(true);
+    assert!(!press(&mut overlay) && overlay.recording().is_none());
+    egui::DragAndDrop::set_payload(&ctx, 1);
+    assert!(!press(&mut overlay));
+    egui::DragAndDrop::clear_payload(&ctx);
+    egui::Popup::open_id(&ctx, egui::Id::new("menu"));
+    assert!(!press(&mut overlay));
+    egui::Popup::close_all(&ctx);
+    assert!(press(&mut overlay));
+    // The toggle key is still the same.
+    assert_eq!(*settings.lock().unwrap(), before);
 }
 
 #[test]
