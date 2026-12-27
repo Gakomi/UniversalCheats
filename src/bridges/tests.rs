@@ -979,15 +979,15 @@ label main_menu:
     set("hero.stats[\"str\"]", json!(50));
     wait("nested edit", &|state| state.store["strength"] == 50);
 
-    let find = Ask::Find {
-        text: Some("gold".into()),
+    let find = |text: &str, within| Ask::Find {
+        text: Some(text.into()),
         stop: false,
-        within: Within::Name,
+        within,
         editable: false,
         limit: 1000,
         reach: Reach::default(),
     };
-    session.ask(&find).unwrap();
+    session.ask(&find("gold", Within::Name)).unwrap();
     wait("find", &|state| {
         let found = state.tree.as_ref().and_then(|tree| tree.found.as_ref());
         found.is_some_and(|found| {
@@ -1020,6 +1020,34 @@ label main_menu:
     session.scan(&request).unwrap();
     wait("next scan", &finished(2));
     assert_eq!(state.lock().unwrap().unity.matches, 1);
+
+    // The same with the results of a search in the tree.
+    let results = |searches, value: serde_json::Value, previous: &'static str| {
+        move |state: &GameState| {
+            let found = state.tree.as_ref().and_then(|tree| tree.found.as_ref());
+            found.is_some_and(|found| {
+                !found.running
+                    && found.searches == searches
+                    && matches!(&found.rows[..], [row] if row.path == "hero.hp"
+                        && row.value.as_ref() == Some(&value) && row.previous == previous)
+            })
+        }
+    };
+    session.ask(&view("tree", &[""])).unwrap();
+    session.ask(&find("80.5", Within::Value)).unwrap();
+    wait("search by value", &results(1, json!(80.5), ""));
+    set("hero.hp", json!(70.5));
+    wait("change of a result", &results(1, json!(70.5), "80.5"));
+    let mut again = Request {
+        step: Step::Next,
+        mode: Mode::Decreased,
+        ..Default::default()
+    };
+    session.ask(&Ask::Again(again.clone())).unwrap();
+    wait("search again", &results(2, json!(70.5), "80.5"));
+    (again.mode, again.value) = (Mode::Exact, "70.5".into());
+    session.ask(&Ask::Again(again)).unwrap();
+    wait("exact value", &results(3, json!(70.5), ""));
 
     // Persistent data only changes after a permission.
     set("persistent.best", json!(901));

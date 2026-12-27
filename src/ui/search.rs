@@ -96,6 +96,31 @@ fn names(engine: EngineKind) -> [&'static str; 3] {
     }
 }
 
+/// The list of comparisons.
+pub(super) fn comparison(ui: &mut Ui, mode: &mut Mode, modes: &[Mode], started: bool) {
+    room(ui, 170.);
+    egui::ComboBox::from_id_salt("scan mode")
+        .selected_text(title(*mode, started))
+        .width(170.)
+        .height(400.)
+        .show_ui(ui, |ui| {
+            for value in modes {
+                ui.selectable_value(mode, *value, title(*value, started));
+            }
+        });
+}
+
+/// The value to compare with, and whether Enter was pressed in it.
+pub(super) fn wanted(ui: &mut Ui, value: &mut String) -> bool {
+    let field = ui.add(
+        widgets::field(value)
+            .hint_text("100, 25.5, true or a name")
+            .char_limit(256)
+            .desired_width(150.),
+    );
+    field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+}
+
 /// Drop-down lists do not move to the next line by themselves.
 fn room(ui: &mut Ui, width: f32) {
     if ui.available_size_before_wrap().x < width + 24. {
@@ -164,16 +189,7 @@ impl Panel {
         } else {
             (&mut self.first, &Mode::FIRST[..])
         };
-        room(ui, 170.);
-        egui::ComboBox::from_id_salt("scan mode")
-            .selected_text(title(*mode, started))
-            .width(170.)
-            .height(400.)
-            .show_ui(ui, |ui| {
-                for value in modes {
-                    ui.selectable_value(mode, *value, title(*value, started));
-                }
-            });
+        comparison(ui, mode, modes, started);
     }
 
     /// The controls. `before` is drawn in front of them.
@@ -204,16 +220,7 @@ impl Panel {
             before(ui);
             self.choices(ui, engine, started);
             let mode = if started { self.next } else { self.first };
-            let mut enter = false;
-            if mode.takes_value() {
-                let field = ui.add(
-                    widgets::field(&mut self.request.value)
-                        .hint_text("100, 25.5, true or a name")
-                        .char_limit(256)
-                        .desired_width(150.),
-                );
-                enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            }
+            let enter = mode.takes_value() && wanted(ui, &mut self.request.value);
             let step = if started { Step::Next } else { Step::First };
             let request = Request {
                 step,

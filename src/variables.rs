@@ -62,6 +62,8 @@ pub enum Ask {
         limit: usize,
         reach: Reach,
     },
+    /// Reads the results again and keeps those that fit. Unknown to older bridges.
+    Again(crate::scan::Request),
     /// Whether persistent data may be changed.
     Trust { on: bool },
     /// Pinned and locked values, which are always sent.
@@ -119,6 +121,8 @@ pub struct Found {
     pub visited: usize,
     /// Entries that were not opened, as they are too deep.
     pub deeper: usize,
+    /// How many searches have led to this. 0 from bridges without `Ask::Again`.
+    pub searches: u32,
 }
 
 /// One variable, entry of a collection or attribute.
@@ -133,6 +137,8 @@ pub struct Leaf {
     pub value: Option<Value>,
     /// Describes any other one.
     pub text: String,
+    /// What a result had before the last search, if that was something else.
+    pub previous: String,
     /// The type of a value that is not one of Python's plain ones.
     pub class: String,
     /// Why it cannot be edited: see `reason`.

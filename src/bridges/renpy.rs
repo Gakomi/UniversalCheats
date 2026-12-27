@@ -163,7 +163,7 @@ mod tests {
     fn python_and_rust_understand_each_other() {
         use crate::{
             bridges::Edit,
-            scan::{Request, Step},
+            scan::{Mode, Request, Step},
             state::GameState,
             variables::{Ask, Leaf, Reach, Within},
         };
@@ -247,6 +247,23 @@ mod tests {
         let found = say(json(&find(Some("key")))).0.tree.unwrap().found.unwrap();
         assert_eq!((found.total, found.running, &*found.cut), (1, false, ""));
         assert_eq!(found.rows[0].path, "hero.bag[0]");
+        assert_eq!((found.searches, &*found.rows[0].previous), (1, ""));
+        say(edit("hero.bag[0]", "map".into()));
+        let again = |mode, value: &str| {
+            Ask::Again(Request {
+                step: Step::Next,
+                mode,
+                value: value.into(),
+                ..Default::default()
+            })
+        };
+        let state = say(json(&again(Mode::Exact, "MAP"))).0;
+        let found = state.tree.unwrap().found.unwrap();
+        assert_eq!((found.total, found.searches, found.visited), (1, 2, 1));
+        assert_eq!(found.rows[0].previous, "key");
+        let state = say(json(&again(Mode::Changed, ""))).0;
+        let found = state.tree.unwrap().found.unwrap();
+        assert_eq!((found.total, found.searches), (0, 3));
         assert!(say(json(&find(None))).0.tree.unwrap().found.is_none());
 
         let scan = |step, value: &str, reach| {

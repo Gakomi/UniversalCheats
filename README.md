@@ -566,6 +566,15 @@ Each row shows the path, the type and the value. Whole and decimal numbers, flag
 
 **Search** looks through names, paths, values or types. `hero.` with a dot finds paths, `"100"` in quotes only finds texts. It opens three levels of lists and objects, which you can change under **Where to search**. If it could not look at everything, the line above the results says so: a limit was reached, you pressed **Stop**, or some entries are deeper. Large games need some seconds; the game goes on meanwhile.
 
+**Search again after a change**
+
+1. Search for the value that the game shows, such as `100`. **Values** in the list beside it leaves out names that contain it.
+2. Change the value in the game, for example by spending some money.
+3. In the line below the search, choose **Exact Value** and enter the new number, or choose **Increased** or **Decreased**. Then press **Search Again**.
+4. Repeat steps 2 and 3 until only a few results are left. Then edit, lock or pin the right one.
+
+**Changed**, **Unchanged**, **Increased By**, **Decreased By**, **Greater Than** and **Less Than** work as well. Only the results are read again, each time compared with the search before. **was 100** beside the type is the earlier value. **Search** starts over in the whole game. If you do not know the number at all, such as that of a bar, use **Unknown Initial Value** under [Search by Value](#values-in-renpy-games).
+
 **What is hidden at first**
 
 - Names of a store that start with an underscore. **Names with _** shows them. Inside of objects they are always listed.

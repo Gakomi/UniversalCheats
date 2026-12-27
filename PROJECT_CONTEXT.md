@@ -613,7 +613,9 @@ the memory search.
   a namespace of its own: Ren'Py replaces `eval`, `list` and `dict` in its stores. It
   runs in Python 2.7 and 3, so no annotations, f-strings or coding line.
 - **Commands** (`Ask` in `variables.rs`): `view` (tab `tree`, `scan` or `none`, the open
-  paths with their first child, `engine`, `hidden`), `find`, `follow`, `trust` and `scan`.
+  paths with their first child, `engine`, `hidden`), `find`, `again`, `follow`, `trust`
+  and `scan`. `again` is a `scan::Request` and narrows down the results of `find` with the
+  code of a next scan (`Values.next`). `Found::searches` is 0 from bridges without it.
   The state answers with `tree`, only if it has changed since the last one, and
   `GameState::replace` keeps it.
 - **Paths** are the identity: `money`, `hero.stats["str"]`, `store.gui.size`,

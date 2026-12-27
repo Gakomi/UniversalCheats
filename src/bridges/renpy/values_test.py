@@ -168,7 +168,15 @@ class Game(object):
     def find(self, text, within="all", **options):
         self.v.command(dict(cmd="find", text=text, within=within, **options))
         self.finish()
-        return [values["join"](node.path, step) for node, step in self.v.found]
+        return self.results()
+
+    def again(self, mode="exact", value="", **options):
+        self.v.command(dict(cmd="again", step="next", mode=mode, value=value, **options))
+        self.finish()
+        return self.results()
+
+    def results(self):
+        return [values["join"](result[0].path, result[1]) for result in self.v.found]
 
     def scan(self, step, mode="exact", value="", **options):
         self.v.command(dict(cmd="scan", step=step, mode=mode, value=value, **options))
@@ -527,6 +535,60 @@ def searches_look_at_names_paths_types_and_values():
 
 
 @test
+def results_are_searched_again_after_a_change():
+    hero = thing(hp=100, bag=RevertableList([100, 7]), name="Eve")
+    game = Game(gold=100, price=99.7, other=7, label="100", hero=hero, alive=False)
+
+    def shown():
+        game.v.command(dict(cmd="view", tab="tree", open=[]))
+        found = game.frame()["tree"]["found"]
+        return found, dict((r["path"], r.get("previous")) for r in found["rows"])
+    first = ["gold", "hero.bag[0]", "hero.hp", "label", "price"]
+    assert sorted(game.find("100", "value", depth=2)) == first
+    found, rows = shown()
+    assert found["searches"] == 1 and set(rows.values()) == {None}
+    # The value from the search stays beside what the game has now.
+    game.store.gold, game.store.price, hero.bag[0], hero.hp = 90, 50.5, 110, 90
+    game.store.other = 90
+    assert shown()[1]["gold"] == "100" and shown()[1]["label"] is None
+    # Each search compares with the one before, and looks at nothing else.
+    assert sorted(game.again("decreased")) == ["gold", "hero.hp", "price"]
+    found, rows = shown()
+    assert (found["searches"], found["visited"], rows["price"]) == (2, 5, "99.7")
+    assert sorted(game.again("unchanged")) == ["gold", "hero.hp", "price"]
+    assert set(shown()[1].values()) == {None}
+    assert sorted(game.again("exact", "90")) == ["gold", "hero.hp"]
+    game.store.gold = 95
+    assert game.again("increased") == ["gold"]
+    game.store.gold = 85
+    assert game.again("decreased_by", "10") == ["gold"]
+    assert shown()[0]["searches"] == 6
+    assert game.again("changed") == [] and game.again("unchanged") == []
+    # It also goes on from names. Only values can be compared, not what holds them.
+    assert sorted(game.find("hero", "name")) == ["hero"] and game.again("unchanged") == []
+    assert game.find("alive", "name") == ["alive"]
+    game.store.alive = True
+    assert game.again("increased") == ["alive"] and shown()[1] == {"alive": "false"}
+    assert game.find("eve", "value", depth=1) == ["hero.name"]
+    hero.name = "Lucy"
+    assert game.again("exact", "lucy") == ["hero.name"]
+    # The results stay with another object at the same place, but not without one.
+    game.find("hp", "name", depth=1)
+    game.store.hero = thing(hp=200)
+    assert game.again("increased") == ["hero.hp"]
+    del game.store.__dict__["hero"]
+    assert game.again("changed") == []
+    # A search that has not seen everything says so later as well.
+    game.store.row = RevertableList(range(500))
+    game.find("", "value", limit=100, depth=1)
+    game.again("unchanged")
+    assert game.v.finding.cut == "limit"
+    # Without results there is nothing to go on with.
+    game.v.command(dict(cmd="find"))
+    assert game.again("unchanged") == [] and game.v.finding is None
+
+
+@test
 def searches_say_what_they_left_out():
     game = Game(row=RevertableList(range(5000)), deep=thing(a=thing(b=thing(c=1))))
     find = game.find
@@ -562,6 +624,12 @@ def searches_can_be_ended_and_leave_the_game_time():
     assert sorted(slices)[2] < 0.05, slices
     game.v.command(dict(cmd="find", stop=True))
     assert not game.v.work(0.004) and game.v.found and game.v.finding.cut == "stop"
+    # Stopping the next one keeps all results of the one before.
+    found = game.find("", depth=3)
+    game.v.command(dict(cmd="again", step="next", mode="changed"))
+    assert game.v.work(0.004) and game.v.finding.number == 1
+    game.v.command(dict(cmd="find", stop=True))
+    assert not game.v.work(0.004) and game.v.finding.cut != "stop" and game.results() == found
     game.v.command(dict(cmd="find"))
     assert game.v.finding is None and not game.v.found
     game.v.command(dict(cmd="scan", step="first", mode="unknown", reach=dict(depth=3)))

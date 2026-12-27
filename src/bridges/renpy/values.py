@@ -557,6 +557,8 @@ class Search(object):
         self.depth = max(0, min(DEPTH, int(reach.get("depth") or 0)))
         self.limit = max(1, min(LIMIT, int(request.get("limit") or LIMIT)))
         self.visited = self.waiting = self.deeper = 0
+        self.lost = self.replaced = 0
+        self.number = 1
         self.spent = 0.0
         self.cut = ""
 
@@ -981,7 +983,8 @@ class Values(object):
         search = self.finding
         start = max(0, int(self.view.get("from") or 0))
         rows, known = [], {}
-        for node, step in self.found[start:start + PAGE * 2]:
+        for result in self.found[start:start + PAGE * 2]:
+            node, step = result[:2]
             path = join(node.path, step)
             holder = self.at(node, known)
             child = get(holder, step) if holder is not MISSING else MISSING
@@ -989,10 +992,14 @@ class Values(object):
                 rows.append({"path": path, "name": step_text(step), "kind": "gone"})
                 continue
             seen[path] = holder, size(holder)
-            rows.append(self.row(path, holder, step, child, options))
+            row = self.row(path, holder, step, child, options)
+            before = self.shown((0, self.before_last(result))) if result[2] else ""
+            if before and before != self.shown(self.sample(child)):
+                row["previous"] = before
+            rows.append(row)
         return {"rows": rows, "from": start, "total": len(self.found), "cut": search.cut,
                 "running": "find" in self.jobs, "visited": search.visited,
-                "deeper": search.deeper}
+                "deeper": search.deeper, "searches": search.number}
 
     def flat(self):
         """The plain variables of the default store, by name."""
@@ -1101,6 +1108,8 @@ class Values(object):
         self.jobs.pop(name, None)
         if name == "scan":
             self.scan_done(search)
+        elif search is not self.finding:
+            self.finding, self.found = search, search.fresh
 
     def find(self, request):
         text = request.get("text")
@@ -1109,12 +1118,29 @@ class Values(object):
             # Ends the search, or closes its results.
             if not request.get("stop"):
                 self.finding, self.found = None, []
-            elif running:
+            elif running and running[1] is self.finding:
                 self.finding.cut = "stop"
             return
         search = self.finding = Search(request)
         self.found = []
         self.jobs["find"] = self.finder(search, request, text.strip()), search
+
+    def again(self, request):
+        """Reads the results of a search again and keeps those that fit now. Until
+        it is done, and if it is stopped, they stay as they were."""
+        last = self.finding
+        if last is None or "find" in self.jobs:
+            return
+        try:
+            goal = Goal(request)
+        except ValueError:
+            return
+        search = Search(request)
+        # What the first one has missed is still missing.
+        search.number, search.cut, search.deeper = last.number + 1, last.cut, last.deeper
+        search.fresh = []
+        job = self.next(search, goal, ("", "", ""), self.found, search.fresh)
+        self.jobs["find"] = job, search
 
     def finder(self, search, request, text):
         found, where = self.found, request.get("within") or "all"
@@ -1166,7 +1192,7 @@ class Values(object):
                 if len(found) >= search.limit:
                     search.cut = "limit"
                     return
-                found.append((node, step))
+                found.append((node, step) + (self.sample(child) or ("", None)) + (id(holder),))
 
     # -- First Scan and Next Scan --
 
@@ -1185,7 +1211,6 @@ class Values(object):
             return
         search = Search(request)
         search.mode = request.get("mode")
-        search.lost = search.replaced = 0
         try:
             goal = Goal(request)
         except ValueError:
@@ -1196,7 +1221,7 @@ class Values(object):
             self.forget()
             job = self.first(search, goal, names)
         else:
-            job = self.next(search, goal, names)
+            job = self.next(search, goal, names, self.candidates, self.fresh)
         self.jobs["scan"] = job, search
 
     @staticmethod
@@ -1237,11 +1262,12 @@ class Values(object):
                     return
                 fresh.append((node, step, sample[0], sample[1], id(holder)))
 
-    def next(self, search, goal, names):
-        """Reads the candidates again, and nothing else."""
-        fresh, known, every = self.fresh, {}, not any(names)
-        search.total = len(self.candidates)
-        for node, step, kind_then, last, owner in self.candidates:
+    def next(self, search, goal, names, old, fresh):
+        """Reads the old candidates again, and nothing else."""
+        known, every = {}, not any(names)
+        search.total = len(old)
+        for candidate in old:
+            node, step, kind_then, last, owner = candidate[:5]
             search.visited += 1
             if not search.visited & 63:
                 yield
@@ -1263,10 +1289,14 @@ class Values(object):
                 kept = self.sample(child)
                 fresh.append((node, step, kept[0], kept[1], id(holder), last))
 
+    @staticmethod
+    def before_last(candidate):
+        """What a result had before the last scan, for the list."""
+        return candidate[5] if len(candidate) > 5 else candidate[3]
+
     def scan_done(self, search):
         self.candidates = [c[:5] for c in self.fresh]
-        # What the results had before, for the list.
-        self.before = [c[5] if len(c) > 5 else c[3] for c in self.fresh[:RESULTS]]
+        self.before = [self.before_last(c) for c in self.fresh[:RESULTS]]
         self.fresh = []
         self.report = dict(
             generation=self.report["generation"] + 1, time=int(time.time()), mode=search.mode,
@@ -1329,6 +1359,8 @@ class Values(object):
             self.follow = [p for p in request.get("paths") or () if type(p) in TEXTS][:2000]
         elif what == "find":
             self.find(request)
+        elif what == "again":
+            self.again(request)
         elif what == "scan":
             self.scan(request)
         elif what == "trust":

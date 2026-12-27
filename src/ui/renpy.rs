@@ -10,6 +10,7 @@ use super::{
 use crate::{
     bridges::{Edit, Session},
     detector::EngineKind,
+    scan::{Goal, Mode, Request, Step},
     state::{GameState, Held, LockKey, MATCH, SharedState, UnityRow},
     translator::Translator,
     variables::{Ask, Branch, Found, Leaf, Place, Reach, Tree, Within, is_path, reason},
@@ -51,6 +52,8 @@ pub(super) struct Inspector {
     editable: bool,
     limit: usize,
     reach: Reach,
+    /// What the results are compared with when they are searched again.
+    again: Request,
     finder: search::Panel,
     filter: String,
     /// What this connection was asked to send.
@@ -70,6 +73,10 @@ impl Default for Inspector {
             editable: false,
             limit: LIMITS[1],
             reach: Reach::default(),
+            again: Request {
+                step: Step::Next,
+                ..Default::default()
+            },
             finder: Default::default(),
             filter: String::new(),
             view: None,
@@ -172,7 +179,12 @@ fn summary(found: &Found) -> String {
         1 => "1 result".into(),
         n => format!("{n} results"),
     };
-    let mut text = format!("{results} in {} values", found.visited);
+    let mut text = match found.searches {
+        0 | 1 => String::new(),
+        n => format!("Search {n} · "),
+    };
+    let end = if found.visited == 1 { "" } else { "s" };
+    text += &format!("{results} in {} value{end}", found.visited);
     text += match found.cut.as_str() {
         "" => "",
         "limit" => " · stopped at the most results, so some are missing",
@@ -489,6 +501,41 @@ impl Inspector {
         }
     }
 
+    /// Goes on with the results after something has changed in the game.
+    fn next(&mut self, ui: &mut Ui, found: &Found) -> Option<Ask> {
+        if found.searches == 0 {
+            ui.weak("To search these results again after a change, patch the game again: its bridge is an older one.");
+            return None;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Changed in the game? Keep only");
+            // Any value would keep them all.
+            let modes = Mode::ALL.into_iter().filter(|mode| *mode != Mode::Unknown);
+            let modes: Vec<_> = modes.collect();
+            search::comparison(ui, &mut self.again.mode, &modes, true);
+            let enter = self.again.mode.takes_value() && search::wanted(ui, &mut self.again.value);
+            let problem = match Goal::new(&self.again) {
+                _ if found.running => Some("A search is running.".into()),
+                _ if found.total == 0 => {
+                    Some("Nothing is left. Press Search to start over.".into())
+                }
+                goal => goal.err(),
+            };
+            let ready = problem.is_none();
+            let button = ui
+                .add_enabled(ready, widgets::primary("Search Again"))
+                .on_hover_text(
+                    "Reads only these results again. Each time compares with the search before.",
+                )
+                .on_disabled_hover_text(problem.unwrap_or_default());
+            (button.clicked() || enter && ready).then(|| {
+                self.from = 0;
+                Ask::Again(self.again.clone())
+            })
+        })
+        .inner
+    }
+
     /// The controls above the tree.
     fn controls(&mut self, ui: &mut Ui, tree: &Tree) -> Option<Ask> {
         let mut ask = None;
@@ -535,6 +582,9 @@ impl Inspector {
                 ask = Some(self.find(None, false));
             }
         });
+        if let Some(found) = &tree.found {
+            ask = ask.or(self.next(ui, found));
+        }
         ui.horizontal_wrapped(|ui| {
             self.choices(ui, true);
             if let Some(found) = &tree.found {
@@ -754,6 +804,9 @@ impl Inspector {
                 if leaf.size > 0 {
                     kind += &format!(" · {}", leaf.size);
                 }
+                if !leaf.previous.is_empty() {
+                    kind += &format!(" · was {}", leaf.previous);
+                }
                 let mut toggled = None;
                 let mut end = |ui: &mut Ui| {
                     if let Some(now) = &now {
@@ -772,7 +825,8 @@ impl Inspector {
                     } else {
                         editor_width(start) + BUTTONS
                     };
-                    let kinds = if stacked { 90. } else { 130. };
+                    let short = stacked && leaf.previous.is_empty();
+                    let kinds = if short { 90. } else { 130. };
                     let width = ui.available_width() - rest - kinds;
                     let opens = leaf.size > 0 && !leaf.around;
                     let width = (width - 40.).max(60.);
@@ -992,8 +1046,9 @@ pub(super) mod samples {
         if found {
             tree["found"] = json!({
                 "from": 0, "total": 415, "cut": "limit", "running": true, "visited": 52_310, "deeper": 12,
+                "searches": 2,
                 "rows": [
-                    leaf("hero.health", "float", json!({"value": 72.5})),
+                    leaf("hero.health", "float", json!({"value": 72.5, "previous": "80.25"})),
                     leaf("hero.items", "list", json!({"class": "RevertableList", "text": "\"key\"", "size": 240})),
                     leaf("hero.pet", "gone", json!({})),
                     leaf("persistent.best", "int", json!({"value": 900})),
@@ -1215,9 +1270,38 @@ fn the_tree_asks_for_what_is_opened() {
         "415 results in 52310 values · stopped at the most results"
     ));
     assert!(has(&texts, "hero.items") && has(&texts, "Gone") && has(&texts, "1 to 5 of 415"));
+    assert!(has(&texts, "Search 2 · 415") && has(&texts, "float · was 80.25"));
     let (_, asked) = click(&mut trainer, "Next", 0);
     assert_eq!(asked[0]["from"], 5);
-    let (_, asked) = click(&mut trainer, "Back to All", 0);
+
+    // After a change in the game, the results are searched again.
+    let again = |asked: &[Value]| asked.iter().find(|a| a["cmd"] == "again").cloned();
+    let found = |trainer: &Trainer, change: fn(&mut Found)| {
+        let mut state = trainer.state.lock().unwrap();
+        change(state.tree.as_mut().unwrap().found.as_mut().unwrap());
+    };
+    trainer.renpy.again.value = "90".into();
+    let (_, asked) = click(&mut trainer, "Search Again", 0);
+    assert_eq!(again(&asked), None, "one is running");
+    found(&trainer, |found| found.running = false);
+    let (_, asked) = click(&mut trainer, "Search Again", 0);
+    let next = again(&asked).unwrap();
+    assert_eq!(
+        (&next["step"], &next["mode"], &next["value"]),
+        (&"next".into(), &"exact".into(), &"90".into())
+    );
+    assert!(asked.iter().any(|a| a["from"] == 0), "the first page");
+    click(&mut trainer, "Exact Value", 0);
+    let (texts, _) = click(&mut trainer, "Decreased", 0);
+    assert!(!texts.contains(&"90".into()), "there is nothing to enter");
+    let (_, asked) = click(&mut trainer, "Search Again", 0);
+    assert_eq!(again(&asked).unwrap()["mode"], "decreased");
+    found(&trainer, |found| found.total = 0);
+    let (_, asked) = click(&mut trainer, "Search Again", 0);
+    assert_eq!(again(&asked), None, "nothing is left");
+    found(&trainer, |found| found.searches = 0);
+    let (texts, asked) = click(&mut trainer, "Back to All", 0);
+    assert!(has(&texts, "patch the game again") && !has(&texts, "Search Again"));
     let end =
         |asked: &Value| asked["cmd"] == "find" && asked["stop"] == false && asked["text"].is_null();
     assert!(asked.iter().any(end), "{asked:?}");
