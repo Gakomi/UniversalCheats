@@ -474,9 +474,9 @@ fn shortcuts_lock_and_count() {
     // Everything is chosen in the drawer.
     let texts = click(&ctx, &mut trainer, "⌨");
     assert!(has(&texts, "Step Amount") && has(&texts, "Press Controller…"));
-    assert_eq!(texts.iter().filter(|(t, _)| t == "Not set").count(), 3);
+    assert_eq!(texts.iter().filter(|(t, _)| t == "Not set").count(), 4);
     let mut chosen = Vec::new();
-    for (line, key) in [egui::Key::F6, egui::Key::F7, egui::Key::F9]
+    for (line, key) in [egui::Key::F6, egui::Key::F7, egui::Key::F9, egui::Key::F8]
         .into_iter()
         .enumerate()
     {
@@ -506,6 +506,7 @@ fn shortcuts_lock_and_count() {
     }
     let entries = &trainer.quick.list.entries;
     assert!(entries[0].lock_binding.is(chosen[0]) && entries[0].decrease_binding.is(chosen[2]));
+    assert!(entries[0].set_binding.is(chosen[3]));
     assert!(entries[1].bindings().iter().all(|(_, b)| b.is_empty()));
     // It is saved with the next pause.
     std::thread::sleep(std::time::Duration::from_millis(550));
@@ -543,7 +544,32 @@ fn shortcuts_lock_and_count() {
     says(&texts, "Unlocked: Love");
     assert_eq!(locked(&trainer), None);
 
-    // One key for several values. A switch can only be locked.
+    // Set to an amount, whatever it is before.
+    let (texts, sent) = press(&mut trainer, 3);
+    says(&texts, "No value to set yet: Love");
+    assert!(sent.is_empty());
+    trainer.quick.list.entries[0].set_value = Some("many".into());
+    let (texts, sent) = press(&mut trainer, 3);
+    says(&texts, "Love cannot be set to many");
+    assert!(sent.is_empty());
+    trainer.quick.list.entries[0].set_value = Some(" 500 ".into());
+    for _ in 0..2 {
+        let (texts, sent) = press(&mut trainer, 3);
+        says(&texts, "Set: Love (500)");
+        assert_eq!(sent, [serde_json::to_string(&set(500)).unwrap()]);
+        assert_eq!(locked(&trainer), None);
+    }
+    // The next step starts there, and a lock moves along.
+    let (texts, _) = press(&mut trainer, 1);
+    says(&texts, "Love: 510 (+10)");
+    press(&mut trainer, 0);
+    assert_eq!(locked(&trainer), Some(set(510)));
+    press(&mut trainer, 3);
+    assert_eq!(locked(&trainer), Some(set(500)));
+    press(&mut trainer, 0);
+    assert_eq!(locked(&trainer), None);
+
+    // One key for several values. A switch cannot be counted.
     trainer.quick.list.entries[1].lock_binding = trainer.quick.list.entries[0].lock_binding.clone();
     trainer.quick.list.entries[1].increase_binding =
         trainer.quick.list.entries[0].increase_binding.clone();
@@ -558,6 +584,67 @@ fn shortcuts_lock_and_count() {
     let before = trainer.quick.list.entries.clone();
     let (_, sent) = press(&mut trainer, 1);
     assert!(sent.is_empty() && before == trainer.quick.list.entries);
+}
+
+#[test]
+fn the_drawer_has_a_value_to_set() {
+    let temp = tempfile::tempdir().unwrap();
+    let (ctx, mut trainer) = pinned(temp.path(), &[3, 7]);
+    let (session, mut sent) = Session::listening();
+    trainer.session = Some(session);
+    click(&ctx, &mut trainer, "⌨");
+    // Nothing to set yet, so the button does nothing.
+    click(&ctx, &mut trainer, "Set Now");
+    assert!(sent.try_recv().is_err());
+    let write = |trainer: &mut Trainer, text: &str| {
+        let texts = deck_frame(&ctx, trainer, None);
+        let title = texts.iter().find(|(text, _)| text == "Set Value").unwrap();
+        let field = title.1.left_center() + egui::vec2(130., 0.);
+        deck_frame(&ctx, trainer, Some(field));
+        frame(&ctx, trainer, vec![Event::Text(text.into())]);
+        deck_frame(&ctx, trainer, None)
+    };
+    let texts = write(&mut trainer, "x");
+    assert!(has(&texts, "cannot be set to that"));
+    trainer.quick.list.entries[0].set_value = None;
+    let texts = write(&mut trainer, "4321");
+    assert!(!has(&texts, "cannot be set to that"));
+    let value = |trainer: &Trainer, index: usize| {
+        let entry = &trainer.quick.list.entries[index];
+        entry.set_value.clone()
+    };
+    assert_eq!(value(&trainer, 0).unwrap(), "4321");
+    click(&ctx, &mut trainer, "Set Now");
+    assert!(sent.try_recv().unwrap().contains("4321"));
+
+    // A switch is set to on or off, never the other way round.
+    let texts = deck_frame(&ctx, &mut trainer, None);
+    let rows: Vec<_> = texts.iter().filter(|(text, _)| text == "⌨").collect();
+    let texts = deck_frame(&ctx, &mut trainer, Some(rows[1].1.center()));
+    assert!(has(&texts, "Set Key") && !has(&texts, "Set Now"));
+    let title = texts.iter().find(|(text, _)| text == "Set Value").unwrap();
+    let height = title.1.center().y;
+    let near = |(_, place): &&(String, Rect)| (place.center().y - height).abs() < 5.;
+    for (name, expected) in [("Off", Some("false")), ("On", Some("true")), ("On", None)] {
+        let texts = deck_frame(&ctx, &mut trainer, None);
+        let mut line = texts.iter().filter(near);
+        let place = line.find(|(text, _)| text == name).unwrap().1;
+        deck_frame(&ctx, &mut trainer, Some(place.center()));
+        assert_eq!(value(&trainer, 1).as_deref(), expected);
+    }
+    let key = Press::Key(KeyCombo::try_from("F8".to_owned()).unwrap());
+    trainer.quick.list.entries[1].set_binding.set(key);
+    assert!(has(
+        &deck_frame(&ctx, &mut trainer, None),
+        "The Set Key needs a value."
+    ));
+    trainer.quick.list.entries[1].set_value = Some("false".into());
+    for _ in 0..2 {
+        trainer.overlay.pressed.push(key);
+        let texts = deck_frame(&ctx, &mut trainer, None);
+        assert!(has(&texts, "Set: ") && has(&texts, "(false)"));
+        assert!(sent.try_recv().unwrap().contains("false"));
+    }
 }
 
 #[test]

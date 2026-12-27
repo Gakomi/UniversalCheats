@@ -522,9 +522,10 @@ the memory search.
   Never open a file dialog of the system above a game: it lands below the
   overlay, and the keyboard grab keeps its keys. Use `browse.rs`. Tests never use
   the real folder: `folder()` returns `None` in them.
-- An entry is a `LockKey`, a label, the locked `Edit`, three `Binding`s
-  (`lock_binding`, `increase_binding`, `decrease_binding`), `step_amount` and
-  `group`.
+- An entry is a `LockKey`, a label, the locked `Edit`, four `Binding`s
+  (`lock_binding`, `increase_binding`, `decrease_binding`, `set_binding`),
+  `step_amount`, `set_value` (as typed; `with` checks it against the type when it
+  is used) and `group`.
   Empty ones are left out of the file, and `lenient` drops only what it cannot
   read. `restore` puts
   the locks into `Held::locks` right after a launch, and `sync` copies
@@ -564,8 +565,8 @@ the memory search.
   dragged row goes (`Goal`). `menu_button` has an ID of its own, or the menu
   would close when its row moves. `Ui::skip_ahead_auto_ids` stands in for rows
   out of sight, so that the others keep their IDs.
-- `ui/quick/hotkeys.rs` holds the drawer and `Quick::act`, which locks and
-  counts for hotkeys and for the buttons of the drawer. A step starts at the
+- `ui/quick/hotkeys.rs` holds the drawer and `Quick::act`, which locks,
+  counts and sets for hotkeys and for the buttons of the drawer. A step starts at the
   lock if there is one. `Recent` remembers what was sent for 1.5 s, or quick
   presses would all start from the same old snapshot. The first step comes from
   `default_step` and is saved, so that it does not change with the value.

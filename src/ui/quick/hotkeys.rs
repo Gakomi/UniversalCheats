@@ -1,13 +1,13 @@
 //! What the shortcuts of pinned values do, and the drawer to choose them.
 use super::{
     super::{submit, theme, widgets},
-    Chosen, Quick, amounts, column, describe,
+    Chosen, Quick, amounts, column, describe, flag,
     groups::shown_name,
-    is_number, lockable, text, with,
+    is_number, lockable, settable, text, with,
 };
 use crate::{
     bridges::{Edit, Session},
-    config::parse_step,
+    config::{SET_VALUE, parse_step},
     groups::Node,
     state::{ActorField, GameState, LockKey, QuickAction, QuickEntry, same_value, toggle_lock},
     translator::Translator,
@@ -169,6 +169,19 @@ impl Quick {
             toggle_lock(&mut state.held.locks, now);
             return Ok(message);
         }
+        if action == QuickAction::Set {
+            let Some(value) = &entry.set_value else {
+                return Err(format!("No value to set yet: {name}"));
+            };
+            let Some(next) = with(&now, value, 0) else {
+                return Err(format!(
+                    "{name} cannot be set to {}",
+                    brief(value.to_owned())
+                ));
+            };
+            let message = format!("Set: {name} ({})", brief(text(&next)));
+            return self.change(session, state, now, next, message);
+        }
         if !is_number(&now) {
             return Err(format!("Not a number: {name}"));
         }
@@ -193,17 +206,29 @@ impl Quick {
             brief(text(&next)),
             if up { '+' } else { '−' }
         );
+        self.change(session, state, now, next, message)
+    }
+
+    /// Sends `next`, which a lock then holds. Returns the message, or a problem.
+    fn change(
+        &mut self,
+        session: &Session,
+        state: &mut GameState,
+        now: Edit,
+        next: Edit,
+        message: String,
+    ) -> Result<String, String> {
         let problem = submit(session, &mut state.held.locks, next.clone());
         if !problem.is_empty() {
             return Err(problem);
         }
-        self.recent.note(now, next);
         // The field shows the new value again.
-        self.editor.0.remove(&key);
+        self.editor.0.remove(&now.key());
+        self.recent.note(now, next);
         Ok(message)
     }
 
-    /// The step, the shortcuts and the group of an entry. Returns what was chosen.
+    /// The step, the value to set, the shortcuts and the group of an entry. Returns what was chosen.
     pub(super) fn drawer(
         &mut self,
         ui: &mut Ui,
@@ -218,9 +243,9 @@ impl Quick {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if cfg!(target_os = "android") {
-                    ui.weak("Step (+ / −) & Group");
+                    ui.weak("Step, Set Value & Group");
                 } else {
-                    ui.weak("Hotkeys, Step (+ / − / 🔒) & Group");
+                    ui.weak("Hotkeys, Step, Set Value & Group");
                 }
                 let entry = &mut self.list.entries[index];
                 if now.is_none_or(is_number) {
@@ -230,6 +255,12 @@ impl Quick {
                     });
                 } else {
                     ui.weak("Only numbers can be increased and decreased.");
+                }
+                if now.is_none_or(settable) {
+                    ui.horizontal_wrapped(|ui| {
+                        let set = set_field(ui, entry, &mut self.unsaved, now);
+                        chosen = chosen.take().or(set.map(Chosen::Step));
+                    });
                 }
                 #[cfg(not(target_os = "android"))]
                 self.bindings(ui, index, now);
@@ -302,6 +333,54 @@ fn step_field(
     chosen
 }
 
+fn set_field(
+    ui: &mut Ui,
+    entry: &mut QuickEntry,
+    unsaved: &mut crate::config::Unsaved,
+    now: Option<&Edit>,
+) -> Option<QuickAction> {
+    const HINT: &str = "What the value is set to, whatever it is before";
+    title(ui, "Set Value");
+    let mut value = entry.set_value.clone().unwrap_or_default();
+    let mut chosen = None;
+    if now.and_then(flag).is_some() {
+        for (own, name) in [("true", "On"), ("false", "Off")] {
+            let on = value.eq_ignore_ascii_case(own);
+            let button = ui.add(chip(name).selected(on)).on_hover_text(HINT);
+            if button.clicked() {
+                entry.set_value = (!on).then(|| own.into());
+                unsaved.mark();
+            }
+        }
+    } else {
+        let number = now.is_none_or(is_number);
+        let fits = now.is_some_and(|now| with(now, &value, 0).is_some());
+        let wrong = now.is_some() && !fits && !value.is_empty();
+        let mut field = widgets::field(&mut value)
+            .hint_text(if number { "5000" } else { "Text" })
+            .char_limit(SET_VALUE)
+            .desired_width(if number { 96. } else { 160. });
+        if wrong {
+            field = field.text_color(theme::ROSE);
+        }
+        if ui.add(field).on_hover_text(HINT).changed() {
+            entry.set_value = (!value.is_empty()).then_some(value);
+            unsaved.mark();
+        }
+        let ready = fits && entry.set_value.is_some();
+        if ui.add_enabled(ready, chip("Set Now")).clicked() {
+            chosen = Some(QuickAction::Set);
+        }
+        if wrong {
+            ui.colored_label(theme::AMBER, "This value cannot be set to that.");
+        }
+    }
+    if !cfg!(target_os = "android") && entry.set_value.is_none() && !entry.set_binding.is_empty() {
+        ui.colored_label(theme::AMBER, "The Set Key needs a value.");
+    }
+    chosen
+}
+
 /// In front of every line of the drawer, so that the controls line up.
 fn title(ui: &mut Ui, text: &str) {
     column(ui, 96., text.into());
@@ -343,7 +422,7 @@ mod keys {
         /// Why a shortcut was refused, and for what.
         refused: Option<(usize, QuickAction, &'static str)>,
         /// Why those of the open drawer do not work.
-        trouble: [Option<&'static str>; 3],
+        trouble: [Option<&'static str>; 4],
     }
 
     impl Keys {
@@ -445,8 +524,14 @@ mod keys {
                 (0, QuickAction::Lock, "Lock Key"),
                 (1, QuickAction::Increase, "Increase (+)"),
                 (2, QuickAction::Decrease, "Decrease (−)"),
+                (3, QuickAction::Set, "Set Key"),
             ] {
-                if !number && action != QuickAction::Lock {
+                let fits = match action {
+                    QuickAction::Lock => true,
+                    QuickAction::Increase | QuickAction::Decrease => number,
+                    QuickAction::Set => now.is_none_or(settable),
+                };
+                if !fits {
                     continue;
                 }
                 let binding = self.list.entries[index].binding_mut(action);

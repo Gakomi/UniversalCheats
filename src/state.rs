@@ -121,6 +121,13 @@ pub struct QuickEntry {
         skip_serializing_if = "Binding::is_empty"
     )]
     pub decrease_binding: Binding,
+    /// Sets the value to `set_value`.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Binding::is_empty"
+    )]
+    pub set_binding: Binding,
     /// By how much the two count. Chosen by the size of the value at first.
     #[serde(
         default,
@@ -128,6 +135,13 @@ pub struct QuickEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub step_amount: Option<serde_json::Number>,
+    /// As it was typed, since texts and switches can be set as well.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub set_value: Option<String>,
     /// The ID of the group it is in.
     #[serde(
         default,
@@ -143,6 +157,7 @@ pub enum QuickAction {
     Lock,
     Increase,
     Decrease,
+    Set,
 }
 
 impl QuickEntry {
@@ -155,17 +170,20 @@ impl QuickEntry {
             lock_binding: Binding::default(),
             increase_binding: Binding::default(),
             decrease_binding: Binding::default(),
+            set_binding: Binding::default(),
             step_amount: None,
+            set_value: None,
             group: None,
         }
     }
 
     #[cfg(not(target_os = "android"))]
-    pub fn bindings(&self) -> [(QuickAction, &Binding); 3] {
+    pub fn bindings(&self) -> [(QuickAction, &Binding); 4] {
         [
             (QuickAction::Lock, &self.lock_binding),
             (QuickAction::Increase, &self.increase_binding),
             (QuickAction::Decrease, &self.decrease_binding),
+            (QuickAction::Set, &self.set_binding),
         ]
     }
 
@@ -175,6 +193,7 @@ impl QuickEntry {
             QuickAction::Lock => &mut self.lock_binding,
             QuickAction::Increase => &mut self.increase_binding,
             QuickAction::Decrease => &mut self.decrease_binding,
+            QuickAction::Set => &mut self.set_binding,
         }
     }
 

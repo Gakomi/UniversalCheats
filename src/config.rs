@@ -736,6 +736,7 @@ impl QuickList {
             // Never hold a value under the key of another one.
             entry.lock.take_if(|lock| lock.key() != entry.key);
             entry.step_amount.take_if(|step| !is_step(step));
+            entry.set_value.take_if(|value| !is_set_value(value));
         }
         list.mend();
         list.engine = engine.into();
@@ -847,6 +848,7 @@ fn parse_list(engine: EngineKind, text: &str) -> Result<QuickList, String> {
         entry.label = name(&entry.label);
         entry.lock.take_if(|lock| lock.key() != entry.key);
         entry.step_amount.take_if(|step| !is_step(step));
+        entry.set_value.take_if(|value| !is_set_value(value));
     }
     let mut read = QuickList {
         entries: list.entries,
@@ -860,6 +862,13 @@ fn parse_list(engine: EngineKind, text: &str) -> Result<QuickList, String> {
 /// The direction comes from the shortcut, so an amount has no sign.
 fn is_step(step: &serde_json::Number) -> bool {
     step.as_f64().is_some_and(|step| step > 0.)
+}
+
+/// The longest text to set, which is the most the Ren'Py bridge accepts.
+pub const SET_VALUE: usize = 256;
+
+fn is_set_value(value: &str) -> bool {
+    (1..=SET_VALUE).contains(&value.chars().count())
 }
 
 /// Reads an amount for the shortcuts that count up and down.
@@ -1256,7 +1265,7 @@ fn shortcuts_of_values_are_saved_and_shared() {
     use gilrs::Button;
     let mut gold = QuickEntry::new(LockKey::Gold);
     let text = serde_json::to_string(&gold).unwrap();
-    assert!(!text.contains("binding") && !text.contains("step"));
+    assert!(!text.contains("binding") && !text.contains("step") && !text.contains("set_"));
     let key = |text: &str| Press::Key(KeyCombo::try_from(text.to_owned()).unwrap());
     let pad = [Some(Button::Select), Some(Button::DPadUp), None];
     let pad = Press::Pad(PadCombo::Custom(pad.map(|b| b.map(Control::Button))));
@@ -1264,6 +1273,8 @@ fn shortcuts_of_values_are_saved_and_shared() {
     gold.binding_mut(QuickAction::Increase).set(key("Ctrl+1"));
     gold.binding_mut(QuickAction::Increase).set(pad);
     gold.step_amount = parse_step("250");
+    gold.binding_mut(QuickAction::Set).set(key("F8"));
+    gold.set_value = Some("77777".into());
     assert_eq!(gold.increase_binding.label(), "Ctrl+1 · View + D-pad Up");
     let up = &gold.increase_binding;
     assert!(up.is(key("Ctrl+1")) && up.is(pad) && !up.is(key("1")));
@@ -1290,6 +1301,8 @@ fn shortcuts_of_values_are_saved_and_shared() {
         "increase_binding",
         "decrease_binding",
         "step_amount",
+        "set_binding",
+        "set_value",
     ] {
         // The empty one is left out.
         assert_eq!(saved.contains(name), name != "decrease_binding", "{name}");
@@ -1310,5 +1323,14 @@ fn shortcuts_of_values_are_saved_and_shared() {
         assert_eq!(read[0].increase_binding.is_empty(), kept);
         fs::write(&file, saved.replace(old, new)).unwrap();
         assert_eq!(open().0.entries[0].step_amount.is_some(), kept);
+    }
+    // Neither does a value that nothing can be set to.
+    for new in ["5", "\"\"", &format!("\"{}\"", "x".repeat(SET_VALUE + 1))] {
+        let read = parse_list(engine, &shared.replace("\"77777\"", new));
+        let read = read.unwrap().entries;
+        assert_eq!((read.len(), &read[0].set_value), (2, &None));
+        assert_eq!(read[0].set_binding, entries[0].set_binding);
+        fs::write(&file, saved.replace("\"77777\"", new)).unwrap();
+        assert_eq!(open().0.entries[0].set_value, None);
     }
 }

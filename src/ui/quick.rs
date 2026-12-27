@@ -121,6 +121,11 @@ pub(super) fn is_number(now: &Edit) -> bool {
     }
 }
 
+/// Lists and objects are only shown.
+fn settable(now: &Edit) -> bool {
+    is_number(now) || with(now, &text(now), 0).is_some()
+}
+
 /// `now` set to the number in `text` plus `step`, or to `text` itself. The value
 /// keeps its type. `None` if it cannot hold that.
 pub(super) fn with(now: &Edit, text: &str, step: i64) -> Option<Edit> {
@@ -315,7 +320,7 @@ impl Editor {
             return changed.then(|| with(now, &on.to_string(), 0)).flatten();
         }
         let number = is_number(now);
-        if !number && with(now, &text(now), 0).is_none() {
+        if !settable(now) {
             // Lists and objects are edited as JSON in the Variables tab.
             ui.add(egui::Label::new(RichText::new(text(now)).monospace()).truncate());
             return None;
@@ -405,11 +410,11 @@ fn drawer_button(ui: &mut Ui, entry: &QuickEntry, open: bool) -> bool {
     let (glyph, set, hint) = (
         "±",
         entry.step_amount.is_some(),
-        "Step (+ / −) & Group".to_owned(),
+        "Step, Set Value & Group".to_owned(),
     );
     #[cfg(not(target_os = "android"))]
     let (glyph, set, hint) = {
-        let mut hint = String::from("Hotkeys, Step (+ / − / 🔒) & Group");
+        let mut hint = String::from("Hotkeys, Step, Set Value & Group");
         let set = entry.bindings().into_iter().filter(|(_, b)| !b.is_empty());
         let set = set.map(|(action, binding)| {
             hint += &format!("\n{action:?}: {}", binding.label());
