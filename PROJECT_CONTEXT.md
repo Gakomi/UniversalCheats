@@ -156,6 +156,8 @@ the memory search.
   settings or reserved. `Overlay::escape` reads it from the window before `poll`
   adds the Escape of the B button, which must not close it. It acts on the
   release, or a game would get the repeated press and open its menu.
+- The toggle key also hides the overlay only on its release (`close`). SDL reports a held
+  key as pressed once the grab ends, and `PageUp` rolls a Ren'Py story back.
 - `global-hotkey` 0.7 does not flush after it unregisters keys on X11, so they stay
   reserved until its next request. Use `give_back`. Test it on a desktop with
   `cargo test --locked --lib a_key_is_given_back -- --ignored`.

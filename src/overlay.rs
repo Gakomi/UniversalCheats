@@ -227,12 +227,16 @@ impl KeyState {
         (!codes.is_empty()).then_some(Self { connection, codes })
     }
 
-    fn released(&self) -> bool {
+    /// None if the server does not answer.
+    fn down(&self) -> Option<bool> {
         use x11rb::protocol::xproto::ConnectionExt;
-        let keys = self.connection.query_keymap().ok();
-        let up = |keys: &[u8], code: u8| keys[usize::from(code / 8)] >> (code % 8) & 1 == 0;
-        keys.and_then(|k| k.reply().ok())
-            .is_some_and(|k| self.codes.iter().all(|code| up(&k.keys, *code)))
+        let keys = self.connection.query_keymap().ok()?.reply().ok()?.keys;
+        let down = |code: &u8| keys[usize::from(code / 8)] >> (code % 8) & 1 == 1;
+        Some(self.codes.iter().any(down))
+    }
+
+    fn released(&self) -> bool {
+        self.down() == Some(false)
     }
 }
 
@@ -312,7 +316,7 @@ pub struct Overlay {
     focused: bool,
     /// Escape is held, and whether letting go of it closes the overlay.
     escape: Option<bool>,
-    /// It was let go.
+    /// Hide as soon as the toggle key is let go.
     close: bool,
     keyboard: Option<Keyboard>,
     active: bool,
@@ -1221,12 +1225,23 @@ impl Overlay {
                 .is_none_or(|t| t.elapsed() > Duration::from_millis(300))
         {
             self.last = Some(Instant::now());
-            if self.hidden || self.can_hide() {
-                self.visible(ctx, self.hidden);
+            if self.hidden {
+                self.visible(ctx, true);
+            } else {
+                self.close = true;
             }
         }
-        if std::mem::take(&mut self.close) && self.active && !self.hidden && self.can_hide() {
-            self.visible(ctx, false);
+        if self.close {
+            // The game would get a key that is still held. PageUp takes a Ren'Py
+            // story back, together with what was just edited.
+            if self.toggle_key_down() {
+                ctx.request_repaint_after(Duration::from_millis(15));
+            } else {
+                self.close = false;
+                if self.active && !self.hidden && self.can_hide() {
+                    self.visible(ctx, false);
+                }
+            }
         }
         // A controller could still open it, but nobody expects a hidden window
         // without a game.
@@ -1242,6 +1257,17 @@ impl Overlay {
         if let Some(kb) = &self.keyboard {
             kb.draw(ctx);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn toggle_key_down(&self) -> bool {
+        self.key_state.as_ref().and_then(KeyState::down) == Some(true)
+    }
+
+    /// Windows only passes on a key that is held long enough to repeat.
+    #[cfg(not(target_os = "linux"))]
+    fn toggle_key_down(&self) -> bool {
+        false
     }
 
     /// Returns whether another window can take the trainer's place.
