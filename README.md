@@ -550,6 +550,26 @@ Choose a game with a writable `game/` directory; its scripts may be loose or in 
 - **All Variables:** Everything else, as described below.
 - **Search by Value:** Find a value by how it changes, anywhere in the game. See [Search by Value](#values-in-renpy-games).
 - **☆** pins a value to the [★ Quick tab](#-quick-tab), also one inside of an object.
+- **Choices in the Game:** Shows inside the game what each choice does, as described below.
+
+### Choices in the Game
+
+When the game offers a choice, a small **Choices detected** button appears at its top left. Click it, or press **`Alt+C`**, to open a list of all choices of this menu, also of those that the game hides from you:
+
+| Column | Shows |
+| --- | --- |
+| **Visible** | **True** if the game offers this choice, **False** if it is hidden or locked |
+| **What it does** | The values it changes, such as `love += 1`. What only happens under a condition has the condition behind it |
+| **Code** | **Show** opens the condition of the choice with the present values, and the lines of the script that follow. If the choice jumps to another place, you see its start, too |
+| **Next label** | The places in the story it can lead to |
+
+**Select** makes a choice, also a hidden one. With the list open, **`Alt+1`** to **`Alt+9`** do the same. **X** closes the list.
+
+- The list tells what comes next, so it can spoil the story. To get rid of the button, turn off **Choices in the Game** beside the tabs of the trainer. It also disappears when you disconnect.
+- A hidden choice may lead to a part of the story that the game is not ready for. Save first.
+- Nothing of it gets into your saves. Only the small picture of a save can show the button.
+- Choices that a game makes with its own screens or in Python, without a normal Ren'Py menu, are not detected or say **Not found**.
+- A game that was patched on Android with an older version has to be patched again for it.
 
 ### All Variables
 

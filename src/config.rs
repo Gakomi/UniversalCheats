@@ -28,6 +28,8 @@ pub struct AppSettings {
     /// Keep the pinned values above the game while the trainer is hidden.
     #[cfg(not(target_os = "android"))]
     pub watch: bool,
+    /// Ren'Py games show what the choices of an open menu do.
+    pub choices: bool,
     /// Show the bubble above a running game, if Android allows it.
     #[cfg(target_os = "android")]
     pub bubble: bool,
@@ -43,6 +45,7 @@ impl Default for AppSettings {
             fast_percent: 300,
             #[cfg(not(target_os = "android"))]
             watch: false,
+            choices: true,
             #[cfg(target_os = "android")]
             bubble: true,
         }
@@ -917,6 +920,7 @@ fn settings_round_trip_and_fall_back() {
                 speed_pad: PadCombo::Sticks,
                 fast_percent: 155,
                 watch: true,
+                choices: false,
             };
             settings.write(&path).unwrap();
             assert_eq!(AppSettings::read(&path), settings);

@@ -1,5 +1,5 @@
 # coding: utf-8
-# Tests values.py with a small stand-in for Ren'Py, in Python 2.7 and 3:
+# Tests values.py and choices.py with a small stand-in for Ren'Py, in Python 2.7 and 3:
 #   python3 src/bridges/renpy/values_test.py tests/scan_rules.txt
 # Without the file, it answers commands like the bridge does, for the test in renpy.rs.
 from __future__ import print_function, unicode_literals
@@ -26,10 +26,17 @@ else:
 
 here = os.path.dirname(os.path.abspath(__file__))
 python = sys.modules.get("__builtin__") or sys.modules["builtins"]
-values = {"__name__": "values", "__builtins__": python}
-with io.open(os.path.join(here, "values.py"), encoding="utf-8") as f:
-    source = f.read()
-types.FunctionType(compile(source, "values.py", "exec", 0, True), values)()
+
+
+def load(name):
+    out = {"__name__": str(name), "__builtins__": python}
+    with io.open(os.path.join(here, name + ".py"), encoding="utf-8") as f:
+        source = f.read()
+    types.FunctionType(compile(source, name + ".py", "exec", 0, True), out)()
+    return out
+
+
+values, choices = load("values"), load("choices")
 
 ran = []  # Code of the game that a look at its values has run.
 
@@ -586,6 +593,178 @@ def results_are_searched_again_after_a_change():
     # Without results there is nothing to go on with.
     game.v.command(dict(cmd="find"))
     assert game.again("unchanged") == [] and game.v.finding is None
+
+
+# ---- The choices of a menu ----
+
+def node(kind, **inside):
+    """A statement of a script."""
+    inside.setdefault("next", None)
+    return type(str(kind), (object,), inside)()
+
+
+def python_node(source):
+    return node("Python", code=node("PyCode", source=source))
+
+
+def jump(target):
+    return node("Jump", target=target, expression=False)
+
+
+def story_of(*block, **labels):
+    lines = choices["story"](block, labels.get)
+    return lines, ["  " * line.depth + line.text for line in lines]
+
+
+@test
+def a_choice_says_what_it_does():
+    call = node("ArgumentInfo", arguments=[(None, '"night"'), ("loud", "True"), (None, "more")],
+                starred_indexes=set([2]))
+    cellar = node("Label", name="cellar", next=node("Scene", imspec=(("bg", "cellar"), None)))
+    cellar.next.next = python_node("lamp = True")
+    # What is in the block of an `if` is not reached by following the story.
+    cellar.next.next.next = node("If", entries=[("dark", [python_node("fear += 1")])])
+    cellar.next.next.next.next = node("Menu", items=[("Above", None, None), ("Up", "True", []),
+                                                     ("Down", "lamp", [])])
+    lines, text = story_of(
+        node("Translate", block=[node("Say", who="l", what="Oh! {b}A ring{/b}\nfor me?")]),
+        node("EndTranslate"), node("TranslateSay", who=None, what="Quiet."),
+        python_node("\n    # A gift.\n    money -= 100\n    for i in bag:\n        i.age()\n    renpy.pause(1)"),
+        node("If", entries=[("love > 5", [python_node("love += 2"), jump("home")]),
+                            ("met", [node("Pass")]), ("True", [python_node("love = 0")])]),
+        node("While", condition="day < 7", block=[python_node("day += 1")]),
+        node("Call", label="station", expression=False, arguments=call),
+        node("Call", label="places[0]", expression=True, arguments=None),
+        node("Return", expression=None), node("With", expr="dissolve"),
+        node("UserStatement", line="play music  theme"), node("Unheard"),
+        jump("cellar"), cellar=cellar)
+    assert text == [
+        'l "Oh! {b}A ring{/b} for me?"', '"Quiet."', "money -= 100", "for i in bag:", "  i.age()",
+        "renpy.pause(1)",
+        "if love > 5:", "  love += 2", "  jump home", "elif met:", "  pass", "else:",
+        "  love = 0", "while day < 7:", "  day += 1", 'call station("night", loud=True, *more)',
+        "call expression places[0]", "return", "with dissolve", "play music theme",
+        "jump cellar"], text
+    assert choices["effects"](lines) == (
+        "money -= 100\nfor i in bag:\ni.age()\n… and 3 more")
+    assert choices["targets"](lines) == "home, station, cellar"
+    # The first place that it goes to in any case is shown, too, until the next menu.
+    lines, text = story_of(node("If", entries=[("a", [jump("home")])]), jump("cellar"),
+                           cellar=cellar, home=cellar)
+    assert text == ["if a:", "  jump home", "jump cellar", "label cellar:", "  scene bg cellar",
+                    "  lamp = True", "  if dark:", "    fear += 1", '  menu: "Up", "Down"'], text
+    assert choices["effects"](lines) == "lamp = True\nfear += 1 (if dark)"
+    # A place that leads to itself, one that does not exist, and none.
+    loop = node("Label", name="loop")
+    loop.next = node("With", expr="fade")
+    loop.next.next = loop.next
+    assert len(story_of(jump("loop"), loop=loop)[1]) == choices["NODES"] + 2
+    assert story_of(jump("gone"))[1] == ["jump gone"]
+    lines, text = story_of(node("Pass"))
+    assert (choices["effects"](lines), choices["targets"](lines)) == ("No changes", "N/A")
+    # A menu inside of the choice.
+    inner = node("Menu", items=[("Why?", None, None), ("Yes", "True", [python_node("a = 1")]),
+                                ("No", "met", [node("Pass")])])
+    lines, text = story_of(inner)
+    assert text == ["menu:", '  "Yes":', "    a = 1", '  "No" if met:', "    pass"], text
+    assert choices["effects"](lines) == 'a = 1 ("Yes")'
+
+
+class ChoiceReturn(object):
+    def __init__(self, label, value, location, sensitive=True):
+        self.label, self.value, self.location = label, value, location
+        self.sensitive = sensitive
+
+    def __call__(self):
+        return self.value
+
+
+def panel_of(game, statement=None):
+    """The panel in a game, at a statement of its script."""
+    r = game.renpy
+    r.ui = types.ModuleType(str("ui"))
+    r.ui.ChoiceReturn = ChoiceReturn
+    r.substitutions = types.ModuleType(str("substitutions"))
+    r.substitutions.substitute = lambda text: (text.replace("[name]", game.store.name), True)
+    r.text = types.ModuleType(str("text"))
+    r.text.extras = types.ModuleType(str("extras"))
+    r.text.extras.filter_text_tags = lambda text, allow: text.replace("{i}", "")
+    r.game.script = types.ModuleType(str("script"))
+    r.game.script.namemap = {"here": statement}
+    r.game.context().current = "here"
+    r.config.overlay_functions = []
+    return choices["Panel"](r, game.v)
+
+
+@test
+def choices_that_are_not_offered_are_listed():
+    block = [node("Pass")]
+    menu = node("Menu", items=[
+        ("What now?", None, None), ("Talk to {i}[name]", "True", block),
+        ("Buy a {{ring}", " money >= 100 ", block), ("Wait", "money", block), ("Go", None, block)])
+    on_screen = [("What now?", None), ("Talk", ChoiceReturn("Talk", 1, "here")),
+                 ("Wait", ChoiceReturn("Wait", 3, "here", sensitive=False))]
+    screens = dict(say=dict(who="Eve"), choice=dict(items=on_screen))
+    game = Game(screens=screens, name="Eve", money=40)
+    panel = panel_of(game, menu)
+    assert panel.on_screen() is on_screen
+    found = panel.read(on_screen)
+    assert [(c.number, c.text, c.shown, c.condition) for c in found] == [
+        (1, "Talk to Eve", True, None), (2, "Buy a {ring}", False, "money >= 100"),
+        (3, "Wait", False, "money"), (4, "Go", False, None)]
+    # Each leads to its place in the menu. Those of the game do it in its own way.
+    assert found[0].action is on_screen[1][1]
+    assert [c.action() for c in found] == [1, 2, 3, 4] and found[1].action.location == "here"
+    # A screen may make a list of its own, and others use the same name.
+    for scope, expected in [
+        (dict(_kwargs=dict(items=on_screen), items=list(on_screen)), on_screen),
+        (dict(_kwargs=dict(items=on_screen)), on_screen), (dict(items=["key"]), None),
+        (dict(items=[("Exit", None)]), None), (dict(items=None), None),
+    ]:
+        panel = panel_of(Game(screens=dict(x=scope), name="Eve"), menu)
+        assert panel.on_screen() is expected, scope
+    # Without a menu in the script, there is only what is on screen.
+    panel = panel_of(game, node("Python"))
+    assert [(c.text, c.shown, c.block) for c in panel.read(on_screen)] == [
+        ("Talk", True, None), ("Wait", False, None)]
+    assert not ran, ran
+
+
+@test
+def conditions_show_the_present_values():
+    hero = thing(love=3, bag=RevertableList(["map", "key"]), stats=RevertableDict(luck=4),
+                 trap=Trap(), fun=lambda: ran.append("fun"))
+    game = Game({"store.shop": dict(open=False)}, dict(best=5), money=40, met=True, name="Eve",
+                nothing=None, hero=hero, used=set(["park"]))
+    panel = panel_of(game)
+    for condition, now in [
+        ("money >= 100 and (met or not money)", "money = 40, met = True"),
+        ("hero.love + 1 > 2 and name != 'Bob'", 'hero.love = 3, name = "Eve"'),
+        ("'key' in hero.bag and hero.bag[0] == 'x'",
+         'hero.bag = ["map", "key"], hero.bag[0] = "map"'),
+        ("hero.stats['luck'] or 'park' in used", 'hero.stats["luck"] = 4, used = {"park"}'),
+        ("shop.open and persistent.best is nothing",
+         "shop.open = False, persistent.best = 5, nothing = None"),
+        ("hero.fun() and hero.trap and hero.gone and gone and len(name)", 'name = "Eve"'),
+        ("not valid", ""), ("a b", ""),
+    ]:
+        assert panel.now(condition) == now, (condition, panel.now(condition))
+    assert not ran, ran
+
+
+@test
+def a_problem_with_the_panel_does_not_stop_the_game():
+    on_screen = [("Talk", ChoiceReturn("Talk", 0, "here"))]
+    game = Game(screens=dict(choice=dict(items=on_screen)))
+    panel = panel_of(game)
+    draw, = game.renpy.config.overlay_functions
+    draw()
+    assert not game.v.problems, "it is off"
+    assert panel.show(True) and not panel.show(True)
+    # The stand-in cannot draw anything.
+    draw()
+    draw()
+    assert len(game.v.problems) == 1 and "Cannot show the choices" in game.v.problems[0]
 
 
 @test

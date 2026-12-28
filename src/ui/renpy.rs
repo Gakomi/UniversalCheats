@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     bridges::{Edit, Session},
+    config::SharedSettings,
     detector::EngineKind,
     scan::{Goal, Mode, Request, Step},
     state::{GameState, Held, LockKey, MATCH, SharedState, UnityRow},
@@ -295,14 +296,31 @@ fn weak(ui: &mut Ui, text: &str, hint: &str) {
 }
 
 impl Inspector {
-    pub(super) fn tabs(&mut self, ui: &mut Ui, quick: &mut Quick) {
+    pub(super) fn tabs(
+        &mut self,
+        ui: &mut Ui,
+        quick: &mut Quick,
+        settings: &SharedSettings,
+        message: &mut String,
+    ) {
         for (index, title) in TITLES.into_iter().enumerate() {
             quick::tab(ui, quick, &mut self.tab, index, title);
+        }
+        let mut settings = settings.lock().unwrap();
+        let switch = ui
+            .checkbox(&mut settings.choices, "Choices in the Game")
+            .on_hover_text("When the game offers a choice, a small button at its top left opens a list of all choices, also hidden ones: what each does and where it leads.");
+        // On a computer, the overlay saves the settings.
+        if cfg!(target_os = "android")
+            && switch.changed()
+            && let Err(e) = settings.save()
+        {
+            *message = e.to_string();
         }
     }
 
     /// Asks the game for what is on screen. Pinned and locked values always come.
-    pub(super) fn request(&mut self, session: Option<&Session>, quick: bool) {
+    pub(super) fn request(&mut self, session: Option<&Session>, choices: bool, quick: bool) {
         let Some(session) = session.filter(|s| s.live()) else {
             self.view = None;
             return;
@@ -320,6 +338,7 @@ impl Inspector {
             from: self.from,
             engine: self.reach.engine,
             hidden: self.reach.hidden,
+            choices,
         };
         if self.view.as_ref() != Some(&view) && session.ask(&view).is_ok() {
             self.view = Some(view);
@@ -1194,6 +1213,7 @@ fn the_tree_asks_for_what_is_opened() {
     let (texts, asked) = click(&mut trainer, "All Variables", 0);
     let expected = serde_json::json!({
         "cmd": "view", "tab": "tree", "open": [["", 0]], "from": 0, "engine": false, "hidden": false,
+        "choices": true,
     });
     assert_eq!(asked, [expected]);
     for text in [

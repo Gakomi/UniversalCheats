@@ -860,6 +860,15 @@ class Values(object):
             return short(repr(value[:PREVIEW] if type(value) in (bytes, bytearray) else value))
         return ""
 
+    def about(self, value):
+        """A value as it would be in the script. None if it is not plain data."""
+        what = kind(value)
+        if what in ("none", "bool", "int", "float", "str", "list", "tuple", "set", "dict"):
+            text = "{0}".format(value) if what in ("none", "bool") else self.preview(value, what)
+            around = {"str": '""', "list": "[]", "tuple": "()", "set": "{}", "dict": "{}"}
+            return text.join(around.get(what) or ("", ""))
+        return None
+
     def fixed(self, holder, step, value, what):
         """Why a value cannot be edited, as a word that the trainer explains."""
         if what in ("none", "enum"):

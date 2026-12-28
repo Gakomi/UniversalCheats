@@ -52,6 +52,8 @@ pub enum Ask {
         from: usize,
         engine: bool,
         hidden: bool,
+        /// Show what the choices of an open menu do, inside of the game.
+        choices: bool,
     },
     /// Without a text, it ends the search and keeps or forgets its results.
     Find {

@@ -388,7 +388,10 @@ impl Trainer {
                 EngineKind::RpgMaker(_) | EngineKind::ChronoTrigger => {
                     self.maker.tabs(ui, quick, engine)
                 }
-                EngineKind::RenPy => self.renpy.tabs(ui, quick),
+                EngineKind::RenPy => {
+                    let settings = &self.options.settings;
+                    self.renpy.tabs(ui, quick, settings, &mut self.message)
+                }
                 EngineKind::WolfRpg
                 | EngineKind::GenericMemory
                 | EngineKind::Unreal3
@@ -408,7 +411,8 @@ impl Trainer {
             self.unity.request(session, engine, self.quick.open);
         }
         if engine == EngineKind::RenPy {
-            self.renpy.request(session, self.quick.open);
+            let choices = self.options.settings.lock().unwrap().choices;
+            self.renpy.request(session, choices, self.quick.open);
         }
         let quick = &mut self.quick;
         let (state, translator, message) = (&self.state, &self.translator, &mut self.message);

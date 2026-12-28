@@ -946,6 +946,7 @@ label main_menu:
         from: 0,
         engine: false,
         hidden: false,
+        choices: false,
     };
     wait("start", &|state| state.store.contains_key("strength"));
 
@@ -1057,6 +1058,182 @@ label main_menu:
     set("persistent.best", json!(901));
     wait("persistent edit", &|state| state.store["best"] == 901);
     assert_eq!(state.lock().unwrap().store["touched"], false);
+    while !session.finished() && start.elapsed() < Duration::from_secs(35) {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(session.finished());
+    session.disconnect().unwrap();
+}
+
+/// The panel in a real engine: what it says, what its buttons do, and that no save
+/// has any of it.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires RENPY_SDK pointing to a Linux Ren'Py SDK and a display"]
+fn renpy_sdk_choices() {
+    use crate::{state::GameState, variables::Ask};
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    let _lock = PORT_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("game");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(temp.path().join("renpy")).unwrap();
+    fs::write(
+        dir.join("script.rpy"),
+        r#"
+define config.name = "UniversalCheats Choices"
+define config.has_sound = False
+define narrator = Character(None)
+default money = 40
+default asked = 0
+default picked = ""
+default press = ""
+default saved = ""
+init python:
+    def knows_her():
+        store.asked += 1
+        return True
+    def look():
+        """What is on the overlay layer, and a click on a button there: its text and
+        which one of those with this text."""
+        import glob, os, zipfile
+        texts, buttons = [], []
+        def text(d):
+            return "".join(getattr(d, "text", None) or [])
+        def visit(d):
+            kind = type(d).__name__
+            if kind == "Text":
+                texts.append(text(d))
+            elif kind == "Button":
+                buttons.append(d)
+        for entry in renpy.game.context().scene_lists.layers["overlay"]:
+            entry.displayable.visit_all(visit)
+        # The trainer only gets short texts.
+        for n in range(8):
+            setattr(store, "shown%d" % n, "|".join(texts)[n * 200:][:200])
+        if press == "save":
+            store.press = ""
+            renpy.save("check")
+            name, = glob.glob(os.path.join(config.gamedir, "saves", "check*"))
+            data = zipfile.ZipFile(name).read("log")
+            parts = b"universal_cheats", b"Choices detected", b"Viewport", b"picked"
+            store.saved = "".join("ny"[part in data] for part in parts)
+        elif press:
+            name, number = press.split("/")
+            store.press = ""
+            return [b for b in buttons if text(b.child) == name][int(number)].clicked()
+screen say(who, what):
+    text what id "what"
+screen choice(items):
+    vbox:
+        yalign 0.5
+        for i in items:
+            textbutton i.caption action i.action
+    timer 0.1 repeat True action Function(look)
+label main_menu:
+    return
+label start:
+    menu:
+        "What now?"
+        "Talk to her":
+            $ picked = "talk"
+        "Buy the {b}ring{/b}" if knows_her() and money >= 100:
+            $ money -= 100
+            jump bought
+        "Run" if False:
+            $ picked = "run"
+    $ renpy.quit()
+label bought:
+    $ picked = "ring"
+    $ renpy.pause(1.5, hard=True)
+    $ renpy.quit()
+"#,
+    )
+    .unwrap();
+    let game = detect(temp.path()).unwrap();
+    let sdk = PathBuf::from(std::env::var_os("RENPY_SDK").unwrap());
+    let options = LaunchOptions {
+        wrapped: vec![
+            sdk.join("renpy.sh").into_os_string(),
+            temp.path().as_os_str().into(),
+        ],
+        ..Default::default()
+    };
+    let state = crate::state::SharedState::default();
+    let mut session = launch_and_connect(&game, state.clone(), &options).unwrap();
+    let start = Instant::now();
+    let wait = |what: &str, done: &dyn Fn(&GameState) -> bool| {
+        while !(session.live() && done(&state.lock().unwrap())) {
+            let log = fs::read_to_string(temp.path().join("log.txt"));
+            let trace = fs::read_to_string(temp.path().join("traceback.txt"));
+            assert!(
+                start.elapsed() < Duration::from_secs(28) && !session.finished(),
+                "{what}, status: {}, {:?}, log: {log:?}, {trace:?}",
+                session.status(),
+                state.lock().unwrap().store,
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let view = |choices| Ask::View {
+        tab: "tree",
+        open: vec![],
+        from: 0,
+        engine: false,
+        hidden: false,
+        choices,
+    };
+    let shown = |state: &GameState| -> String {
+        let parts = (0..8).filter_map(|n| state.store.get(&format!("shown{n}"))?.as_str());
+        parts.collect()
+    };
+    let press = |button: &str| {
+        let (key, value) = ("press".into(), json!(button));
+        session.send(Edit::Store { key, value }).unwrap();
+    };
+    const BUTTON: &str = "≡ Choices detected (2 hidden)";
+    let closed = |state: &GameState| shown(state) == BUTTON;
+
+    wait("start", &|state| state.store.contains_key("asked"));
+    session.ask(&view(false)).unwrap();
+    // The variables are gone for a moment when the story starts.
+    wait("menu", &|state| state.store.get("asked") == Some(&json!(1)));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(shown(&state.lock().unwrap()), "", "it is off");
+    session.ask(&view(true)).unwrap();
+    wait("button", &closed);
+
+    press(&format!("{BUTTON}/0"));
+    let rows = "1|Talk to her|True|picked = \"talk\"|Show|N/A|Select|\
+                2|Buy the ring|False|money -= 100\npicked = \"ring\"|Show|bought|Select|\
+                3|Run|False|picked = \"run\"|Show|N/A|Select";
+    wait("rows", &|state| shown(state).contains(rows));
+    press("Show/1");
+    let code = "|Only if: knows_her() and money >= 100\nNow: money = 40|\
+                money -= 100|jump bought|label bought:|picked = \"ring\"|";
+    wait("code", &|state| shown(state).contains(code));
+    press("save");
+    wait("save", &|state| state.store["saved"] == "nnny");
+    press("X/0");
+    wait("closed", &closed);
+    // It disappears with the switch, and the game goes on.
+    session.ask(&view(false)).unwrap();
+    wait("off", &|state| shown(state).is_empty());
+    session.ask(&view(true)).unwrap();
+    wait("on", &closed);
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(state.store["asked"], 1, "only the game asks");
+        assert_eq!(state.store["picked"], "");
+    }
+
+    // A choice that the game does not offer.
+    press(&format!("{BUTTON}/0"));
+    wait("open again", &|state| shown(state).contains("Select"));
+    press("Select/1");
+    wait("choice", &|state| state.store["picked"] == "ring");
+    assert_eq!(state.lock().unwrap().store["money"], -60);
     while !session.finished() && start.elapsed() < Duration::from_secs(35) {
         std::thread::sleep(Duration::from_millis(40));
     }

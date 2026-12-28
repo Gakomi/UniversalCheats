@@ -3,13 +3,18 @@ init 999 python:
         import json, select, socket, sys, threading, time, types
         import renpy
 
-        # Everything about variables is in renpy/values.py. Ren'Py has an `eval` of
-        # its own, and `exec` is written differently in Python 2.
-        python = sys.modules.get("__builtin__") or sys.modules["builtins"]
-        module = {"__name__": "universal_cheats_values", "__builtins__": python}
-        code = compile(__VALUES__, "universal_cheats_values.py", "exec", 0, True)
-        types.FunctionType(code, module)()
-        values = module["Values"](renpy)
+        # Everything about variables is in renpy/values.py, and the choices are in
+        # renpy/choices.py. Ren'Py has an `eval` of its own, and `exec` is written
+        # differently in Python 2.
+        def load(name, source):
+            python = sys.modules.get("__builtin__") or sys.modules["builtins"]
+            module = {"__name__": str("universal_cheats_" + name), "__builtins__": python}
+            code = compile(source, "universal_cheats_" + name + ".py", "exec", 0, True)
+            types.FunctionType(code, module)()
+            return module
+
+        values = load("values", __VALUES__)["Values"](renpy)
+        panel = load("choices", __CHOICES__)["Panel"](renpy, values)
         closed = threading.Event()
         timing = {"speed": 1.0}
         saved = []
@@ -119,6 +124,10 @@ init 999 python:
 
             renpy.config.periodic_callback = periodic
 
+        def show_choices(on):
+            if panel.show(on):
+                call(renpy.exports.restart_interaction)
+
         def obey(cmd):
             if cmd.get("cmd") == "set_speed":
                 call(set_speed, float(cmd["speed"]))
@@ -128,6 +137,8 @@ init 999 python:
                 call(apply, cmd["key"], cmd["value"])
             else:
                 values.command(cmd)
+                if cmd.get("cmd") == "view":
+                    show_choices(bool(cmd.get("choices")))
 
         def run():
             conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -184,6 +195,7 @@ init 999 python:
                 closed.set()
                 conn.close()
                 values.reset()
+                show_choices(False)
                 if timing["speed"] != 1.0:
                     call(set_speed, 1.0)
 

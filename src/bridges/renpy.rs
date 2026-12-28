@@ -25,13 +25,15 @@ impl Bridge for RenPy {
 const SOURCE: &str = "00_universal_cheats_bridge.rpy";
 const COMPILED: &str = "00_universal_cheats_bridge.rpyc";
 const TEMPLATE: &str = include_str!("renpy.rpy");
-/// Runs in a namespace of its own, so it travels as one line of text.
+/// Both run in a namespace of their own, so they travel as one line of text.
 const VALUES: &str = include_str!("renpy/values.py");
+const CHOICES: &str = include_str!("renpy/choices.py");
 
 pub(super) fn script(token: &str, permanent: bool) -> String {
-    let values = serde_json::to_string(VALUES).expect("a text");
+    let text = |code| format!("u{}", serde_json::to_string(code).expect("a text"));
     TEMPLATE
-        .replace("__VALUES__", &format!("u{values}"))
+        .replace("__VALUES__", &text(VALUES))
+        .replace("__CHOICES__", &text(CHOICES))
         .replace("__SESSION__", token)
         .replace("__PERMANENT__", if permanent { "True" } else { "False" })
 }
@@ -195,6 +197,7 @@ mod tests {
             from: 0,
             engine: false,
             hidden: false,
+            choices: false,
         };
         let json = |ask: &Ask| serde_json::to_string(ask).unwrap();
 
@@ -284,6 +287,7 @@ mod tests {
             from: 0,
             engine: false,
             hidden: false,
+            choices: false,
         }));
         let state = say(scan(Step::First, "72.5", Some(Reach::default()))).0;
         assert_eq!(state.unity.matches, 1);

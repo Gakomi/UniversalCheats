@@ -614,8 +614,18 @@ the memory search.
   into `renpy.rpy` as one line of text, which `compile` and `FunctionType` turn into
   a namespace of its own: Ren'Py replaces `eval`, `list` and `dict` in its stores. It
   runs in Python 2.7 and 3, so no annotations, f-strings or coding line.
+- `bridges/renpy/choices.py` is loaded the same way and draws the choices of an open menu
+  in the game (`Panel`, setting `choices`, sent with `view`). `config.overlay_functions`
+  calls `draw` at the start of each interaction. Ren'Py clears that layer before it
+  saves. It builds the displayables itself: `screen` statements would not work through
+  `native::compile`. All of them have explicit positions and sizes, as a game may change
+  the default style. A problem turns the panel off and goes to the trainer.
+- What the game offers is read from the `items` of the open screen (`ChoiceReturn`), the
+  rest from the `Menu` node at `context().current`. No condition is run again: `now` only
+  reads its variables. **Select** returns the number of the choice, which is what `Menu`
+  waits for, so hidden ones work as well. `Sheet` keeps clicks and the wheel from the game.
 - **Commands** (`Ask` in `variables.rs`): `view` (tab `tree`, `scan` or `none`, the open
-  paths with their first child, `engine`, `hidden`), `find`, `again`, `follow`, `trust`
+  paths with their first child, `engine`, `hidden`, `choices`), `find`, `again`, `follow`, `trust`
   and `scan`. `again` is a `scan::Request` and narrows down the results of `find` with the
   code of a next scan (`Values.next`). `Found::searches` is 0 from bridges without it.
   The state answers with `tree`, only if it has changed since the last one, and
@@ -644,7 +654,7 @@ the memory search.
 - `ui/renpy.rs`: Store Variables and Flags read `store`, All Variables draws `tree`,
   and Search by Value uses `search::Panel`. Only names enter the translation pipeline.
   Drafts clear on disconnect; selecting a game clears searches and what is open.
-- Tests: `values_test.py` with a stand-in for Ren'Py, which `cargo test` runs with
+- Tests: `values_test.py` (also for `choices.py`) with a stand-in for Ren'Py, which `cargo test` runs with
   `python3` and which also answers the commands of the trainer. The Python 2 inside
   of Ren'Py SDKs skips every `assert`, so the file refuses to run there. Set
   `Py_OptimizeFlag` to 0 through `ctypes` before it is compiled.
