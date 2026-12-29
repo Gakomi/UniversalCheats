@@ -422,6 +422,7 @@ Groups are headers that you can name, such as "Player Stats" or "Inventory", wit
 | Hide or show what is inside | Choose the arrow in the header |
 | Rename a group | Click its name, or choose **Rename** in its menu |
 | Move a group with everything inside | Drag its header, or use its menu |
+| Put the groups in alphabetical order | Choose **Sort Groups A–Z** beside **New Group**. It appears as soon as there are two groups |
 | Delete a group | Choose **Delete Group** in its menu, then **Keep What Is Inside**, or **Remove What Is Inside, Too** to take its values out of the Quick tab |
 
 The menu of a group is behind **…** in its header, or a right click. Everything works with the keyboard and a controller, too: go to the arrow, to **…** or to the **Group** button in the drawer.
@@ -429,6 +430,7 @@ The menu of a group is behind **…** in its header, or a right click. Everythin
 - **Hiding values only hides them.** Locks keep holding, hotkeys keep working, and **Keep Pinned Values Visible** still shows them. The header shows how many values are inside and how many of them are locked (**🔒 2**). There is no button that locks or releases a whole group.
 - A group can be in another group, up to four levels deep. A header with a red frame cannot take what you are dragging.
 - Two groups can have the same name.
+- **Sort Groups A–Z** sorts once, also the groups inside of others, and replaces the order you made by hand. Values keep their places, capital letters do not matter, and "Day 2" comes before "Day 10". You can still drag everything afterwards. New and renamed groups stay where they are until you choose it again.
 - The [bulk actions](#bulk-actions-and-quick-amounts) leave out hidden values, and tell how many are shown.
 
 ### Hotkeys and step

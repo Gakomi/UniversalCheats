@@ -239,6 +239,26 @@ impl QuickList {
         id
     }
 
+    /// Puts the groups in the order of their names, also those inside of others.
+    /// Values stay where they are between them. Returns the old place of every entry.
+    pub fn sort_groups(&mut self) -> Vec<usize> {
+        let mut nodes: Vec<_> = self.lines().into_iter().map(|line| line.node).collect();
+        let parents: HashSet<_> = self.groups.iter().map(|group| group.parent).collect();
+        for parent in parents {
+            let own = |node| matches!(node, Node::Group(_)) && self.parent(node) == parent;
+            let places: Vec<_> = (0..nodes.len()).filter(|at| own(nodes[*at])).collect();
+            let mut groups: Vec<_> = places.iter().map(|at| nodes[*at]).collect();
+            groups.sort_by_cached_key(|node| match node {
+                Node::Group(id) => self.group(*id).map(|group| by_name(&group.name)),
+                Node::Entry(_) => None,
+            });
+            for (at, group) in places.into_iter().zip(groups) {
+                nodes[at] = group;
+            }
+        }
+        self.arrange(&nodes)
+    }
+
     fn free_id(&self) -> u32 {
         let used: HashSet<u32> = self.groups.iter().map(|group| group.id).collect();
         let last = used.iter().max().copied().unwrap_or(0);
@@ -342,6 +362,22 @@ impl QuickList {
 fn below(depths: &HashMap<u32, usize>, parent: Option<u32>) -> usize {
     let parent = parent.and_then(|id| depths.get(&id));
     parent.map_or(0, |depth| depth + 1)
+}
+
+/// For the order by name: capital letters do not matter, "Day 2" comes before
+/// "Day 10", and groups without a name are last.
+fn by_name(name: &str) -> (bool, String) {
+    let name = name.trim().to_lowercase();
+    let mut key = String::new();
+    // Each part is a number, which can be empty, and the character after it.
+    for part in name.split_inclusive(|c: char| !c.is_ascii_digit()) {
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            key.extend(std::iter::repeat_n('0', NAME.saturating_sub(digits)));
+        }
+        key.push_str(part);
+    }
+    (name.is_empty(), key)
 }
 
 #[cfg(test)]
@@ -518,6 +554,39 @@ mod tests {
         list.dissolve(b);
         assert_eq!(text(&list), "1 2 3 4 5");
         assert!(list.groups.is_empty());
+    }
+
+    #[test]
+    fn groups_are_sorted_by_name() {
+        let mut list =
+            list("1 [stats 2 [Weak 3 ] 4 [Armor 5 ] ] 6 [Day10 7 ] [Bag ] 8 [Day2 9 ] [Bag 10 ]");
+        let [first, second] = [4, 6].map(|n| list.groups[n].id);
+        list.group_mut(second).unwrap().collapsed = true;
+        let old = list.entries.clone();
+        let places = list.sort_groups();
+        // Values stay between the same rows, and each group keeps what is in it.
+        let sorted =
+            "1 [Bag ] 6 [Bag 10 ] [Day2 9 ] 8 [Day10 7 ] [stats 2 [Armor 5 ] 4 [Weak 3 ] ]";
+        assert_eq!(text(&list), sorted);
+        for (entry, place) in list.entries.iter().zip(places) {
+            assert_eq!(*entry, old[place]);
+        }
+        // Two with the same name keep their order.
+        let bags: Vec<_> = list.groups.iter().filter(|g| g.name == "Bag").collect();
+        assert_eq!([bags[0].id, bags[1].id], [first, second]);
+        assert!(bags[1].collapsed && !bags[0].collapsed);
+        // Again changes nothing, and neither does a list without groups.
+        assert!(list.sort_groups().into_iter().eq(0..10));
+        assert_eq!(text(&list), sorted);
+        assert!(QuickList::default().sort_groups().is_empty());
+
+        let mut names = ["  ", "Z", "a 1b20", " b", "A 1B3", "", "7", "A", "010", "é"];
+        names.sort_by_cached_key(|name| by_name(name));
+        assert_eq!(
+            names,
+            ["7", "010", "A", "A 1B3", "a 1b20", " b", "Z", "é", "  ", ""]
+        );
+        by_name(&"9".repeat(NAME * 2));
     }
 
     #[test]

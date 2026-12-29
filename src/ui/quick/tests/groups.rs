@@ -333,6 +333,40 @@ fn groups_are_made_named_and_deleted() {
     assert_eq!(outline(&trainer.quick.list), "Skills 1 2");
 }
 
+#[test]
+fn groups_are_sorted_with_a_button() {
+    const SORT: &str = "Sort Groups A–Z";
+    let temp = tempfile::tempdir().unwrap();
+    let (ctx, mut trainer) = pinned(temp.path(), &[1, 2, 3]);
+    let skills = trainer.quick.list.add_group("Skills");
+    let texts = deck_frame(&ctx, &mut trainer, None);
+    assert!(!has(&texts, SORT), "one group is always in order");
+    let hero = trainer.quick.list.add_group("hero");
+    for (id, group) in [(1, skills), (2, hero)] {
+        let node = Entry(value(&trainer, id));
+        trainer.quick.place(node, Some(group), None);
+    }
+    trainer.quick.obey(Order::Fold(skills));
+    assert_eq!(outline(&trainer.quick.list), "3 Skills >1 hero >2");
+    let texts = click(&ctx, &mut trainer, SORT);
+    assert!(at(&texts, "hero").top() < at(&texts, "Skills").top());
+    let list = &trainer.quick.list;
+    assert_eq!(outline(list), "3 hero >2 Skills >1");
+    assert_eq!(outline(&saved(temp.path())), outline(list));
+    assert!(list.group(skills).unwrap().collapsed && !list.group(hero).unwrap().collapsed);
+    // A new name counts with the next click. The open drawer stays with its value.
+    trainer.quick.list.group_mut(hero).unwrap().name = "Vehicles".into();
+    let before = value(&trainer, 2);
+    trainer.quick.drawer = Some(before);
+    click(&ctx, &mut trainer, SORT);
+    assert_eq!(outline(&trainer.quick.list), "3 Skills >1 Vehicles >2");
+    assert_ne!(value(&trainer, 2), before);
+    assert_eq!(trainer.quick.drawer, Some(value(&trainer, 2)));
+    // Rows can still be moved.
+    trainer.quick.obey(Order::Step(Header(hero), true));
+    assert_eq!(outline(&trainer.quick.list), "3 Vehicles >2 Skills >1");
+}
+
 /// Everything works without a mouse.
 #[test]
 fn groups_are_used_with_the_keyboard() {

@@ -562,8 +562,9 @@ the memory search.
   reads every entry and ignores the groups. `mend` runs after loading and
   importing. It moves what has no valid parent to the top, breaks cycles, gives
   repeated IDs a new one, keeps to `DEPTH` and never drops an entry.
-- Change the list only through `put`, `remove`, `dissolve` and `mend`, which keep
-  `at` right. `put` returns where the entries were before, for `drawer`.
+- Change the list only through `put`, `sort_groups`, `remove`, `dissolve` and `mend`,
+  which keep `at` right. `put` and `sort_groups` return where the entries were before,
+  for `drawer` (`Quick::moved`).
 - `collapsed` only hides rows. Nothing that locks, follows, sends or saves may ask
   for it. Only `visible` does, for drawing and for the bulk actions, which
   promise to change just what is shown.

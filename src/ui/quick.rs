@@ -887,12 +887,17 @@ impl Quick {
         let Some(places) = self.list.put(node, parent, before) else {
             return;
         };
-        let now = |old: usize| places.iter().position(|place| *place == old);
-        self.drawer = self.drawer.and_then(now);
         self.reveal = match node {
-            Node::Entry(old) => now(old).map(Node::Entry),
+            Node::Entry(old) => places.iter().position(|p| *p == old).map(Node::Entry),
             group => Some(group),
         };
+        self.moved(&places);
+    }
+
+    /// The entries have another order now. `places` has the old place of each.
+    fn moved(&mut self, places: &[usize]) {
+        let now = |old: usize| places.iter().position(|place| *place == old);
+        self.drawer = self.drawer.and_then(now);
         #[cfg(not(target_os = "android"))]
         self.keys.reset();
         self.unsaved.mark();
@@ -1792,6 +1797,15 @@ impl Quick {
             if group.clicked() {
                 let name = std::mem::take(&mut self.form.label);
                 self.add_group(name.trim());
+            }
+            if self.list.groups.len() > 1 {
+                let sort = ui.button("Sort Groups A–Z").on_hover_text(
+                    "Put the groups in alphabetical order. Values keep their places, and you can still drag everything.",
+                );
+                if sort.clicked() {
+                    let places = self.list.sort_groups();
+                    self.moved(&places);
+                }
             }
             ui.separator();
             self.share
