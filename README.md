@@ -29,7 +29,7 @@ Back up your saves first. Then use one of these:
 
 - **Installed Games:** Games from **Steam**, **Epic Games** (Windows) and **Heroic** (Linux and Steam Deck) appear by themselves. A badge shows the launcher, and each entry shows the engine. Click one to select it. The search field above the list finds games by name or engine, such as `love`, `renpy` or `unity`.
 - **Recent Games:** Click a card to launch one of your last 8 games again, with the same settings.
-- **Select Game** or **Select Folder:** For any other game, choose its program (`.exe` or Linux executable) or its folder.
+- **Select Game** or **Select Folder:** For any other game, choose its program (`.exe` or Linux executable) or its folder. Both buttons are at the bottom, below the list.
 - **Android:** Choose an installed app, or **Select .apk File…**. Windows games for GameNative or Winlator have their own tab.
 
 Choose **Launch & Connect**. If the game needs a mod loader (Unity and Unreal), it is installed for this session and removed afterwards. The trainer hides once the game has connected.

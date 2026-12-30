@@ -251,6 +251,8 @@ pub struct Overlay {
     above: Option<crate::above::Above>,
     /// A controller opened the trainer last.
     by_pad: bool,
+    #[cfg(target_os = "linux")]
+    engine: Option<crate::detector::EngineKind>,
     /// The game minimizes itself when it loses the focus.
     #[cfg(target_os = "linux")]
     minimizes: bool,
@@ -353,6 +355,8 @@ impl Overlay {
             #[cfg(target_os = "linux")]
             above: None,
             by_pad: false,
+            #[cfg(target_os = "linux")]
+            engine: None,
             #[cfg(target_os = "linux")]
             minimizes: false,
             #[cfg(target_os = "linux")]
@@ -953,14 +957,29 @@ impl Overlay {
         false
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn set_engine(&mut self, engine: Option<crate::detector::EngineKind>) {
+        self.engine = engine;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn needs_focus(&self) -> bool {
+        use crate::detector::{Engine, EngineKind};
+        // An X11 grab cannot redirect keys delivered directly to a Wayland
+        // game. MV/MZ under Proton can keep acting on keys typed in the trainer.
+        let rpg = matches!(
+            self.engine,
+            Some(EngineKind::RpgMaker(Engine::MV | Engine::MZ))
+        );
+        (self.by_pad || rpg) && !self.minimizes
+    }
+
     /// Opens the window above the game, which keeps the focus.
     #[cfg(target_os = "linux")]
     fn open_above(&mut self, ctx: &egui::Context) -> bool {
         // Without a game there is nothing to keep the focus in, and the window
-        // would be missing in Alt+Tab. A game with the focus follows the
-        // controller as well, so then only do this to one which would disappear
-        // otherwise.
-        if !self.active || self.manual || self.by_pad && !self.minimizes {
+        // would be missing in Alt+Tab.
+        if !self.active || self.manual || self.needs_focus() {
             return false;
         }
         if !self.above.as_mut().is_some_and(|above| above.open()) {
@@ -1583,6 +1602,24 @@ fn shown(commands: &[Cmd]) -> Option<bool> {
         Cmd::Visible(visible) => Some(*visible),
         _ => None,
     })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn keyboard_overlay_takes_focus_for_mv_and_mz() {
+    use crate::detector::{Engine, EngineKind};
+    let mut overlay = Overlay::new(false, SharedSettings::default());
+    for engine in [Engine::MV, Engine::MZ] {
+        overlay.set_engine(Some(EngineKind::RpgMaker(engine)));
+        assert!(overlay.needs_focus());
+        overlay.minimizes = true;
+        assert!(!overlay.needs_focus());
+        overlay.minimizes = false;
+    }
+    overlay.set_engine(Some(EngineKind::RenPy));
+    assert!(!overlay.needs_focus());
+    overlay.by_pad = true;
+    assert!(overlay.needs_focus());
 }
 
 #[test]

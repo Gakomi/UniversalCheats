@@ -137,6 +137,12 @@ pub struct Trainer {
     /// Shows only these games of the library.
     #[cfg(not(target_os = "android"))]
     library_search: String,
+    /// What the rest of the launcher leaves for the list.
+    #[cfg(not(target_os = "android"))]
+    library_height: f32,
+    /// Scroll the list to the selected game once.
+    #[cfg(not(target_os = "android"))]
+    library_reveal: bool,
     #[cfg(not(target_os = "android"))]
     scanning: Option<std::sync::mpsc::Receiver<Vec<crate::launchers::App>>>,
     #[cfg(not(target_os = "android"))]
@@ -228,6 +234,10 @@ impl Trainer {
             library: Vec::new(),
             #[cfg(not(target_os = "android"))]
             library_search: String::new(),
+            #[cfg(not(target_os = "android"))]
+            library_height: 0.,
+            #[cfg(not(target_os = "android"))]
+            library_reveal: false,
             #[cfg(not(target_os = "android"))]
             scanning: wrapped
                 .as_ref()
@@ -802,6 +812,9 @@ impl Trainer {
         }
         #[cfg(not(target_os = "android"))]
         self.poll_launch(ctx);
+        #[cfg(target_os = "linux")]
+        self.overlay
+            .set_engine(self.game.as_ref().map(|g| g.engine));
         #[cfg(target_os = "windows")]
         self.overlay.set_game(
             self.game

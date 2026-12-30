@@ -48,6 +48,10 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 - `Session::health` turns the time since the last message into the status pill.
   A bridge whose game thread is busy or paused sends `beat` messages, which the
   pill shows as "Game paused".
+- `fit_library` in `launcher.rs` gives the list of installed games the height
+  that is left. **Select Game** and **Select Folder** below it end level with the
+  details of the selected game, or with the window if there is none. Both columns
+  must be drawn to know that, so a new height lays the frame out a second time.
 - `widgets::list` holds the values of every page. Without room for it, as in
   split screen on a phone, the page itself scrolls. On Android
   `above_keyboard` moves the page up while the keyboard covers the open field.
@@ -691,15 +695,17 @@ the memory search.
     window on top, so it stays in Alt+Tab.
   - `_NET_ACTIVE_WINDOW` names one placeholder of KWin while any Wayland window is active.
     Keep it: the overlay opens above games of Wine's Wayland driver that way, and gets
-    clicks and keys. It cannot tell two such windows apart, so it stays open if the user
+    clicks. It cannot tell two such windows apart, so it stays open if the user
     goes from the game to another Wayland window.
-  - Opened by a controller, the window takes the focus after all, as the game reads the
-    buttons too and would act on them otherwise. If the game minimizes itself, it
-    comes back and the trainer opens again above it without the focus.
+  - The trainer takes focus for RPG Maker MV/MZ: an X11 keyboard grab cannot
+    redirect keys sent directly to a Wayland game under Proton. Opening with a
+    controller also takes focus so the game does not act on the buttons. If the
+    game minimizes itself, it comes back and the trainer reopens without focus.
   - A game that is not active or runs in Gamescope gets the normal window. So does
     Windows, where it takes the focus.
   - Check changes with a real game in a hidden `kwin_wayland --virtual --xwayland`:
-    `_NET_ACTIVE_WINDOW`, `WM_STATE` and the input focus must stay the same. Then
+    In the non-activating mode, `_NET_ACTIVE_WINDOW`, `WM_STATE` and input focus
+    must stay the same. For MV/MZ, check that only the trainer receives keys. Then
     minimize and restore the trainer after the game. In that session, also run
     `cargo test --locked --lib above:: -- --ignored`.
 - Steam Deck Gaming Mode (`GAMESCOPE` in `lib.rs`): Steam's UI names the app to

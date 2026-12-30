@@ -132,6 +132,159 @@ fn the_library_shows_the_games_that_were_searched() {
     assert!(names.is_empty() && texts.iter().any(none));
 }
 
+/// A single frame. Returns every text that is not cut off with its place and
+/// the smallest box around it, and how often the frame was laid out.
+fn boxes(
+    ctx: &egui::Context,
+    trainer: &mut Trainer,
+    size: [f32; 2],
+) -> (Vec<(String, egui::Rect, egui::Rect)>, usize) {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+        ..Default::default()
+    };
+    let output = ctx.run(input, |ctx| trainer.render(ctx));
+    let (mut texts, mut boxes) = (Vec::new(), Vec::new());
+    for egui::epaint::ClippedShape { clip_rect, shape } in output.shapes {
+        match shape {
+            egui::Shape::Text(text) => {
+                let place = text.galley.rect.translate(text.pos.to_vec2());
+                if clip_rect.contains_rect(place) {
+                    texts.push((text.galley.text().to_owned(), place));
+                }
+            }
+            egui::Shape::Rect(shape) => boxes.push(shape.rect),
+            _ => (),
+        }
+    }
+    let texts = texts.into_iter().map(|(text, place)| {
+        let around = boxes.iter().filter(|b| b.contains_rect(place));
+        let around = around.min_by(|a, b| a.area().total_cmp(&b.area()));
+        (text, place, *around.unwrap_or(&place))
+    });
+    (texts.collect(), output.platform_output.num_completed_passes)
+}
+
+/// **Select Game** and **Select Folder** end level with the details of the
+/// selected game, or with the window if there is none. The list of games fills
+/// the height above them.
+#[test]
+fn the_installed_games_fill_the_launcher() {
+    let ctx = egui::Context::default();
+    let mut trainer = demo(GODOT, "Star Voyage", Scripts::Godot);
+    trainer.install_style(&ctx);
+    trainer.session = None;
+    trainer.library = many_games();
+    let game = trainer.game.take();
+    // The buttons, how many games are above them, and the end of another text.
+    let look = |trainer: &mut Trainer, size: [f32; 2], other: &str| {
+        // Nobody sees another height first, so one frame has to be enough.
+        let (texts, _) = boxes(&ctx, trainer, size);
+        let find = |title: &str| texts.iter().find(|(text, ..)| text.starts_with(title));
+        let (.., select) = find("Select Game").unwrap_or_else(|| panic!("{size:?} {texts:?}"));
+        let games = texts.iter().filter(|t| t.0.starts_with("Star Voyage "));
+        let games: Vec<_> = games.map(|(_, place, _)| place.bottom()).collect();
+        if let Some(last) = games.last() {
+            // Less than another game and the part of one that is cut off.
+            let space = select.top() - last;
+            assert!((0. ..50.).contains(&space), "{size:?}: {space}");
+        }
+        // Nothing changes any more, so nothing is laid out twice.
+        assert_eq!(boxes(&ctx, trainer, size), (texts.clone(), 1));
+        let other = find(other).map(|(.., around)| around.bottom());
+        (*select, games.len(), other.unwrap_or_default())
+    };
+
+    // Without a game, the last text is as far from the end as the margins of
+    // the page and its card. Narrow windows have the other column below.
+    let hint = "Choose a game executable";
+    let mut most = 0;
+    for (size, margin) in [
+        ([1066., 666.], 17.),
+        ([1280., 860.], 17.),
+        ([1920., 1040.], 35.),
+        ([1920., 560.], 35.),
+    ] {
+        let (select, games, _) = look(&mut trainer, size, hint);
+        let space = size[1] - margin - select.bottom();
+        assert!((0. ..2.).contains(&space), "{size:?}: {space}");
+        assert!(games >= 5, "{size:?}: {games}");
+        most = most.max(games);
+    }
+    assert!(most > 15, "{most}");
+    let (texts, _) = boxes(&ctx, &mut trainer, [700., 900.]);
+    let (_, last, _) = texts.iter().find(|t| t.0.starts_with(hint)).unwrap();
+    assert!((880. ..883.).contains(&last.bottom()), "{last:?}");
+
+    // The buttons stay there without games, and after a look at the phones.
+    let wide = [1920., 1040.];
+    let (select, ..) = look(&mut trainer, wide, hint);
+    trainer.phone_tab = true;
+    for _ in 0..3 {
+        let (texts, _) = boxes(&ctx, &mut trainer, wide);
+        assert!(!texts.iter().any(|(text, ..)| text == "Select Game"));
+    }
+    trainer.phone_tab = false;
+    assert_eq!(look(&mut trainer, wide, hint).0, select);
+    let games = std::mem::take(&mut trainer.library);
+    assert_eq!(look(&mut trainer, wide, hint).0, select);
+
+    // With a game, they follow everything that is said about it. That is less
+    // on Windows, where fewer lines would end above the shortest list.
+    trainer.library = games;
+    trainer.game = game;
+    let mut counts = Vec::new();
+    for lines in [8, 16, 12] {
+        trainer.message = ["Game exited"; 16][..lines].join("\n");
+        let (select, games, end) = look(&mut trainer, wide, "Game exited");
+        assert!((select.bottom() - end).abs() < 1., "{select:?} {end}");
+        counts.push(games);
+    }
+    assert!(counts[0] < counts[2] && counts[2] < counts[1], "{counts:?}");
+    // The list never gets smaller than this, whatever the window looks like.
+    for size in [[700., 900.], [1920., 420.]] {
+        trainer.message.clear();
+        let (texts, _) = boxes(&ctx, &mut trainer, size);
+        let games = texts.iter().filter(|t| t.0.starts_with("Star Voyage "));
+        assert_eq!(games.count(), 4, "{size:?}");
+    }
+}
+
+/// The details of a game make the list shorter, which must not hide its row.
+#[test]
+fn a_game_stays_in_sight_after_it_was_clicked() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("Game.exe"), "").unwrap();
+    let ctx = egui::Context::default();
+    let mut trainer = Trainer::new(None);
+    trainer.install_style(&ctx);
+    trainer.scanning = None;
+    trainer.library = many_games();
+    let mut steam = trainer.library.iter_mut();
+    let app = steam.rfind(|app| app.title == "Star Voyage 6: 1").unwrap();
+    app.root = temp.path().canonicalize().unwrap();
+    app.path = app.root.clone();
+    let label = app.label();
+    let size = [1920., 1040.];
+    let place = |texts: &[(String, egui::Rect, egui::Rect)], title: &str| {
+        let text = texts.iter().find(|(text, ..)| text == title);
+        text.map(|(_, place, _)| *place)
+    };
+    let before = boxes(&ctx, &mut trainer, size).0;
+    let before = place(&before, &label).unwrap();
+    shapes(&ctx, &mut trainer, size.into(), 1., &[&label]);
+    assert!(trainer.game.is_some(), "{}", trainer.message);
+    // The list moves there within a few frames.
+    let mut texts = Vec::new();
+    for _ in 0..40 {
+        texts = boxes(&ctx, &mut trainer, size).0;
+    }
+    let buttons = place(&texts, "Select Game").unwrap();
+    assert!(buttons.bottom() < before.top(), "the list is not shorter");
+    let after = place(&texts, &label).unwrap_or_else(|| panic!("no {label} in {texts:?}"));
+    assert!(after.bottom() < buttons.top());
+}
+
 #[test]
 fn deck_game_panels_fit() {
     let long = "とても長い名前 A very long name that does not fit into one line ".repeat(4);
@@ -923,6 +1076,10 @@ fn screens() -> Vec<Screen> {
     let mv = EngineKind::RpgMaker(Engine::MV);
     let unity = EngineKind::Unity(UnityBackend::Mono);
     let godot = GODOT;
+    let plugins = Scripts::Plugins {
+        registry: "/games/Star Voyage/www/js/plugins.js".into(),
+        directory: "/games/Star Voyage/www/js/plugins".into(),
+    };
     vec![
         ("party", mv, Scripts::Unavailable, &["Party & Gold", "🔒"]),
         (
@@ -1054,9 +1211,16 @@ fn screens() -> Vec<Screen> {
             &["Pointer Scan", "Options"],
         ),
         ("lua", EngineKind::GenericMemory, Scripts::Memory, &["Lua"]),
-        ("home", mv, Scripts::Unavailable, &[]),
+        ("home", mv, plugins, &[]),
+        ("home-start", mv, Scripts::Unavailable, &[]),
         ("settings", mv, Scripts::Unavailable, &["Settings"]),
     ]
+}
+
+/// More installed games than a list can show.
+fn many_games() -> Vec<App> {
+    let parts = (1..=20).map(|n| format!("Star Voyage {n}:"));
+    parts.flat_map(|title| App::samples(&title)).collect()
 }
 
 /// What a screen needs beside the usual values.
@@ -1243,9 +1407,14 @@ fn draw_screens() {
             let mut trainer = demo(engine, "Star Voyage", scripts);
             prepare(name, &mut trainer);
             trainer.install_style(&ctx);
-            if ["home", "settings"].contains(&name) {
+            if name.starts_with("home") || name == "settings" {
                 trainer.session = None;
-                trainer.library = App::samples("Star Voyage");
+                trainer.library = many_games();
+                if name == "home-start" {
+                    trainer.game = None;
+                } else {
+                    trainer.message = "Game exited (exit status: 0).\nLaunch: /games/Star Voyage/Game\nWorking directory: /games/Star Voyage\nExecutable: /games/Star Voyage/Game".into();
+                }
                 trainer.recent.games = [
                     (mv, "Star Voyage", 2.),
                     (EngineKind::RenPy, "Summer Letters", 1.),

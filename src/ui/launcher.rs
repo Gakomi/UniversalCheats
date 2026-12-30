@@ -173,6 +173,7 @@ impl Trainer {
         {
             self.options.steam_id = None;
             self.options.epic = None;
+            self.library_reveal = true;
         }
         match detector::detect(&path) {
             #[cfg_attr(target_os = "android", allow(unused_mut))]
@@ -234,20 +235,57 @@ impl Trainer {
     }
 
     pub(super) fn game_panel(&mut self, ui: &mut Ui) {
-        if self.session.is_none() {
+        let idle = self.session.is_none();
+        // Where the window ends. Read first, as long contents move it down.
+        let window = ui.max_rect().bottom();
+        if idle {
             self.recent_games(ui);
         }
         // Keep enough room for the Proton picker and launch controls on each side.
-        if self.session.is_none() && ui.available_width() >= 1000. {
+        let ends = if idle && ui.available_width() >= 1000. {
             ui.columns(2, |cols| {
                 self.picker(&mut cols[0]);
                 self.launch_controls(&mut cols[1]);
-            });
+                [0, 1].map(|side| cols[side].min_rect().bottom())
+            })
         } else {
-            if self.session.is_none() {
+            if idle {
                 self.picker(ui);
             }
             self.launch_controls(ui);
+            // Nothing is beside it.
+            [ui.min_rect().bottom(), f32::NEG_INFINITY]
+        };
+        #[cfg(not(target_os = "android"))]
+        if idle {
+            self.fit_library(ui, ends, window);
+        }
+        #[cfg(target_os = "android")]
+        let _ = (ends, window);
+    }
+
+    /// Gives the list of installed games the height that is left. The buttons
+    /// below it then end level with the details of the selected game on the
+    /// right, or with the window if no game is selected.
+    #[cfg(not(target_os = "android"))]
+    fn fit_library(&mut self, ui: &mut Ui, [left, right]: [f32; 2], window: f32) {
+        let mut end = right;
+        if self.game.is_none() {
+            // One point less, or rounding could make the page scroll.
+            end = end.max(window - 1.);
+            ui.expand_to_include_y(end);
+        }
+        if self.phone_tab {
+            return;
+        }
+        // At least four games, if there are any.
+        let least = if self.library.is_empty() { 0. } else { 132. };
+        let height = (self.library_height + end - left).max(least);
+        if (height - self.library_height).abs() > 0.5 {
+            self.library_height = height;
+            // Lays this frame out again, so that nobody sees the old height.
+            ui.ctx()
+                .request_discard("new height of the installed games");
         }
     }
 
@@ -470,7 +508,10 @@ impl Trainer {
                     ui.weak("No games found");
                 }
             });
-            if !self.library.is_empty() {
+            if self.library.is_empty() {
+                // The buttons do not move once the games are found.
+                ui.add_space(self.library_height);
+            } else {
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 40.).min(320.);
                     let search = &mut self.library_search;
@@ -478,7 +519,9 @@ impl Trainer {
                 });
                 egui::ScrollArea::vertical()
                     .id_salt("library")
-                    .max_height(132.)
+                    .auto_shrink(false)
+                    .min_scrolled_height(self.library_height)
+                    .max_height(self.library_height)
                     .show(ui, |ui| {
                         let search = &self.library_search;
                         let mut found =
@@ -491,6 +534,10 @@ impl Trainer {
                             let row = ui.push_id(&app.root, |ui| library_row(ui, app, current));
                             if row.inner {
                                 selected = Some(app.path.clone());
+                            }
+                            // Its details may have made the list shorter.
+                            if current && std::mem::take(&mut self.library_reveal) {
+                                row.response.scroll_to_me(None);
                             }
                         }
                     });
