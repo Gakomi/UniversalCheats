@@ -197,6 +197,28 @@ fn genome_tabs() {
     assert!(!has("Speed & TimeScale") && !has("PlayerPrefs"));
 }
 
+/// The Sims 4 shows whose value it is.
+#[test]
+fn sims_tabs() {
+    let ctx = egui::Context::default();
+    let mut trainer = demo(EngineKind::Sims4, "Star Voyage", Scripts::Sims4);
+    trainer.install_style(&ctx);
+    trainer.quick.open = false;
+    trainer.state.lock().unwrap().unity.rows = serde_json::from_value(serde_json::json!([{
+        "id": "Bella Goth.Hunger", "group": "global", "owner": "Bella Goth",
+        "className": "Bella Goth", "instance": 0, "name": "Hunger",
+        "kind": "Float", "value": "20",
+    }]))
+    .unwrap();
+    boxes(&ctx, &mut trainer, [1280., 800.]);
+    let (texts, _) = boxes(&ctx, &mut trainer, [1280., 800.]);
+    let has = |title: &str| texts.iter().any(|(text, ..)| text == title);
+    for title in ["Household", "All Sim Values", "Hunger · Bella Goth"] {
+        assert!(has(title), "{title}: {texts:?}");
+    }
+    assert!(!has("Speed & TimeScale") && !has("PlayerPrefs"));
+}
+
 /// **Select Game** and **Select Folder** end level with the details of the
 /// selected game, or with the window if there is none. The list of games fills
 /// the height above them.

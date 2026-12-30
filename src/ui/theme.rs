@@ -47,6 +47,7 @@ pub fn engine(engine: EngineKind) -> Color32 {
         EngineKind::GenericMemory => hex(0xC4A5FF),
         EngineKind::Unreal3 => hex(0x818CF8),
         EngineKind::Genome { .. } => hex(0xFCD34D),
+        EngineKind::Sims4 => hex(0x4ADE80),
         EngineKind::Cocos => hex(0x7DD3FC),
         EngineKind::ChronoTrigger => hex(0x93C5FD),
     }
@@ -159,6 +160,7 @@ fn text_stays_readable() {
         EngineKind::GenericMemory,
         EngineKind::Unreal3,
         EngineKind::Genome { bridge: true },
+        EngineKind::Sims4,
         EngineKind::Cocos,
         EngineKind::ChronoTrigger,
     ]

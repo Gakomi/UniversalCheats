@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.27
+# UniversalCheats · v0.4.28
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -385,6 +385,27 @@ the memory search.
 - `tests/godot/export.sh` exports a test game with an official editor and
   template. Tested with 3.6.3, 4.0.4 and 4.8, Linux and Windows (Wine), and by
   hand with a 4.5.2 C# export.
+
+## The Sims 4
+
+`bridges_src/sims4/universalcheats_bridge.py` is a script mod for the game's
+Python 3.7. It speaks the protocol of the other bridges through the file
+mailbox and works on the simulation thread, in a wrapper around
+`ServerClock.tick_server_clock`, which does not run in the main menu. `Bridge`
+knows nothing about the game; `household_fields` lists its values. Test both
+without the game: `python3 bridges_src/sims4/test_bridge.py`.
+
+`src/bridges/sims4.rs` puts it in `Mods/UniversalCheats.ts4script`. The game
+only looks for `.pyc` files there, so the archive has an empty one, which Python
+rejects before it takes the `.py` beside it. No Python 3.7 is needed to build.
+The files go to the player's folder (`Documents/Electronic Arts/<The Sims 4>`,
+in the Proton prefix on Linux), so `located` gives `provision` a copy of the
+`Game` whose root is that folder. `Options.ini` says whether script mods are on.
+Steam starts the game through `steam2ea://`, never the executable itself.
+
+The live test (ignored, `UC_SIMS4`) passed on Linux with Proton Experimental and
+WickedWhims installed: money, satisfaction points, needs, skill levels, lock,
+search and cleanup. Not tested: changing jobs, Process RAM and Windows.
 
 ## Genome Engine
 

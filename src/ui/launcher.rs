@@ -579,7 +579,11 @@ impl Trainer {
         };
         // These need our environment, which Steam does not pass on.
         let direct = needs_wrapper(&game.scripts)
-            || matches!(game.scripts, Scripts::Unity | Scripts::Unreal);
+            || matches!(
+                game.scripts,
+                // Steam always starts The Sims 4.
+                Scripts::Unity | Scripts::Unreal | Scripts::Sims4
+            );
         if let Some(id) = app.steam_id().filter(|_| !direct) {
             let mut enabled = self.options.steam_id.is_some();
             if ui
@@ -618,7 +622,7 @@ impl Trainer {
                     Scripts::Plugins { .. } | Scripts::Html(_) => true,
                     Scripts::Rgss(path) | Scripts::Packed(path) => path.is_file(),
                     Scripts::RenPy(dir) => dir.is_dir(),
-                    Scripts::Godot | Scripts::Memory | Scripts::Genome => true,
+                    Scripts::Godot | Scripts::Memory | Scripts::Genome | Scripts::Sims4 => true,
                     Scripts::Unity | Scripts::Unreal => self.unity.problem.is_none(),
                     Scripts::Unavailable => false,
                 }
@@ -991,6 +995,9 @@ impl Trainer {
                     if !heroic {
                         copy_launch_option(ui);
                     }
+                }
+                Scripts::Sims4 => {
+                    ui.label("Adds a temporary script mod to the game's Mods folder and removes it when the game closes. Turn on Script Mods Allowed in the game first, under Game Options → Other.");
                 }
                 Scripts::Memory => {
                     if game.engine == EngineKind::Unreal3 {

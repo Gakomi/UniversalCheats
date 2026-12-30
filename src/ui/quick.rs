@@ -440,7 +440,7 @@ fn path_of(engine: EngineKind, row: &UnityRow) -> String {
     match engine {
         _ if row.group == "pref" => format!("{PREFS}{}", row.name),
         // Object names have a new number in every session.
-        EngineKind::Unreal | EngineKind::Genome { .. } => {
+        EngineKind::Unreal | EngineKind::Genome { .. } | EngineKind::Sims4 => {
             format!("{}.{}", row.class_name, row.name)
         }
         // Godot 4 marks generated node names with an @.
@@ -471,6 +471,7 @@ fn forms(engine: EngineKind) -> &'static [(&'static str, &'static str)] {
         EngineKind::Genome { bridge: true } => {
             &[("Value", "gCSkillsPlayer_PS.Strength or gCSkills_PS.STR")]
         }
+        EngineKind::Sims4 => &[("Value", "Household.Simoleons or Bella Goth.Hunger")],
         EngineKind::Godot { .. } => &[("Value", "Global.gold or Player.stats[\"vit\"]")],
         // Same order as MEMORY_KINDS. All is a search, never a saved type.
         EngineKind::WolfRpg
@@ -2002,6 +2003,7 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
             | EngineKind::GenericMemory
             | EngineKind::Unreal3
             | EngineKind::Genome { .. }
+            | EngineKind::Sims4
             | EngineKind::Cocos
             | EngineKind::Unreal,
         ) if action == MATCH => {
@@ -2015,6 +2017,7 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
             | EngineKind::GenericMemory
             | EngineKind::Unreal3
             | EngineKind::Genome { .. }
+            | EngineKind::Sims4
             | EngineKind::Cocos
             | EngineKind::Unreal,
         ) if is_memory_path(&entry.key) => {

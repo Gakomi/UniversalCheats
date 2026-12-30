@@ -23,6 +23,7 @@ const UNITY_MANIFEST: &str = ".universalcheats-unity-manifest.json";
 const UNREAL_MANIFEST: &str = ".universalcheats-unreal-manifest.json";
 const GODOT_MANIFEST: &str = ".universalcheats-godot-manifest.json";
 const GENOME_MANIFEST: &str = ".universalcheats-genome-manifest.json";
+const SIMS4_MANIFEST: &str = ".universalcheats-sims4-manifest.json";
 /// Added to the name of a game file while ours takes its place.
 const BACKUP: &str = ".universalcheats-backup";
 #[cfg(unix)]
@@ -350,6 +351,7 @@ fn manifest_path(game: &Game) -> PathBuf {
         EngineKind::Unreal => UNREAL_MANIFEST,
         EngineKind::Godot { .. } => GODOT_MANIFEST,
         EngineKind::Genome { .. } => GENOME_MANIFEST,
+        EngineKind::Sims4 => SIMS4_MANIFEST,
         _ => UNITY_MANIFEST,
     })
 }
@@ -361,6 +363,7 @@ pub(super) fn pending(game: &Game) -> bool {
             | EngineKind::Unreal
             | EngineKind::Godot { .. }
             | EngineKind::Genome { .. }
+            | EngineKind::Sims4
     ) && manifest_path(game).is_file()
 }
 
@@ -392,12 +395,12 @@ fn inside(root: &Path, relative: &str) -> io::Result<PathBuf> {
 }
 
 #[cfg(target_os = "android")]
-fn running(_: &Game) -> bool {
+pub(super) fn running(_: &Game) -> bool {
     false
 }
 
 #[cfg(not(target_os = "android"))]
-fn running(game: &Game) -> bool {
+pub(super) fn running(game: &Game) -> bool {
     game.executable
         .as_ref()
         .is_some_and(|exe| crate::steam::running(&mut sysinfo::System::new(), exe))

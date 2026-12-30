@@ -421,6 +421,7 @@ impl Trainer {
                 | EngineKind::Unreal
                 | EngineKind::Godot { .. }
                 | EngineKind::Genome { bridge: true }
+                | EngineKind::Sims4
         ) {
             self.unity.request(session, engine, self.quick.open);
         }

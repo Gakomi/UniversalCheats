@@ -18,6 +18,7 @@ impl Bridge for RpgMaker {
             Scripts::Unavailable
             | Scripts::Godot
             | Scripts::Genome
+            | Scripts::Sims4
             | Scripts::Memory
             | Scripts::RenPy(_)
             | Scripts::Unity

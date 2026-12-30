@@ -24,12 +24,15 @@ fn entry(game: &Game) -> Option<&Path> {
         | Scripts::Unity
         | Scripts::Godot
         | Scripts::Genome
+        | Scripts::Sims4
         | Scripts::Memory
         | Scripts::Unreal => None,
     }
 }
 
 pub fn has_backup(game: &Game) -> bool {
+    #[cfg(not(target_os = "android"))]
+    let game = &*super::sims4::located(game);
     super::provision::pending(game) || entry(game).is_some_and(|p| backup_path(p).is_file())
 }
 
@@ -40,6 +43,8 @@ pub fn restore_backup(game: &Game) -> io::Result<()> {
             rgss::PORT
         ))
     })?;
+    #[cfg(not(target_os = "android"))]
+    let game = &*super::sims4::located(game);
     if super::provision::pending(game) {
         return super::provision::recover(game);
     }

@@ -13,6 +13,8 @@ mod renpy;
 mod rgss;
 mod rpgm;
 mod session;
+#[cfg(not(target_os = "android"))]
+mod sims4;
 mod unity;
 mod unreal;
 mod unreal_android;
@@ -75,11 +77,14 @@ fn bridge_for(engine: EngineKind) -> Option<&'static dyn Bridge> {
         #[cfg(not(target_os = "android"))]
         EngineKind::Genome { bridge: true } => Some(&genome::Genome),
         #[cfg(not(target_os = "android"))]
+        EngineKind::Sims4 => Some(&sims4::Sims4),
+        #[cfg(not(target_os = "android"))]
         EngineKind::GenericMemory | EngineKind::Unreal3 | EngineKind::Genome { .. } => {
             Some(&generic_memory::GenericMemory)
         }
         #[cfg(target_os = "android")]
         EngineKind::WolfRpg
+        | EngineKind::Sims4
         | EngineKind::GenericMemory
         | EngineKind::Unreal3
         | EngineKind::Genome { .. } => None,

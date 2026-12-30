@@ -126,6 +126,7 @@ Desktop updates replace the running copy in its current directory and relaunch i
 | Godot (3.x / 4.x) | GDScript and C# games on desktop; no loader needed |
 | WOLF RPG Editor | Value search, edit and lock in the running game on desktop, packed or unpacked; no files are added |
 | Genome Engine | Risen 1 to 3, ELEX and ELEX II (experimental): your character's values by name, with search, edit and lock. Gothic 3: memory search |
+| The Sims 4 | Experimental, base game and packs: Simoleons, needs, skills, jobs and satisfaction points by name, with search, edit and lock |
 | Generic / Memory Trainer | Unknown or custom offline Windows games and native Linux ELF games on desktop |
 | Cocos2d-x | Android only, experimental: value search, edit, lock and speed in games made with Cocos2d-x or Cocos Creator. Chrono Trigger 2.1.5 shows its values by name. See [Native Android Apps](#native-android-apps) |
 
@@ -299,6 +300,18 @@ Tested on Linux through Proton: Risen (2023 update), Risen 2, Risen 3, ELEX and 
 - **Risen 2 from Steam** closes at once unless Steam starts it, so **Launch & Connect** does not work on Linux. Use **Copy Steam launch option**, paste it into the game's **Properties → Launch Options** and press Play in Steam.
 - **Risen shows only a black screen on Linux** if Microsoft's `d3dx9_39.dll` is missing from its Wine prefix. `protontricks 40300 d3dx9_39` installs it.
 - **Gothic 3** and the first version of Risen from 2009 are detected, but only their memory can be searched.
+
+## The Sims 4 (desktop)
+
+Start the game once without UniversalCheats. In **Game Options → Other**, turn on **Enable Custom Content and Mods** and **Script Mods Allowed**, apply, and close the game. An update of the game turns both off again; the trainer then says so instead of starting.
+
+**Launch & Connect** adds `UniversalCheats.ts4script` to the `Mods` folder and removes it when the game closes. Your other mods stay as they are. A Steam copy is always started by Steam, which also starts the EA app. The connection appears when a household has loaded, not in the main menu.
+
+- **Household** lists Simoleons and, for each of its Sims, satisfaction points, needs, skill levels, and the level and performance of their jobs. A skill appears once the Sim has learned a part of it.
+- **All Sim Values** adds everything else the game counts, including hidden values. Changing those can have side effects, so save first.
+- **Search by Value** searches these by name and can switch to **Process RAM** for the rest.
+- Values are changed through the game's own functions, which may limit them. A new skill level starts without progress towards the next one. A promotion can open the game's choice of a career branch. A demotion is refused while the job goes so badly that the Sim would be fired.
+- The bridge does not unlock packs or store content, and cannot change the game speed.
 
 ## Generic / Memory Trainer (desktop)
 

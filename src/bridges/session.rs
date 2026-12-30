@@ -455,6 +455,8 @@ pub(super) enum Mode {
     Memory,
     #[cfg(not(target_os = "android"))]
     Genome,
+    #[cfg(not(target_os = "android"))]
+    Sims4,
     /// A game whose bridge only passes its memory on.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     App,
@@ -472,7 +474,7 @@ enum Installation {
     /// WOLF RPG games are edited from outside.
     #[cfg(not(target_os = "android"))]
     None,
-    /// The Genome Engine as well. Both exchange messages through files.
+    /// The Genome Engine and The Sims 4 as well. They exchange messages through files.
     Unreal(unreal::Installation),
     /// Unity and Godot need nothing beyond the listed files.
     Files(provision::Installation),
@@ -544,6 +546,12 @@ pub(super) fn launch_and_connect(
                 launcher::override_dll(&mut command, "version");
             }
             Installation::Unreal(super::genome::install(game, &path)?)
+        }
+        #[cfg(not(target_os = "android"))]
+        Mode::Sims4 => {
+            #[cfg(target_os = "linux")]
+            super::generic_memory::adopt_descendants()?;
+            Installation::Unreal(super::sims4::install(game, &path)?)
         }
         Mode::Unity => {
             #[cfg(not(target_os = "android"))]
@@ -617,7 +625,12 @@ pub(super) fn launch_and_connect(
             || options.epic.is_some()
             || matches!(
                 mode,
-                Mode::Unity | Mode::Unreal | Mode::Godot | Mode::Memory | Mode::Genome
+                Mode::Unity
+                    | Mode::Unreal
+                    | Mode::Godot
+                    | Mode::Memory
+                    | Mode::Genome
+                    | Mode::Sims4
             )
             || game.root.join("steam_appid.txt").is_file()
             || crate::steam::installed(&game.root).is_some();

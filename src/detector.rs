@@ -39,6 +39,8 @@ pub enum EngineKind {
         csharp: bool,
     },
     WolfRpg,
+    /// Its own Python loads our script as a mod.
+    Sims4,
     GenericMemory,
     /// Any Cocos2d-x or Cocos Creator game, on Android only. It is compiled, so
     /// its memory is searched.
@@ -57,6 +59,7 @@ impl EngineKind {
             Self::RpgMaker(Engine::MZ) => "RPG Maker MZ",
             Self::RenPy => "Ren'Py",
             Self::WolfRpg => "WOLF RPG Editor",
+            Self::Sims4 => "The Sims 4",
             Self::GenericMemory => "Generic / Memory Trainer",
             Self::Cocos => "Cocos2d-x",
             Self::ChronoTrigger => "Cocos2d-x (Chrono Trigger)",
@@ -98,6 +101,7 @@ impl EngineKind {
             Self::Genome { .. } => "Genome",
             Self::Godot { .. } => "Godot",
             Self::WolfRpg => "WOLF RPG",
+            Self::Sims4 => "The Sims 4",
             Self::GenericMemory => "Generic Memory",
             Self::Cocos => "Cocos2d-x",
             Self::ChronoTrigger => "Chrono Trigger",
@@ -115,7 +119,10 @@ impl EngineKind {
 
     /// The memory can be searched too, in a session beside the bridge.
     pub fn memory_beside(self) -> bool {
-        matches!(self, Self::Unreal | Self::Genome { bridge: true })
+        matches!(
+            self,
+            Self::Unreal | Self::Sims4 | Self::Genome { bridge: true }
+        )
     }
 
     pub fn rpg_version(self) -> Option<Engine> {
@@ -134,6 +141,7 @@ pub enum Scripts {
     Unreal,
     Unity,
     Genome,
+    Sims4,
     RenPy(PathBuf),
     Unavailable,
     Rgss(PathBuf),
@@ -552,6 +560,11 @@ fn genome(root: &Path) -> Option<PathBuf> {
     (modern || classic).then_some(exe)
 }
 
+fn sims4(root: &Path) -> Option<PathBuf> {
+    let exe = resolve(root, "Game/Bin/TS4_x64.exe");
+    (exe.is_file() && resolve(root, "Data/Simulation/Gameplay").is_dir()).then_some(exe)
+}
+
 fn identify_other(root: &Path) -> Option<EngineKind> {
     if resolve(root, "renpy").is_dir()
         && entries(&resolve(root, "game"))
@@ -877,6 +890,11 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
     {
         root = parent.to_owned();
     }
+    if let Some(parent) = root.ancestors().nth(2)
+        && sims4(parent).is_some()
+    {
+        root = parent.to_owned();
+    }
     // Unreal shipping builds usually live in Project/Binaries/Win64.
     if executable
         .as_ref()
@@ -912,7 +930,11 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
         let engine = match identify_other(&root) {
             Some(engine) => engine,
             None => {
-                if let Some(exe) =
+                if let Some(exe) = sims4(&root) {
+                    // Its launcher and tools are beside it.
+                    executable = Some(exe);
+                    EngineKind::Sims4
+                } else if let Some(exe) =
                     genome(&root).filter(|exe| executable.as_ref().is_none_or(|p| p == exe))
                 {
                     let bridge = !cfg!(target_os = "android") && genome_bridge(&exe);
@@ -965,6 +987,8 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
             Scripts::Unreal
         } else if matches!(engine, EngineKind::Genome { .. }) {
             Scripts::Genome
+        } else if engine == EngineKind::Sims4 && !cfg!(target_os = "android") {
+            Scripts::Sims4
         } else {
             Scripts::Unavailable
         };

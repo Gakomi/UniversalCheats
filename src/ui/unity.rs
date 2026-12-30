@@ -40,6 +40,7 @@ impl Inspector {
         let (globals, inspector) = match engine {
             EngineKind::Unreal => ("Globals", "Object & Property Inspector"),
             EngineKind::Genome { .. } => ("Character", "All Player Values"),
+            EngineKind::Sims4 => ("Household", "All Sim Values"),
             EngineKind::Godot { .. } => ("Autoloads & Globals", "Node & Property Inspector"),
             _ => ("PlayerPrefs", "Class & Object Inspector"),
         };
@@ -52,7 +53,10 @@ impl Inspector {
         ];
         let shown = if world { TABS } else { WORLD };
         // The bridge for this engine cannot change the speed.
-        let first = usize::from(matches!(engine, EngineKind::Genome { .. }));
+        let first = usize::from(matches!(
+            engine,
+            EngineKind::Genome { .. } | EngineKind::Sims4
+        ));
         self.tab = self.tab.clamp(first, shown - 1);
         for (i, title) in titles.into_iter().enumerate().take(shown).skip(first) {
             quick::tab(ui, quick, &mut self.tab, i, title);
@@ -105,7 +109,10 @@ impl Inspector {
         let unreal = engine == EngineKind::Unreal;
         let godot = matches!(engine, EngineKind::Godot { .. });
         let genome = matches!(engine, EngineKind::Genome { .. });
-        let unity = !unreal && !godot && !genome;
+        let sims = engine == EngineKind::Sims4;
+        // They search by themselves, and name a value without its object.
+        let character = genome || sims;
+        let unity = !unreal && !godot && !character;
         let Some(session) = session.filter(|s| s.live()) else {
             ui.weak(if unreal {
                 "Connect to an Unreal game to inspect live values."
@@ -113,6 +120,8 @@ impl Inspector {
                 "Connect to a Godot game to inspect live values."
             } else if genome {
                 "Connect to the game to see your character."
+            } else if sims {
+                "Connect to the game and load a household to see your Sims."
             } else {
                 "Connect to a supported Unity game to inspect live values."
             });
@@ -191,8 +200,12 @@ impl Inspector {
             });
         } else if genome && self.tab == 1 {
             ui.weak("Skills, perks and points of your character. Equipment bonuses are not part of them. The game recalculates some values only when you change your equipment or load a save.");
+        } else if sims && self.tab == 1 {
+            ui.weak("Simoleons, and the needs, skills and jobs of your household. A skill is listed once the Sim has learned a part of it.");
         } else if self.tab == 2 || godot && self.tab == 1 {
-            ui.weak(if genome {
+            ui.weak(if sims {
+                "Everything the game counts for your Sims, also hidden values. Changing those can have side effects, so save first."
+            } else if genome {
                 "Values of every component of your character, such as movement, combat and party."
             } else if !godot {
                 "Large games show the first 4,096 fields. Narrow them by class or object name."
@@ -204,7 +217,9 @@ impl Inspector {
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     widgets::field(&mut self.class)
-                        .hint_text(if genome {
+                        .hint_text(if sims {
+                            "Part of a Sim or value name"
+                        } else if genome {
                             "Part of a component or value name"
                         } else if godot {
                             "Part of a script, node or value name"
@@ -217,7 +232,7 @@ impl Inspector {
                     send(held, command("class", self.class.trim(), "", String::new()));
                 }
             });
-        } else if self.tab == SEARCH && !godot && !genome {
+        } else if self.tab == SEARCH && !godot && !character {
             let mode = |ui: &mut Ui| {
                 if let Some(ram) = ram.as_deref_mut() {
                     ram::mode(ui, ram, engine);
@@ -281,7 +296,7 @@ impl Inspector {
                 } else if godot {
                     // As the game's own scripts would write it.
                     format!("{owner}.{name} · {class} #{}", row.instance)
-                } else if genome {
+                } else if character {
                     format!("{name} · {class}")
                 } else if row.widget {
                     format!("[Widget] {class} · {owner} #{} · {name}", row.instance)
@@ -317,7 +332,8 @@ impl Inspector {
         if changed {
             scroll = scroll.vertical_scroll_offset(0.);
         }
-        let columns = search::Columns::of(ui).filter(|_| self.tab == SEARCH && !godot && !genome);
+        let columns =
+            search::Columns::of(ui).filter(|_| self.tab == SEARCH && !godot && !character);
         if let Some(columns) = columns.as_ref().filter(|_| !rows.is_empty()) {
             columns.header(ui, engine);
         }

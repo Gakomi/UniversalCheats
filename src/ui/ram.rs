@@ -1,4 +1,4 @@
-//! Process RAM, the second way to search an Unreal or Genome Engine game: a session
+//! Process RAM, the second way to search a game that has a bridge: a session
 //! beside the bridge which reads the memory of the game, for values without a name.
 use super::{quick::Quick, scan, theme, widgets, wolfrpg};
 use crate::{
@@ -27,6 +27,11 @@ pub(super) fn mode(ui: &mut Ui, on: &mut bool, engine: EngineKind) {
         (
             "Unreal Properties (Named)",
             "Searches the game's objects, widgets, lists and maps. Results have names and can be found again after a restart.",
+        )
+    } else if engine == EngineKind::Sims4 {
+        (
+            "Household Values (Named)",
+            "Searches the values of your household and its Sims. Results have names and can be found again after a restart.",
         )
     } else {
         (
