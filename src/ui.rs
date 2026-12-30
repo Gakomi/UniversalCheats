@@ -862,6 +862,8 @@ impl Trainer {
         let mut frame = egui::Frame::central_panel(&ctx.style())
             .fill(frame_fill)
             .inner_margin(if self.compact { 8 } else { 20 });
+        // Keep the version in the bottom margin, outside the scrolling content.
+        frame.inner_margin.bottom = 20;
         if panel {
             // The rest of the window stays transparent.
             frame = frame
@@ -872,6 +874,13 @@ impl Trainer {
             if !above_game && !panel {
                 theme::nebula(ui);
             }
+            ui.painter().text(
+                ui.max_rect().right_bottom() + egui::vec2(0., 10.),
+                egui::Align2::RIGHT_CENTER,
+                concat!("v", env!("CARGO_PKG_VERSION")),
+                egui::FontId::proportional(11.),
+                theme::MUTED,
+            );
             if self.compact {
                 let spacing = ui.spacing_mut();
                 spacing.item_spacing = egui::vec2(6., 4.);

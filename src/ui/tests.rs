@@ -82,6 +82,14 @@ fn deck_launcher_and_settings_fit() {
     trainer.library = App::samples(&"A very long name that does not fit ".repeat(5));
     let texts = deck_frame(&ctx, &mut trainer, None);
     assert!(trainer.compact);
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let screen = ctx.screen_rect();
+    assert!(texts.iter().any(|(text, rect)| {
+        text == version
+            && screen.contains_rect(*rect)
+            && screen.right() - rect.right() <= 20.
+            && screen.bottom() - rect.bottom() <= 10.
+    }));
     let badges: &[&str] = if cfg!(target_os = "linux") {
         &["Steam", "Epic Games", "Heroic"]
     } else {
@@ -195,13 +203,13 @@ fn the_installed_games_fill_the_launcher() {
         (*select, games.len(), other.unwrap_or_default())
     };
 
-    // Without a game, the last text is as far from the end as the margins of
-    // the page and its card. Narrow windows have the other column below.
+    // Allow 20 points for the version, plus the card's bottom margin.
+    // Narrow windows have the other column below.
     let hint = "Choose a game executable";
     let mut most = 0;
     for (size, margin) in [
-        ([1066., 666.], 17.),
-        ([1280., 860.], 17.),
+        ([1066., 666.], 29.),
+        ([1280., 860.], 29.),
         ([1920., 1040.], 35.),
         ([1920., 560.], 35.),
     ] {
@@ -214,7 +222,7 @@ fn the_installed_games_fill_the_launcher() {
     assert!(most > 15, "{most}");
     let (texts, _) = boxes(&ctx, &mut trainer, [700., 900.]);
     let (_, last, _) = texts.iter().find(|t| t.0.starts_with(hint)).unwrap();
-    assert!((880. ..883.).contains(&last.bottom()), "{last:?}");
+    assert!((868. ..871.).contains(&last.bottom()), "{last:?}");
 
     // The buttons stay there without games, and after a look at the phones.
     let wide = [1920., 1040.];
