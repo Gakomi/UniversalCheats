@@ -477,6 +477,10 @@ the memory search.
 
 ## Value search
 
+- **RPG Maker MV/MZ:** `RpgmCheatsBridge.js` reads optional `Actor.sp` from
+  HBMSkillTree, Unagiootoro SkillTree, NRP_LearnSkillList or actor plugins with
+  `skillPoints`/`_skillPoints` and `gainSkillPoints`. Edits use plugin methods.
+  NRP party points remain a variable. XP's SP label still refers to `ActorField::Mp`.
 - **Unity, Unreal and Ren'Py** (`src/ui/search.rs`, `src/scan.rs`): the bridge keeps the
   candidates, so a next scan only reads those again and never lists objects anew.
   `Session::scan` sends `{"cmd":"scan","step":…,"scope":…,"mode":…,"value":…,

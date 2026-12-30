@@ -1657,8 +1657,16 @@ fn end_to_end() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    for (mv, html) in [(true, false), (false, false), (true, true)] {
+    for (mv, html, plugin) in [
+        (true, false, "none"),
+        (false, false, "hbm"),
+        (true, true, "skilltree"),
+        (false, false, "nrp"),
+        (false, false, "party"),
+        (true, false, "actor"),
+    ] {
         let (_dir, mut game, js) = fixture(mv);
+        fs::write(game.root.join("skill-plugin"), plugin).unwrap();
         let mut options = LaunchOptions::default();
         let exe = if html {
             fs::remove_file(js.join("plugins.js")).unwrap();
@@ -1741,6 +1749,54 @@ fn end_to_end() {
             },
             &session,
         );
+        if plugin == "none" {
+            assert_eq!(state.lock().unwrap().actors[&1].sp, None);
+        } else {
+            use crate::state::{ActorField, Compare, LockKey, Target};
+            let key = if plugin == "party" {
+                assert_eq!(state.lock().unwrap().actors[&1].sp, None);
+                LockKey::Variable(2)
+            } else {
+                LockKey::Actor(1, ActorField::Sp)
+            };
+            {
+                let mut s = state.lock().unwrap();
+                s.first_scan(Target::parse("4"), |_| true);
+                assert_eq!(s.scan.previous.len(), 2); // level and SP
+            }
+            fs::write(game.root.join("learn"), "").unwrap();
+            wait(
+                || {
+                    let s = state.lock().unwrap();
+                    if plugin == "party" {
+                        s.variables[&2].value == 2
+                    } else {
+                        s.actors[&1].sp == Some(2)
+                    }
+                },
+                &session,
+            );
+            {
+                let mut s = state.lock().unwrap();
+                s.next_scan(Compare::Exact, Target::parse("2"));
+                assert_eq!(s.scan.previous.len(), 1);
+                assert_eq!(s.scan.previous[&key], 2.);
+                s.back_scan();
+                s.next_scan(Compare::Decreased, None);
+                assert_eq!(s.scan.previous[&key], 2.);
+            }
+        }
+        if !matches!(plugin, "none" | "party") {
+            session
+                .send(Edit::Actor {
+                    id: 1,
+                    field: crate::state::ActorField::Sp,
+                    value: 100,
+                })
+                .unwrap();
+            wait(|| state.lock().unwrap().actors[&1].sp == Some(99), &session);
+            assert_eq!(state.lock().unwrap().actors[&1].mp, 25);
+        }
         fs::write(game.root.join("drain"), "").unwrap();
         lock_until(
             &session,

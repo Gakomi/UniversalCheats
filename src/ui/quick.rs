@@ -185,7 +185,7 @@ const SMALL: &[(&str, i64)] = &[("+1", 1), ("+10", 10)];
 fn amounts(now: &Edit, name: &str) -> Amounts {
     let (steps, most) = match now {
         Edit::Actor { field, .. } => match field {
-            ActorField::Level => (SMALL, None),
+            ActorField::Level | ActorField::Sp => (SMALL, None),
             ActorField::Exp => (LARGE, None),
             ActorField::Hp | ActorField::Mp => (&LARGE[..2], Some(9_999)),
         },
@@ -2135,6 +2135,7 @@ pub(super) fn describe(
                     ActorField::Mp if xp => "SP",
                     ActorField::Mp => "MP",
                     ActorField::Exp => "EXP",
+                    ActorField::Sp => "Skill points (SP)",
                 },
             )
         }

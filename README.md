@@ -326,6 +326,8 @@ Tested with the sample game of WOLF RPG Editor 3.739 under Proton, with the Linu
 
 **☆** pins any of these values to the [★ Quick tab](#-quick-tab). **Search by Value** finds a number by how it changes.
 
+In RPG Maker MV/MZ, **Party & Gold** shows each actor’s **SP** (skill points) for HBMSkillTree, Unagiootoro’s SkillTree, NRP_LearnSkillList and compatible actor plugins. NRP’s shared party points appear under **Variables**. To find either kind in **Search by Value**, scan before and after learning a skill.
+
 ## Search by Value
 
 In all seven modes, when you know a number but not its name:

@@ -31,6 +31,51 @@ global.$gameActors = { _data: [null, {
     changeExp(n) { this.exp = n; }, changeLevel(n) { this.level = n; },
     setHp(n) { this.hp = n; }, setMp(n) { this.mp = n; }
 }] };
+const plugin = fs.existsSync("skill-plugin") ? fs.readFileSync("skill-plugin", "utf8") : "none";
+const actor = $gameActors._data[1];
+let spend;
+if (plugin === "hbm") {
+    const actors = { 1: { sp: 4 } };
+    global.$gameSystem = { _hbmSkillTree: { actors } };
+    global.HBMSkillTree = {
+        gainSp(id, delta) { return actors[id].sp = Math.min(99, actors[id].sp + delta); }
+    };
+    spend = () => HBMSkillTree.gainSp(1, -2);
+} else if (plugin === "skilltree") {
+    vm.runInThisContext(`let $skillTreeData = {
+        _actorSp: {1: 4},
+        gainSp(id, delta) { this._actorSp[id] += delta; }
+    }`);
+    actor.gainSp = vm.runInThisContext(`(delta) => {
+        $skillTreeData.gainSp(1, delta);
+        $skillTreeData._actorSp[1] = Math.min(99, $skillTreeData._actorSp[1]);
+    }`);
+    spend = () => actor.gainSp(-2);
+} else if (plugin === "party") {
+    global.PluginManager = { parameters: () => ({ SkillPointType: "party" }) };
+    actor.skillPoint = 4; // stale individual balance after a plugin configuration change
+    actor.currentSkillPoint = () => $gameVariables._data[2];
+    actor.changeSkillPoint = delta => $gameVariables._data[2] += delta;
+    $dataSystem.variables[2] = "Shared SP";
+    $gameVariables.setValue(2, 4);
+    spend = () => actor.changeSkillPoint(-2);
+} else if (plugin === "nrp") {
+    actor.skillPoint = 4;
+    actor.currentSkillPoint = function () { return this.skillPoint; };
+    actor.changeSkillPoint = function (delta) { this.skillPoint = Math.min(99, this.skillPoint + delta); };
+    spend = () => actor.changeSkillPoint(-2);
+} else if (plugin === "actor") {
+    actor._skillPoints = 4;
+    actor.gainSkillPoints = function (delta) { this._skillPoints = Math.min(99, this._skillPoints + delta); };
+    spend = () => actor.gainSkillPoints(-2);
+}
+if (spend) {
+    const purchase = setInterval(() => {
+        if (!fs.existsSync("learn")) return;
+        clearInterval(purchase);
+        spend();
+    }, 16).unref();
+}
 if (fs.existsSync("www/index.html")) {
     const page = fs.readFileSync("www/index.html", "utf8");
     if (!page.includes('<script src="RpgmCheatsBridge.js"></script>')) throw Error("missing bridge");

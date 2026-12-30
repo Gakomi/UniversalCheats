@@ -70,6 +70,65 @@
         return result;
     }
 
+    // Read stored balances: some plugin getters create accounts during a scan.
+    // Pair each balance with its plugin's own mutator to preserve caps.
+    function skillAccount(id) {
+        var a = $gameActors._data[id];
+        if (!a) return;
+        var api = window.HBMSkillTree;
+        if (api && typeof api.gainSp === "function" && window.$gameSystem) {
+            var tree = $gameSystem._hbmSkillTree;
+            var account = tree && tree.actors && tree.actors[id];
+            return { sp: account ? account.sp : 0, gain: function (delta) {
+                api.gainSp(id, delta);
+                refreshHbm(id);
+            } };
+        }
+        // Unagiootoro's SkillTree declares a global `let`, not a window property.
+        if (typeof $skillTreeData !== "undefined" && $skillTreeData &&
+            $skillTreeData._actorSp && typeof $skillTreeData.gainSp === "function" &&
+            typeof a.gainSp === "function" && $skillTreeData._actorSp[id] != null) {
+            return { sp: $skillTreeData._actorSp[id], gain: a.gainSp.bind(a) };
+        }
+        // NRP_LearnSkillList party mode already appears in Variables.
+        if (typeof a.currentSkillPoint === "function" && typeof a.changeSkillPoint === "function") {
+            if (window.PluginManager && typeof PluginManager.parameters === "function" &&
+                PluginManager.parameters("NRP_LearnSkillList").SkillPointType === "party") return;
+            if (typeof a.skillPoint === "number") {
+                return { sp: a.skillPoint, gain: a.changeSkillPoint.bind(a) };
+            }
+        }
+        // Other actor plugins with an explicit skill-point balance and delta API.
+        if (typeof a.gainSkillPoints === "function") {
+            var points = typeof a.skillPoints === "number" ? a.skillPoints : a._skillPoints;
+            return { sp: points, gain: a.gainSkillPoints.bind(a) };
+        }
+    }
+
+    function skillPoints(id) {
+        try {
+            var account = skillAccount(id);
+            if (account) return integer(account.sp, 0);
+        } catch (_) { /* An incompatible plugin must not block regular snapshots. */ }
+    }
+
+    function setSkillPoints(id, value) {
+        var account = skillAccount(id);
+        if (!account) throw Error("Skill points unavailable");
+        var old = integer(account.sp, 0);
+        if (old !== value) account.gain(value - old);
+    }
+
+    function refreshHbm(id) {
+        var scene = SceneManager._scene;
+        if (window.Scene_HBMSkillTree && scene instanceof window.Scene_HBMSkillTree &&
+            scene._actorId === id && scene._spWindow && scene._treeWindow && scene._info) {
+            scene._treeWindow.refresh();
+            scene.refreshSp();
+            scene.refreshInfo();
+        }
+    }
+
     function snapshot() {
         var actors = {}, items = {};
         $gameActors._data.forEach(function (a, id) {
@@ -78,7 +137,7 @@
             for (var i = 0; i < 8; i++) stats.push(a.param(i));
             actors[id] = {
                 name: a.name(), level: a.level, hp: a.hp, mp: a.mp,
-                exp: a.currentExp(), stats: stats
+                exp: a.currentExp(), sp: skillPoints(id), stats: stats
             };
         });
         $dataItems.forEach(function (item, id) {
@@ -133,6 +192,7 @@
                 switch (c.field) {
                 case "hp": a.setHp(value); break;
                 case "mp": a.setMp(value); break;
+                case "sp": setSkillPoints(id, value); break;
                 case "level": a.changeLevel(value, false); break;
                 case "exp": a.changeExp(value, false); break;
                 default: throw Error("Invalid actor field");
@@ -151,7 +211,9 @@
         case "switch": return !!$gameSwitches._data[c.id];
         case "variable": return $gameVariables._data[c.id];
         case "stat": return a && a.param(c.index);
-        case "actor": return a && (c.field === "exp" ? a.currentExp() : a[c.field]);
+        case "actor":
+            if (c.field === "sp") return a && skillPoints(c.id);
+            return a && (c.field === "exp" ? a.currentExp() : a[c.field]);
         }
     }
 

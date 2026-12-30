@@ -274,6 +274,14 @@ fn party(
                         let edit = |value| Edit::Actor { id, field, value };
                         edited = number(ui, locks, quick, &mut actor.exp, "EXP ", edit)
                             .or(edited.take());
+                        if let Some(sp) = &mut actor.sp {
+                            let edit = |value| Edit::Actor {
+                                id,
+                                field: ActorField::Sp,
+                                value,
+                            };
+                            edited = number(ui, locks, quick, sp, "SP ", edit).or(edited.take());
+                        }
                     });
                     ui.horizontal_wrapped(|ui| {
                         for (index, label) in labels.iter().enumerate() {

@@ -20,6 +20,7 @@ pub enum ActorField {
     Hp,
     Mp,
     Exp,
+    Sp,
 }
 
 /// Bridge action for values followed by name. See `QuickEntry`.
@@ -422,6 +423,9 @@ pub struct Actor {
     pub hp: u32,
     pub mp: u32,
     pub exp: u64,
+    /// Plugin skill points, separate from the SP name for MP in XP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sp: Option<u64>,
     /// What each one means depends on the engine.
     pub stats: Vec<i64>,
 }
@@ -547,6 +551,7 @@ impl GameState {
                         ActorField::Hp => actor.hp.into(),
                         ActorField::Mp => actor.mp.into(),
                         ActorField::Exp => actor.exp,
+                        ActorField::Sp => actor.sp?,
                     },
                 }
             }
@@ -604,7 +609,8 @@ impl GameState {
             .chain(self.actors.iter().flat_map(|(&id, actor)| {
                 let fields = [Level, Hp, Mp, Exp].map(|field| LockKey::Actor(id, field));
                 let stats = (0..actor.stats.len()).map(move |index| LockKey::Stat(id, index));
-                fields.into_iter().chain(stats)
+                let sp = actor.sp.map(|_| LockKey::Actor(id, ActorField::Sp));
+                fields.into_iter().chain(sp).chain(stats)
             }))
             .chain(self.items.keys().copied().map(LockKey::Item))
             .chain(self.switches.keys().copied().map(LockKey::Switch))

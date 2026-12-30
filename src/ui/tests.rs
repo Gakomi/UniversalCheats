@@ -415,6 +415,7 @@ fn deck_game_panels_fit() {
                         hp: 999_999,
                         mp: 999_999,
                         exp: 999_999_999,
+                        sp: Some(4),
                         stats: vec![999_999; 9],
                     },
                 );
@@ -685,6 +686,7 @@ pub(super) fn demo(engine: EngineKind, title: &str, scripts: Scripts) -> Trainer
             hp: 1_240,
             mp: 312,
             exp: 48_210,
+            sp: None,
             stats: vec![1_400, 350, 88, 74, 91, 66, 52, 40],
         };
         state.actors.insert(id, actor);
