@@ -115,7 +115,7 @@ impl Freeze {
         let mut out = Vec::new();
         let paths: BTreeSet<_> = {
             let locks = state.held.locks.keys().filter_map(|key| match key {
-                LockKey::Store(path) => Some(path),
+                LockKey::Store(path) if !path.starts_with("Plugin: ") => Some(path),
                 _ => None,
             });
             let paths = locks.chain(&state.held.pinned);

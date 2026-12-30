@@ -477,6 +477,39 @@ fn unreal_mock_containers() {
     // 20,000 objects with 240,000 values, and lists with 400,000.
     assert!(took < Duration::from_secs(5), "slow scan: {took:?}");
     let rows = state.lock().unwrap().unity.rows.clone();
+    assert!(state.lock().unwrap().unity.widget_filter);
+    assert!(rows.iter().any(|r| r.widget && r.class_name == "DsHud"));
+    assert!(rows.iter().all(|r| !r.widget || r.class_name == "DsHud"));
+    let remaining = everything.len() - 1;
+    assert_eq!(
+        scans.run("next exact 720 skip_widgets=true").len(),
+        remaining
+    );
+    scans.send("back");
+    scans.wait("restore widget", |d| {
+        !d.can_back && d.matches == everything.len()
+    });
+    // A widget and a party record have the same Level. Ignore legacy limits.
+    let party = "PartySave_1.Party[0].Level 17 > 17";
+    assert_eq!(scans.run("first exact 17 field=Level limit=1").len(), 2);
+    assert_eq!(
+        scans.run("first exact 17 field=Level skip_widgets=true"),
+        [party]
+    );
+    let record = scans.rows().into_iter().next().unwrap();
+    send("match", &record.id, &record.kind, "18");
+    wait("party edit", &|d| {
+        paths(d, "match", "18") == ["PartySave.Party[0].Level"]
+    });
+    assert_eq!(scans.run("first exact 18 field=Level").len(), 2);
+    assert!(
+        scans
+            .rows()
+            .iter()
+            .any(|r| r.widget && r.name == "CharacterData.Level")
+    );
+    scans.run("first exact 720");
+    let rows = state.lock().unwrap().unity.rows.clone();
     let far =
         |row: &crate::state::UnityRow| FAR.contains(&&*format!("{}.{}", row.class_name, row.name));
     for row in rows.iter().filter(|row| far(row)) {
@@ -496,10 +529,10 @@ fn unreal_mock_containers() {
 
     // Far more matches than a list can hold.
     assert_eq!(scans.run("first exact 1.5").len(), 2_000);
-    assert!(scans.report().cut);
+    assert!(!scans.report().cut);
     assert_eq!(scans.run("next unchanged").len(), 2_000);
     assert!(!scans.report().cut);
-    assert_eq!(state.lock().unwrap().unity.matches, 200_000);
+    assert_eq!(state.lock().unwrap().unity.matches, 240_000);
 
     scans.run("first exact 720");
     wait("a new scan", &|d| paths(d, "match", "720") == expected);
@@ -1664,6 +1697,8 @@ fn end_to_end() {
         (false, false, "nrp"),
         (false, false, "party"),
         (true, false, "actor"),
+        (true, false, "custom"),
+        (false, false, "custom"),
     ] {
         let (_dir, mut game, js) = fixture(mv);
         fs::write(game.root.join("skill-plugin"), plugin).unwrap();
@@ -1749,11 +1784,26 @@ fn end_to_end() {
             },
             &session,
         );
+        let custom = plugin == "custom";
+        const POINTS: &str = "Plugin: Actor[1]._talents.points";
+        const TOKEN: &str = "Plugin: Party._tokens[1]";
+        if custom {
+            let s = state.lock().unwrap();
+            assert_eq!(s.store.len(), 7, "{:?}", s.store);
+            assert_eq!(s.store["Plugin: Player._stamina"], 35);
+            assert_eq!(s.store["Plugin: System._reputation[\"town.1\"]"], -3.5);
+            assert_eq!(s.store["Plugin: Variables[2].progress"], 13);
+            assert_eq!(s.store[TOKEN], 18);
+        } else {
+            assert!(state.lock().unwrap().store.is_empty());
+        }
         if plugin == "none" {
             assert_eq!(state.lock().unwrap().actors[&1].sp, None);
         } else {
             use crate::state::{ActorField, Compare, LockKey, Target};
-            let key = if plugin == "party" {
+            let key = if custom {
+                LockKey::Store(POINTS.into())
+            } else if plugin == "party" {
                 assert_eq!(state.lock().unwrap().actors[&1].sp, None);
                 LockKey::Variable(2)
             } else {
@@ -1762,13 +1812,15 @@ fn end_to_end() {
             {
                 let mut s = state.lock().unwrap();
                 s.first_scan(Target::parse("4"), |_| true);
-                assert_eq!(s.scan.previous.len(), 2); // level and SP
+                assert_eq!(s.scan.previous.len(), if custom { 3 } else { 2 });
             }
             fs::write(game.root.join("learn"), "").unwrap();
             wait(
                 || {
                     let s = state.lock().unwrap();
-                    if plugin == "party" {
+                    if custom {
+                        s.store[POINTS] == 2
+                    } else if plugin == "party" {
                         s.variables[&2].value == 2
                     } else {
                         s.actors[&1].sp == Some(2)
@@ -1786,7 +1838,23 @@ fn end_to_end() {
                 assert_eq!(s.scan.previous[&key], 2.);
             }
         }
-        if !matches!(plugin, "none" | "party") {
+        let mut locks = vec![
+            Edit::Gold { value: 640 },
+            Edit::Actor {
+                id: 1,
+                field: crate::state::ActorField::Hp,
+                value: 64,
+            },
+        ];
+        if custom {
+            let edit = |key: &str, value: i32| Edit::Store {
+                key: key.into(),
+                value: value.into(),
+            };
+            session.send(edit(POINTS, 12)).unwrap();
+            wait(|| state.lock().unwrap().store[POINTS] == 12, &session);
+            locks.extend([edit(POINTS, 31), edit(TOKEN, 32)]);
+        } else if !matches!(plugin, "none" | "party") {
             session
                 .send(Edit::Actor {
                     id: 1,
@@ -1798,19 +1866,7 @@ fn end_to_end() {
             assert_eq!(state.lock().unwrap().actors[&1].mp, 25);
         }
         fs::write(game.root.join("drain"), "").unwrap();
-        lock_until(
-            &session,
-            &state,
-            [
-                Edit::Gold { value: 640 },
-                Edit::Actor {
-                    id: 1,
-                    field: crate::state::ActorField::Hp,
-                    value: 64,
-                },
-            ],
-            |_| game.root.join("held").exists(),
-        );
+        lock_until(&session, &state, locks, |_| game.root.join("held").exists());
         // The game drains gold again once it is unlocked.
         wait(|| state.lock().unwrap().gold < 500, &session);
         if mv {

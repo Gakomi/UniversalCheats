@@ -34,7 +34,21 @@ global.$gameActors = { _data: [null, {
 const plugin = fs.existsSync("skill-plugin") ? fs.readFileSync("skill-plugin", "utf8") : "none";
 const actor = $gameActors._data[1];
 let spend;
-if (plugin === "hbm") {
+if (plugin === "custom") {
+    actor._talents = { points: 4, rank: 4, invalid: Infinity };
+    actor._talents.loop = actor._talents;
+    actor._paramPlus = [4];
+    Object.defineProperty(actor._talents, "derived", {
+        enumerable: true, get() { process.exit(9); }
+    });
+    actor._talents.rules = Object.freeze({ cost: 4 });
+    global.$gameSystem = { _reputation: { "town.1": -3.5 }, _versionId: 4 };
+    global.$gamePlayer = { _stamina: 35, _moveSpeed: 4 };
+    $gameParty._tokens = [17, 18];
+    $dataSystem.variables[2] = "Quest";
+    $gameVariables.setValue(2, { progress: 13 });
+    spend = () => { actor._talents = { points: 2, rank: 4 }; };
+} else if (plugin === "hbm") {
     const actors = { 1: { sp: 4 } };
     global.$gameSystem = { _hbmSkillTree: { actors } };
     global.HBMSkillTree = {
@@ -92,10 +106,15 @@ setInterval(() => {
     for (const callback of frames.splice(0)) callback();
     if (!fs.existsSync("drain")) return;
     const hero = $gameActors._data[1];
-    held = $gameParty._gold === 640 && hero.hp === 64 ? held + 1 : 0;
+    const locked = plugin !== "custom" || (hero._talents.points === 31 && $gameParty._tokens[1] === 32);
+    held = $gameParty._gold === 640 && hero.hp === 64 && locked ? held + 1 : 0;
     if (held === 20) fs.writeFileSync("held", "");
     $gameParty._gold -= 7;
     hero.hp -= 1;
+    if (plugin === "custom") {
+        hero._talents.points--;
+        $gameParty._tokens[1]--;
+    }
 }, 16).unref();
 setInterval(() => { if (fs.existsSync("quit")) process.exit(0); }, 20).unref();
 setTimeout(() => process.exit(1), 15000).unref();

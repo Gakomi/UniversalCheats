@@ -228,6 +228,17 @@ pub(super) fn show(
         });
     }
     let results = state.scan.previous.len();
+    if state.plugin_limit {
+        ui.weak("Plugin scan limit reached. Some plugin values may be missing.");
+    }
+    if matches!(engine, EngineKind::RpgMaker(_))
+        && matches!(
+            state.scan.previous.keys().next_back(),
+            Some(LockKey::Store(_))
+        )
+    {
+        ui.weak("Plugin fields are edited directly. Back up your save before changing them.");
+    }
     if results > 0
         && let Some(action) = bar.bulk.show(ui, &format!("{results} shown"), results)
     {

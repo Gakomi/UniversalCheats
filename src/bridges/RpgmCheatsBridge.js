@@ -129,6 +129,104 @@
         }
     }
 
+    // Discover save-backed plugin data, without following engine internals or
+    // calling plugin accessors. Use the same named-value protocol as Ren'Py.
+    var pluginFields = Object.create(null);
+    var actorCore = new Set(("_actorId _name _nickname _profile _classId _level _exp _skills _equips " +
+        "_actionInputIndex _lastMenuSkill _lastBattleSkill _lastCommandSymbol _characterName " +
+        "_characterIndex _faceName _faceIndex _battlerName _hp _mp _tp _hidden _paramPlus " +
+        "_states _stateTurns _stateSteps _buffs _buffTurns _actions _speed _result _actionState " +
+        "_lastTargetIndex _animations _damagePopup _effectType _motionType _weaponImageId " +
+        "_motionRefresh _selected _tpbState _tpbChargeTime _tpbCastTime _tpbIdleTime " +
+        "_tpbTurnCount _tpbTurnEnd hp mp level exp params").split(" "));
+    var systemCore = new Set(("_saveEnabled _menuEnabled _encounterEnabled _formationEnabled " +
+        "_battleCount _winCount _escapeCount _saveCount _versionId _framesOnSave _bgmOnSave " +
+        "_bgsOnSave _windowTone _battleBgm _victoryMe _defeatMe _savedBgm _walkingBgm _savefileId " +
+        "_mainFontFilename _numberFontFilename _windowPadding _windowOpacity").split(" "));
+    var partyCore = new Set("_gold _steps _lastItem _menuActorId _targetActorId _actors _items _weapons _armors _inBattle".split(" "));
+    var playerCore = new Set(("_x _y _realX _realY _moveSpeed _moveFrequency _opacity _blendMode _direction " +
+        "_pattern _priorityType _tileId _characterIndex _bushDepth _animationId _balloonId _animationCount " +
+        "_stopCount _jumpCount _jumpPeak _moveRoute _moveRouteIndex _originalMoveRoute _originalMoveRouteIndex " +
+        "_waitCount _newMapId _newX _newY _newDirection _fadeType _followers _encounterCount").split(" "));
+    var reserved = new Set(["__proto__", "prototype", "constructor", "@", "length"]);
+
+    function pluginNumber(n) {
+        return typeof n === "number" && isFinite(n) && Math.abs(n) <= 9007199254740991;
+    }
+
+    function pluginValues(actors) {
+        var values = Object.create(null), fields = Object.create(null);
+        var queue = [], seen = new WeakSet(), visits = 0, count = 0;
+        function root(resolve, name, skip, sp) {
+            var object = resolve();
+            if (object) queue.push({ object: object, resolve: resolve, name: "Plugin: " + name, skip: skip, sp: sp, depth: 0 });
+        }
+        root(function () { return window.$gameParty; }, "Party", partyCore);
+        root(function () { return window.$gameSystem; }, "System", systemCore);
+        root(function () { return window.$gamePlayer; }, "Player", playerCore);
+        $gameActors._data.forEach(function (a, id) {
+            if (a && id) root(function () { return $gameActors._data[id]; }, "Actor[" + id + "]", actorCore, actors[id].sp !== undefined);
+        });
+        // Structured variables are only displayed as objects in Variables.
+        root(function () { return $gameVariables._data; }, "Variables", null);
+        for (var i = 0; i < queue.length && visits < 16000 && count < 4096; i++) {
+            var node = queue[i], obj = node.object;
+            if (seen.has(obj)) continue;
+            seen.add(obj);
+            try {
+                for (var key in obj) {
+                    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+                    if (++visits > 16000 || count >= 4096) break;
+                    if (reserved.has(key) || key.length > 80 || (node.skip && node.skip.has(key))) continue;
+                    if (node.skip === actorCore && key === "skillPoint" && typeof obj.changeSkillPoint === "function") continue;
+                    if (node.sp && /^_?skillPoints$/.test(key)) continue;
+                    if (node.skip === systemCore && key === "_hbmSkillTree" && window.HBMSkillTree) continue;
+                    var desc = Object.getOwnPropertyDescriptor(obj, key);
+                    if (!desc || !desc.enumerable || !("value" in desc)) continue;
+                    var value = desc.value;
+                    var part = /^(0|[1-9]\d*)$/.test(key) ? "[" + key + "]" :
+                        /^[a-zA-Z_$][\w$]*$/.test(key) ? "." + key : "[" + JSON.stringify(key) + "]";
+                    var name = node.name + part;
+                    if (name.length > 240) continue;
+                    if (pluginNumber(value) && desc.writable && obj !== $gameVariables._data) {
+                        values[name] = value;
+                        fields[name] = { parent: node, key: key };
+                        count++;
+                    } else if (value && typeof value === "object" && node.depth < 6 && queue.length < 4096) {
+                        var proto = Object.getPrototypeOf(value);
+                        if (proto === Object.prototype || proto === null || Array.isArray(value)) {
+                            queue.push({ object: value, name: name, depth: node.depth + 1, parent: node, key: key });
+                        }
+                    }
+                }
+            } catch (_) { /* A plugin proxy can refuse enumeration. */ }
+        }
+        pluginFields = fields;
+        return { values: values, limited: visits >= 16000 || count >= 4096 || queue.length >= 4096 };
+    }
+
+    // Resolve only paths from the last snapshot. A save load, replaced object,
+    // accessor or type change invalidates the old reference until rediscovery.
+    function pluginValue(c, write) {
+        var field = typeof c.key === "string" && pluginFields[c.key];
+        if (!field) return;
+        var node = field.parent;
+        while (node.parent) {
+            var link = Object.getOwnPropertyDescriptor(node.parent.object, node.key);
+            if (!link || link.value !== node.object) return;
+            node = node.parent;
+        }
+        if (node.resolve() !== node.object) return;
+        var obj = field.parent.object;
+        var desc = Object.getOwnPropertyDescriptor(obj, field.key);
+        if (!desc || !desc.enumerable || !desc.writable || !pluginNumber(desc.value)) return;
+        if (write) {
+            if (!pluginNumber(c.value)) throw Error("Invalid plugin number");
+            obj[field.key] = c.value;
+        }
+        return desc.value;
+    }
+
     function snapshot() {
         var actors = {}, items = {};
         $gameActors._data.forEach(function (a, id) {
@@ -143,8 +241,10 @@
         $dataItems.forEach(function (item, id) {
             if (id && item) items[id] = { name: item.name, value: $gameParty._items[id] || 0 };
         });
+        var plugins = pluginValues(actors);
         return {
             speed: speed, gold: $gameParty._gold, actors: actors, items: items,
+            store: plugins.values, plugin_limit: plugins.limited,
             switches: named($dataSystem.switches, $gameSwitches._data, false),
             variables: named($dataSystem.variables, $gameVariables._data, 0)
         };
@@ -158,6 +258,10 @@
 
     function apply(c) {
         if (!ready()) throw Error("Game is not loaded");
+        if (c.type === "store") {
+            if (pluginValue(c, true) === undefined) throw Error("Plugin value unavailable");
+            return;
+        }
         if (c.type === "gold") {
             $gameParty.gainGold(integer(c.value, 0) - $gameParty._gold);
             return;
@@ -204,6 +308,7 @@
     }
 
     function read(c) {
+        if (c.type === "store") return pluginValue(c, false);
         var a = $gameActors._data[c.id];
         switch (c.type) {
         case "gold": return $gameParty._gold;
@@ -225,7 +330,8 @@
             var lock = locks[key];
             if (lock.failed) return;
             try {
-                if (read(lock.edit) === lock.held) return;
+                var now = read(lock.edit);
+                if (now === lock.held || (lock.edit.type === "store" && now === undefined)) return;
                 apply(lock.edit);
                 lock.held = read(lock.edit);
             } catch (error) { lock.failed = true; report(error); }
@@ -258,7 +364,7 @@
             var c = JSON.parse(event.data);
             if (c.type === "hotkey") { toggle = c; return; }
             if (c.op) {
-                var key = [c.type, c.id, c.field, c.index].join(":");
+                var key = c.type === "store" ? "store:" + c.key : [c.type, c.id, c.field, c.index].join(":");
                 if (c.op === "lock") locks[key] = { edit: c, held: c.value };
                 else delete locks[key];
                 hold();

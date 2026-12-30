@@ -33,9 +33,7 @@ const LOOK: Duration = Duration::from_millis(1200);
 const RETRY: Duration = Duration::from_millis(1500);
 const MAX_OBJECTS: usize = 128;
 const MAX_ROWS: usize = 4096;
-/// Values that a search records, unless the trainer asks for another number.
-const RECORDED: usize = 200_000;
-const MOST: usize = 500_000;
+/// Limit only the rows sent to the trainer.
 const SHOWN: usize = 2000;
 const MAX_PARTS: usize = 400;
 /// References are followed this far from the objects of the player.
@@ -91,7 +89,6 @@ struct Job {
     request: Request,
     goal: Goal,
     names: Names,
-    limit: usize,
     seen: HashSet<u64>,
     /// Numbers of the objects that stay.
     owners: HashSet<i64>,
@@ -516,10 +513,6 @@ impl Engine {
             kept: Vec::new(),
             goal,
             names: Names::new(&request),
-            limit: match request.limit {
-                0 => RECORDED,
-                limit => limit.min(MOST),
-            },
             request,
             seen: HashSet::new(),
             owners: HashSet::new(),
@@ -539,12 +532,6 @@ impl Engine {
         let Some(mut job) = self.job.take() else {
             return false;
         };
-        let first = job.request.step == Step::First;
-        let cut = first && job.kept.len() >= job.limit;
-        if cut {
-            job.queue.clear();
-            job.kept.truncate(job.limit);
-        }
         match job.queue.pop_front() {
             None => {
                 if job.request.scope == Scope::Object {
@@ -562,7 +549,7 @@ impl Engine {
                     scope,
                     mode,
                     lost: job.lost,
-                    cut,
+                    cut: false,
                     done: 0,
                     total: 0,
                     ..std::mem::take(&mut self.report)
@@ -639,7 +626,6 @@ impl Engine {
         let named = !job.names.any();
         let extent = if named { Extent::Named } else { Extent::Search };
         let whole = job.request.scope == Scope::Object;
-        let room = job.limit.saturating_sub(job.kept.len());
         let mut read = Vec::new();
         let (plans, mut game) = self.game.parts();
         plans.walk(&mut game, &owners, extent, None, |slot, bytes| {
@@ -657,7 +643,7 @@ impl Engine {
             if covered && !noise && !wrong && !matches!(leaf.kind(), "Object" | "Reference") {
                 read.push((slot, None, bytes.to_vec()));
             }
-            read.len() < room
+            true
         });
         judge(&mut game, job, read);
         if whole {
@@ -937,6 +923,7 @@ impl Engine {
                 previous,
                 gone,
                 fixed: String::new(),
+                widget: false,
                 group,
             });
         }

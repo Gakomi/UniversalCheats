@@ -55,16 +55,14 @@ local RANGES = {
 }
 -- Classes searched by value, in the order of their results. The game's own plain
 -- objects, such as managers, come after them and those of LATE at the end.
-local SEARCHED = {"GameInstance", "Subsystem", "UserWidget", "AttributeSet", "SaveGame",
+local SEARCHED = {"GameInstance", "Subsystem", "SaveGame", "AttributeSet",
     "PlayerState", "PlayerController", "GameStateBase", "Pawn", "Actor", "ActorComponent"}
-local LATE = {"DataAsset", "Widget", "AnimInstance"}
+local LATE = {"DataAsset", "Widget", "UserWidget", "AnimInstance"}
 local TEMPLATE = 0x30 -- RF_ClassDefaultObject and RF_ArchetypeObject
 -- References are followed this far from the objects of the player.
 local STEPS = 3
--- The lists of the tabs stop at MAX_ROWS. A search looks at everything, records
--- RECORDED values, or as many as the trainer wants up to MOST, and sends the
--- first SHOWN.
-local MAX_OBJECTS, MAX_ROWS, RECORDED, MOST, SHOWN = 128, 4096, 200000, 500000, 2000
+-- Limit the inspector and transmitted rows only. Keep every search candidate.
+local MAX_OBJECTS, MAX_ROWS, SHOWN = 128, 4096, 2000
 -- Structs are opened this many levels deep. The tabs leave out the last two and
 -- read this much of one list, one map and all lists and maps of an object.
 local DEPTH, LIST, MAP, ROOM = 5, 256, 1024, 4096
@@ -575,7 +573,9 @@ end
 
 local function describe(obj, class, group)
     local full = obj:GetFullName()
+    local bases = layoutOf(class).bases
     return {obj=obj, group=group, owner=obj:GetFName():ToString(), className=class:GetFName():ToString(),
+        widget=bases.Widget or bases.UserWidget,
         instance=identify(obj, full), type=class:GetAddress(),
         -- These outlive a level change.
         persistent=full:find("/Engine/Transient", 1, true) ~= nil}
@@ -837,6 +837,8 @@ local function rankOf(class)
         bases[name], content = true, content or CONTENT[name]
         class = class:GetSuperStruct()
     end
+    -- Menus often copy character data. Leave room for the original records.
+    if bases.UserWidget or bases.Widget then return #SEARCHED + 3 end
     for rank, name in ipairs(SEARCHED) do
         if bases[name] then return rank end
     end
@@ -863,9 +865,9 @@ end
 -- A job has a queue of batches: calls visit(item, index) for all their items. A
 -- batch can add items to the ones after it. The candidates of the last scan stay
 -- until it is done.
-local function begin(request, limit)
+local function begin(request)
     local queue, kept = {}, emptyList()
-    job = {queue=queue, batch=1, at=0, kept=kept, request=request, limit=limit, lost=0, done=0, total=0,
+    job = {queue=queue, batch=1, at=0, kept=kept, request=request, lost=0, done=0, total=0,
         -- The objects of which a value has matched, for a scan of objects.
         hits={}, matched=0, whole=request.scope == "object"}
     return kept, function(items, visit) queue[#queue+1] = {items=items, visit=visit} end
@@ -878,8 +880,7 @@ end
 local function search(request)
     local goal, names = goalOf(request), namesOf(request)
     forget()
-    local limit = request.limit > 0 and math.min(request.limit, MOST) or RECORDED
-    local kept, later = begin(request, limit)
+    local kept, later = begin(request)
     local running, seen, ranks, deferred = job, {}, {}, false
     -- Right after the current batch, so that the results stay in order.
     local function soon(resume)
@@ -893,7 +894,6 @@ local function search(request)
         return not running.whole or TEXTS[item.kind] ~= nil
     end
     local function keep(kind, now, item, up, at)
-        if #kept >= limit then return end
         local hit = goal.keeps(kind, now, nil, item and item.key)
             and (not names or names.object(at.owner, at.className) and names.field(item, up))
         if hit then matches(at) end
@@ -908,10 +908,14 @@ local function search(request)
     end
     -- True for an object which was not read before.
     local function inspect(obj)
-        if #kept >= limit or not valid(obj) then return end
+        if not valid(obj) then return end
         local address = obj:GetAddress()
         if seen[address] then return end
         seen[address] = true
+        if request.skip_widgets then
+            local bases = layoutOf(obj:GetClass()).bases
+            if bases.Widget or bases.UserWidget then return true end
+        end
         if names and not names.object(obj:GetFName():ToString(), obj:GetClass():GetFName():ToString()) then return true end
         local before = #kept
         deferred = false
@@ -958,7 +962,7 @@ local function search(request)
             running.total = at
         end
     end)
-    for rank = 1, #SEARCHED + 2 do
+    for rank = 1, #SEARCHED + 3 do
         ranked[rank] = {}
         later(ranked[rank], function(obj)
             running.done = running.done + 1
@@ -972,11 +976,12 @@ local function filter(request)
     assert(not job, "The previous scan is still running.")
     assert(report.generation > 0, "Start with First Scan.")
     local goal, names, old = goalOf(request), namesOf(request), found
-    local kept, later = begin(request, math.huge)
+    local kept, later = begin(request)
     local running = job
     running.total = #old
     later(old, function(slot, at)
         running.done = at
+        if request.skip_widgets and slot.at.widget then return end
         local known, now = false, nil
         if alive(slot.at) then known, now = pcall(read, slot) end
         if not known or now == nil then running.lost = running.lost + 1; return end
@@ -994,7 +999,7 @@ local function finish()
     found = job.kept
     found.objects = job.matched
     report = {generation=last.generation + 1, time=os.time(), scope=request.scope, mode=request.mode,
-        lost=job.lost, cut=job.cut or #found >= job.limit}
+        lost=job.lost, cut=false}
     job, memo = nil, nil
 end
 
@@ -1008,7 +1013,7 @@ local function work()
             if job.whole and not job.pruned then
                 -- All values of an object stay if one has matched.
                 local kept, all, hits = emptyList(), job.kept, job.hits
-                job.kept, job.pruned, job.cut = kept, true, #all >= job.limit
+                job.kept, job.pruned = kept, true
                 batch = {items=all, visit=function(slot, at)
                     if hits[slot.at] then add(kept, slot, all.last[at], all.hit[at]) end
                 end}
@@ -1255,7 +1260,7 @@ local function unquote(text)
     end))
 end
 
--- The fields of a JSON object which holds texts and numbers only. No Lua evaluation.
+-- Flat command fields. No Lua evaluation.
 local function fieldsOf(line)
     local fields, at = {}, line:match("^%s*{()")
     while at do
@@ -1270,6 +1275,10 @@ local function fieldsOf(line)
                 stop = stop + 2
             end
             fields[key], at = unquote(line:sub(value + 1, stop - 1)), stop + 1
+        elseif line:sub(value, value + 3) == "true" then
+            fields[key], at = true, value + 4
+        elseif line:sub(value, value + 4) == "false" then
+            fields[key], at = false, value + 5
         else
             local number, after = line:match("^(%-?[%d%.]+)()", value)
             fields[key], at = tonumber(number), after
@@ -1297,7 +1306,6 @@ local function apply(line)
         for _, key in ipairs({"scope", "mode", "value", "tolerance", "kind", "object", "class", "field"}) do
             assert(type(fields[key]) == "string", "Invalid command")
         end
-        assert(math.type(fields.limit) == "integer", "Invalid command")
         assert(STEPPED[fields.step], "Invalid command")(fields)
         return
     end
@@ -1380,9 +1388,9 @@ local function snapshot()
         if path or not key then
             local group, id = path and "path" or slot.group, path or slot.id
             key = group .. id
-            head = ('{"id":%s,"group":%s,"owner":%s,"className":%s,"instance":%d,"name":%s,"kind":%s,"value":')
+            head = ('{"id":%s,"group":%s,"owner":%s,"className":%s,"instance":%d,"name":%s,"kind":%s,%s"value":')
                 :format(quote(id), quote(group), quote(slot.owner), quote(slot.className),
-                    slot.instance, quote(slot.name), quote(slot.kind))
+                    slot.instance, quote(slot.name), quote(slot.kind), slot.at.widget and '"widget":true,' or "")
             if not path then slot.row, slot.head = key, head end
         end
         if sent[key] then return end
@@ -1421,7 +1429,7 @@ local function snapshot()
         :format(run, report.generation, report.time, report.scope, report.mode)
     state = state .. (',"objects":%d,"lost":%d,"done":%d,"total":%d,"cut":%s')
         :format(found.objects, report.lost, job and job.done or 0, job and job.total or 0, tostring(report.cut))
-    return ('{"type":"unreal","unreal":{"scale":%s,"rows":[%s],"message":%s,"matches":%d,"searching":%s,"can_back":%s,"scan":{%s}}}')
+    return ('{"type":"unreal","unreal":{"widget_filter":true,"scale":%s,"rows":[%s],"message":%s,"matches":%d,"searching":%s,"can_back":%s,"scan":{%s}}}')
         :format(valid(world) and world.TimeDilation or 1, table.concat(rows, ","), quote(message),
             #found, tostring(job ~= nil), tostring(undo ~= nil), state)
 end

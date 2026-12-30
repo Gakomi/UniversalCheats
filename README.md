@@ -238,13 +238,13 @@ Choose the **Mode** next to **First Scan**:
 | After a restart | Pinned values and locks return by themselves | Pinned values return by themselves if a [lasting path](#lasting-paths) was found. Otherwise scan again and choose **Bind…** |
 | Needs | The bridge (UE4SS) | A game started with **Launch & Connect** or `--wrap`. Works even if the bridge does not connect |
 
-- A property scan starts with the player's objects and what they refer to, then goes through all others. The game stands still for a moment at the start, about half a second with 290,000 objects, and then runs less smoothly. Most scans take a few seconds, but a large open-world game with big data tables took about 40. It keeps up to 200,000 matches, or up to 500,000 under **Options**, and shows the first 2,000. A **Next Scan** only reads these again and is much faster.
+- A property scan starts with the player's objects and what they refer to, then goes through the other objects. **All matches are kept.** The list shows the first 2,000. **Next Scan** checks the entire recorded set, including matches outside the visible list. Broad searches, especially **Unknown Initial Value**, can use substantial memory. Enter a property name or type to narrow a large scan.
 - If a property scan finds nothing, the game has probably not registered the value with Unreal. No property scan can reach it then. Process RAM can. The address changes with every start and sometimes while you play, but a pinned value is usually found again by its [lasting path](#lasting-paths).
 - Process RAM works like the [Generic / Memory Trainer](#generic--memory-trainer-desktop) and starts with the type **All (i32 + i64 + f32 + f64)**. Prefer an exact number: **Unknown Initial Value** can record 1 GB at most, which large games exceed. Then choose a single type such as **i32**.
 - Both searches keep their own results, and you can switch between them at any time. Locks of both stay active.
 - A wrong address can crash the game, so narrow the results down to a few before you edit.
 - Some games store values encrypted or on a server. Neither search can find those.
-- A number you find can be a copy made for the screen. If it goes back after you spend some, or the game refuses a purchase it should allow, the real amount is elsewhere and editing the copy has no effect.
+- **[Widget]** marks menu and HUD objects. Values there can be display copies that reset when you reopen the menu. Choose **Exclude widgets** before **First Scan** or **Next Scan** to leave them out. For a character level, try `Level` in **Property** with the menu closed. If the level is missing, try scanning for EXP before and after a battle, or switch to **Process RAM (Deep Scan)**. Back up your save before editing.
 
 The temporary mod is `Mods/UniversalCheatsUEBridge/`. A temporary UE4SS is installed without its bundled mods, with its console, hot reload and unneeded hooks off. It has been tested with three Unreal Engine 5 games under Proton: one with 5.8, up to its opening screens, one with 5.6, in its main level without graphics, and one with 5.3, in its open world. Other games may differ.
 
@@ -328,6 +328,10 @@ Tested with the sample game of WOLF RPG Editor 3.739 under Proton, with the Linu
 
 In RPG Maker MV/MZ, **Party & Gold** shows each actor’s **SP** (skill points) for HBMSkillTree, Unagiootoro’s SkillTree, NRP_LearnSkillList and compatible actor plugins. NRP’s shared party points appear under **Variables**. To find either kind in **Search by Value**, scan before and after learning a skill.
 
+**Search by Value** also discovers numbers added by other MV/MZ plugins. For example, scan your current stamina, spend some, then scan again. A result like `Plugin: Player._stamina` can be edited, locked or pinned to **★ Quick**. **Back up your save first.** Direct edits bypass plugin rules, and array positions can refer to different items after sorting or loading a save. Prefer a dedicated control when available.
+
+Discovery checks actor, party, player and system fields, plus numbers inside structured game variables. It follows plain objects and arrays up to six levels deep. Calculated values, private plugin storage and custom class instances may be missed. The trainer shows a warning if it reaches its scan budget (up to 4,096 plugin values).
+
 ## Search by Value
 
 In all seven modes, when you know a number but not its name:
@@ -372,7 +376,7 @@ For example, for a health of 100: **First Scan** for `100`, get hit, **Next Scan
 - **Names:** Enter a part of the name of an object, class or field to only search there. This also works in a **Next Scan**, which then drops all other results. Upper and lower case do not matter.
 - **Fields or Objects:** With **Fields** (**Properties** in Unreal) every value is a result of its own. With **Objects**, an object stays with all its values as long as one of them matches. So you can look for an object with a health of 100 first, and then for the one among them with 30 gold.
 - **Types:** Whole and decimal numbers of every size, Bool (`true` or `false`), enums by name, or by number with the type Enum, and text. Text is only searched if you enter some or choose its type. Vectors are found by their parts, such as `spawnPoint.x` or `RelativeLocation.X`. Enter a name for them, and for values of the engine itself.
-- **Options:** With a **tolerance** of 0.5, decimal numbers may differ by up to 0.5. Without one, `100` also finds 99.6, and any difference counts as a change. The first scan records up to 200,000 values, which you can raise to 500,000 or lower.
+- **Options:** With a **tolerance** of 0.5, decimal numbers may differ by up to 0.5. Without one, `100` also finds 99.6, and any difference counts as a change. Unity defaults to recording 200,000 values, adjustable up to 500,000. Unreal property scans have no match-count cap.
 - **Gone** means that the game has destroyed the object, for example after a change of the scene or level. The next scan drops it. Results never move to another object.
 - A game that was patched on Android with an older version has to be patched again for this search.
 

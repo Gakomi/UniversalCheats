@@ -308,6 +308,7 @@ fn deck_game_panels_fit() {
         previous: (group == "match").then(|| value.into()),
         gone: false,
         fixed: String::new(),
+        widget: false,
     };
     let rpg = &[
         "Party & Gold",
@@ -744,6 +745,7 @@ pub(super) fn demo(engine: EngineKind, title: &str, scripts: Scripts) -> Trainer
                 previous: Some("40".into()),
                 gone: false,
                 fixed: String::new(),
+                widget: false,
             });
         }
     }
@@ -1359,6 +1361,7 @@ fn prepare(name: &str, trainer: &mut Trainer) {
             previous: None,
             gone: false,
             fixed: String::new(),
+            widget: false,
         });
     }
     state.unity.rows.extend(rows);

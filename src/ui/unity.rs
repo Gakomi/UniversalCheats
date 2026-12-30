@@ -269,6 +269,8 @@ impl Inspector {
                 } else if godot {
                     // As the game's own scripts would write it.
                     format!("{owner}.{name} · {class} #{}", row.instance)
+                } else if row.widget {
+                    format!("[Widget] {class} · {owner} #{} · {name}", row.instance)
                 } else {
                     format!("{class} · {owner} #{} · {name}", row.instance)
                 };
@@ -321,7 +323,8 @@ impl Inspector {
                     if let Some(columns) = &columns {
                         let [name, class, owner] = [&row.name, &row.class_name, &row.owner]
                             .map(|text| translator.display_with_original(text));
-                        let owner = format!("{owner} #{}", row.instance);
+                        let prefix = if row.widget { "[Widget] " } else { "" };
+                        let owner = format!("{prefix}{owner} #{}", row.instance);
                         let previous = row.previous.as_deref().unwrap_or_default();
                         let mut edit = None;
                         // Both parts of the row need it, one after the other.

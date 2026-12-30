@@ -98,6 +98,9 @@ pub struct Request {
     pub object: String,
     pub class: String,
     pub field: String,
+    /// Omit Unreal UI objects, which often hold temporary display values.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_widgets: bool,
     /// The most values that a first scan records. 0 for what the bridge likes.
     pub limit: usize,
     /// Where a first scan looks. Ren'Py only.
@@ -458,6 +461,10 @@ pub(crate) fn request(text: &str) -> Request {
         let (name, value) = word
             .split_once('=')
             .unwrap_or_else(|| (["step", "mode", "value"][i], word));
+        if name == "skip_widgets" {
+            fields.insert(name.into(), value.parse::<bool>().unwrap().into());
+            continue;
+        }
         let number = value.parse::<u64>().ok().filter(|_| name == "limit");
         fields.insert(name.into(), number.map_or(value.into(), Into::into));
     }

@@ -304,6 +304,9 @@ pub struct UnityRow {
     pub owner: String,
     #[serde(rename = "className")]
     pub class_name: String,
+    /// Unreal Widget or UserWidget, including Blueprint subclasses.
+    #[serde(default)]
+    pub widget: bool,
     pub instance: i64,
     pub name: String,
     pub kind: String,
@@ -325,6 +328,8 @@ fn yes() -> bool {
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct UnityState {
+    #[serde(default)]
+    pub widget_filter: bool,
     /// Pausing periodic snapshots does not suspend background value locks.
     #[serde(default)]
     pub paused: bool,
@@ -482,9 +487,11 @@ pub struct GameState {
     pub memory: Option<std::sync::Arc<crate::bridges::Handle>>,
     #[serde(default)]
     pub unity: UnityState,
-    /// The plain variables of a Ren'Py game's default store.
+    /// Ren'Py default store variables or discovered RPG Maker MV/MZ plugin numbers.
     #[serde(default)]
     pub store: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub plugin_limit: bool,
     /// Its other variables that are pinned or locked, by path.
     #[serde(default)]
     pub deep: BTreeMap<String, serde_json::Value>,

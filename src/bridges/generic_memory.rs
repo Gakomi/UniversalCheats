@@ -1457,6 +1457,7 @@ fn row(slot: Slot, now: [u8; 8]) -> Option<UnityRow> {
         previous: None,
         gone: false,
         fixed: String::new(),
+        widget: false,
     })
 }
 

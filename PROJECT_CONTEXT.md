@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.25
+# UniversalCheats · v0.4.26
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -481,6 +481,11 @@ the memory search.
   HBMSkillTree, Unagiootoro SkillTree, NRP_LearnSkillList or actor plugins with
   `skillPoints`/`_skillPoints` and `gainSkillPoints`. Edits use plugin methods.
   NRP party points remain a variable. XP's SP label still refers to `ActorField::Mp`.
+- **MV/MZ plugin discovery:** `pluginValues` populates `GameState.store` with
+  `Plugin: ` paths for Search by Value and Quick. The bridge keeps its own
+  registry and rechecks object identity and writable numeric properties before
+  edits. Only Ren'Py needs `Ask::Follow` for missing store paths. Test using
+  `node --test tests/rpgm-plugin-values.js` and `bridges::tests::end_to_end`.
 - **Unity, Unreal and Ren'Py** (`src/ui/search.rs`, `src/scan.rs`): the bridge keeps the
   candidates, so a next scan only reads those again and never lists objects anew.
   `Session::scan` sends `{"cmd":"scan","step":…,"scope":…,"mode":…,"value":…,
@@ -508,7 +513,10 @@ the memory search.
   scan and forgets all in a first one. After a change of the scene a first scan
   starts again, and a next one goes on and counts destroyed objects as `lost`.
   Everything ends with the connection, and `run` differs in every session.
-- A first scan records 200,000 values, or as many as the trainer says up to 500,000.
+- Unreal property scans on desktop and Android retain every match and send
+  the first 2,000. Desktop UE4SS marks Widget subclasses and supports
+  `skip_widgets` during first and next scans. Unity defaults to 200,000
+  records, adjustable up to 500,000.
   Properties of the engine itself and vectors need a name filter.
 - **All others** (`src/ui/scan.rs`): `Compare` in `state.rs` lists the kinds of a next
   scan. Every scan moves the baseline here as well.

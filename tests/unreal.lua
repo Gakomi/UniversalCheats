@@ -188,6 +188,12 @@ if arg[3] == "containers" then
         Unlocked=setOf(5, 720, 9), Offers=offers, Strings=map(strings),
     })
     object(class("DsHud", engine("UserWidget"), {{"Shown", "IntProperty"}}), "DsHud_1", {Shown=720})
+    -- A menu rebuilds its character details from a separate party record.
+    local Character = class("Character", nil, {{"Level", "IntProperty"}})
+    local Panel = class("PartyCharacterPanel_C", engine("UserWidget"), {{"CharacterData", "StructProperty", Character}})
+    local panel = object(Panel, "PartyCharacter_01", {CharacterData=value(Character, {Level=17})})
+    local Save = class("PartySave", engine("SaveGame"), {{"Party", "ArrayProperty", Character}})
+    local save = object(Save, "PartySave_1", {Party=list(value(Character, {Level=17}))})
     local Shared = engine("GameInstanceSubsystem", Subsystem)
     local karma = object(class("DsKarmaSubsystem", Shared, {{"Karma", "Int64Property"}}), "DsKarmaSubsystem_1", {Karma=720})
     -- Neither content nor lists of the engine are searched.
@@ -220,6 +226,7 @@ if arg[3] == "containers" then
     end
     local passes = 0
     held = function()
+        panel.CharacterData.Level = save.Party[1].Level
         if passes == 8 then return end
         local good = true
         each(function(n) good = good and n == 99; return n end)

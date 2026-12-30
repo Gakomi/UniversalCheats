@@ -1474,10 +1474,10 @@ fn scans_take_names_types_and_objects() {
     assert_eq!(found, ["Hero_1.Health"]);
     assert_eq!(look(&mut engine).matches, 1);
 
-    // The first scan ends at its limit and says so.
+    // Older clients may still send a limit. It must not discard candidates.
     scan(&mut engine, "first", "unknown", "", json!({"limit": 10}));
     let state = look(&mut engine);
-    assert!(state.matches == 10 && state.scan.unwrap().cut);
+    assert!(state.matches > 10 && !state.scan.unwrap().cut);
 }
 
 #[test]

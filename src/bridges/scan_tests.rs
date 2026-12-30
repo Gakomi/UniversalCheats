@@ -332,16 +332,29 @@ fn unreal_scans() {
     assert_eq!(scans.run("next unchanged"), [&*left]);
     assert_eq!(scans.report().lost, 2);
 
+    // A match beyond the old maximum and the visible rows survives Back.
+    play("w.fill(500001)");
+    assert_eq!(
+        scans.run("first exact 7 limit=30000 class=Store").len(),
+        2000
+    );
+    assert_eq!(state.lock().unwrap().unity.matches, 500001);
+    assert!(!scans.report().cut);
+    play("w.store.Items[500001].Count = 8");
+    assert_eq!(
+        scans.run("next increased"),
+        ["Store_1.Items[500000].Count 8 > 8"]
+    );
+    scans.send("back");
+    scans.wait("restore all records", |d| {
+        !d.can_back && d.matches == 500001
+    });
     // A scan that does not end keeps the last results.
-    play("w.fill(400000)");
-    assert_eq!(scans.run("first exact 7 limit=30000").len(), 2000);
-    assert_eq!(state.lock().unwrap().unity.matches, 30000);
-    assert!(scans.report().cut);
     let before = scans.report();
-    scans.send("next exact 7");
+    scans.send("next unknown");
     scans.send("stop");
     std::thread::sleep(Duration::from_millis(700));
-    scans.wait("a stopped scan", |d| !d.searching && d.matches == 30000);
+    scans.wait("a stopped scan", |d| !d.searching && d.matches == 500001);
     assert!(scans.report().generation <= before.generation + 1);
     scans.new_scan();
     scans.send("first unknown limit=500000");

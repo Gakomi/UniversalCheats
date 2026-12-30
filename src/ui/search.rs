@@ -210,6 +210,9 @@ impl Panel {
             return Ok(());
         };
         let started = report.generation > 0;
+        if !data.widget_filter {
+            self.request.skip_widgets = false;
+        }
         let mut send = None;
         ui.weak(if started {
             "Change the value in the game, then press Next Scan. Only the results so far are read again. New Scan starts over."
@@ -225,6 +228,11 @@ impl Panel {
             let request = Request {
                 step,
                 mode,
+                limit: if engine == EngineKind::Unreal {
+                    0
+                } else {
+                    self.request.limit
+                },
                 ..self.request.clone()
             };
             let goal = Goal::new(&request).err();
@@ -294,8 +302,17 @@ impl Panel {
             }
             room(ui, 70.);
             let options = egui::containers::menu::MenuButton::from_button(chip("Options"));
-            options.ui(ui, |ui| self.options(ui));
+            options.ui(ui, |ui| self.options(ui, engine));
+            if data.widget_filter {
+                ui.checkbox(&mut self.request.skip_widgets, "Exclude widgets")
+                    .on_hover_text("Skip menu and HUD objects on the next scan. Start a new scan to search excluded objects again.");
+            }
         });
+        if data.widget_filter && data.rows.iter().any(|row| row.group == MATCH && row.widget) {
+            ui.weak(
+                "Widget values may reset when a menu reopens. Try Exclude widgets and scan again.",
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             if data.searching {
                 let part = report.done as f32 / report.total.max(1) as f32;
@@ -343,7 +360,7 @@ impl Panel {
         }
     }
 
-    fn options(&mut self, ui: &mut Ui) {
+    fn options(&mut self, ui: &mut Ui, engine: EngineKind) {
         ui.label("Tolerance of decimal numbers");
         ui.add(
             widgets::field(&mut self.request.tolerance)
@@ -355,6 +372,10 @@ impl Panel {
             "Empty: 100 finds 99.6, and any change counts.\n0.5: numbers may differ by up to 0.5.",
         );
         ui.separator();
+        if engine == EngineKind::Unreal {
+            ui.weak("All matches are kept. Only the first 2,000 are shown.\nBroad scans can use a lot of memory.");
+            return;
+        }
         ui.label("Values that a first scan records");
         ui.horizontal(|ui| {
             for limit in LIMITS {

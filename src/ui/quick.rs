@@ -12,7 +12,7 @@ use super::{
 use crate::{
     bridges::{Edit, Session},
     config::{QuickList, Unsaved},
-    detector::{EngineKind, Game},
+    detector::{Engine, EngineKind, Game},
     groups::{Line, Node},
     script::{ListReply, ListRequest, Listed, Place},
     state::{
@@ -144,6 +144,10 @@ pub(super) fn with(now: &Edit, text: &str, step: i64) -> Option<Edit> {
         Edit::Stat { value, .. } => *value = count()?,
         Edit::Item { value, .. } => *value = count()?.try_into().ok()?,
         Edit::Switch { value, .. } => *value = trimmed.parse().ok()?,
+        Edit::Store { key, value } if key.starts_with("Plugin: ") && value.is_number() => {
+            let n = decimal().filter(|n| n.abs() <= LARGEST as f64)?;
+            *value = whole().map(Value::from).unwrap_or_else(|| n.into());
+        }
         Edit::Store { value, .. } if value.is_f64() => *value = decimal()?.into(),
         Edit::Store { value, .. } if value.is_number() => *value = whole()?.into(),
         Edit::Variable { value, .. } if value.is_number() => {
@@ -1958,6 +1962,9 @@ impl Quick {
 /// anything.
 fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
     match (&entry.key, engine) {
+        (LockKey::Store(name), EngineKind::RpgMaker(Engine::MV | Engine::MZ)) => {
+            name.starts_with("Plugin: ")
+        }
         (LockKey::Store(name), EngineKind::RenPy) => {
             typed_key(engine, 0, name).is_ok_and(|key| key == entry.key)
         }
@@ -2185,10 +2192,16 @@ fn edits_keep_the_type_of_the_value() {
         value,
     };
     let variable = |value: Value| Edit::Variable { id: 1, value };
+    let plugin = |value: Value| Edit::Store {
+        key: "Plugin: Party._tokens[1]".into(),
+        value,
+    };
     let unity = |kind: &str, value: &str| command("path", "A.b", kind, value.into());
     for (now, text, step, next) in [
         (store(json!(1)), "4", 1, Some(store(json!(5)))),
         (store(json!(1)), "2.5", 0, None),
+        (plugin(json!(1)), "2.5", 0, Some(plugin(json!(2.5)))),
+        (plugin(json!(1)), "9007199254740992", 0, None),
         (store(json!(1)), "9223372036854775807", 1, None),
         (store(json!(1.0)), "NaN", 0, None),
         (store(json!(1.0)), "4", -1, Some(store(json!(3.0)))),
