@@ -292,6 +292,7 @@ impl Target {
 pub struct Scan {
     /// The value each result had at the previous scan. Flags count as 0 and 1.
     pub previous: BTreeMap<LockKey, f64>,
+    pub undo: Option<BTreeMap<LockKey, f64>>,
     pub started: bool,
 }
 
@@ -337,6 +338,8 @@ pub struct UnityState {
     pub matches: usize,
     #[serde(default)]
     pub searching: bool,
+    #[serde(default)]
+    pub can_back: bool,
     /// Unity and Unreal only. Missing if the bridge in the game is too old.
     #[serde(default)]
     pub scan: Option<crate::scan::Report>,
@@ -612,6 +615,7 @@ impl GameState {
     /// Finds a number, or without one records every number and flag.
     pub fn first_scan(&mut self, target: Option<Target>, editable: impl Fn(&LockKey) -> bool) {
         self.scan = Scan {
+            undo: None,
             previous: self
                 .keys()
                 .filter(editable)
@@ -628,7 +632,7 @@ impl GameState {
 
     /// Narrows the results. Their current values become the new previous ones.
     pub fn next_scan(&mut self, compare: Compare, target: Option<Target>) {
-        let mut results = std::mem::take(&mut self.scan.previous);
+        let mut results = self.scan.previous.clone();
         results.retain(|key, previous| {
             let Some((now, flag)) = self.current(key).as_ref().and_then(number) else {
                 return false;
@@ -642,7 +646,13 @@ impl GameState {
             *previous = now;
             kept
         });
-        self.scan.previous = results;
+        self.scan.undo = Some(std::mem::replace(&mut self.scan.previous, results));
+    }
+
+    pub fn back_scan(&mut self) {
+        if let Some(previous) = self.scan.undo.take() {
+            self.scan.previous = previous;
+        }
     }
 
     /// Only label text crosses the translation boundary, never game values or IDs.
@@ -809,6 +819,16 @@ fn scans_narrow_down_by_change() {
     assert_eq!(state.scan.previous[&LockKey::Gold], 100.);
     state.next_scan(Compare::Changed, None);
     assert_eq!(found(&state), [LockKey::Gold, LockKey::Item(1)]);
+    state.back_scan();
+    assert_eq!(found(&state).len(), 4);
+    assert_eq!(state.gold, 90);
+    assert_eq!(state.scan.previous[&LockKey::Gold], 100.);
+    state.next_scan(Compare::Exact, Target::parse("999"));
+    assert!(found(&state).is_empty());
+    state.back_scan();
+    assert!(state.scan.undo.is_none());
+    state.next_scan(Compare::Changed, None);
+    assert_eq!(found(&state), [LockKey::Gold, LockKey::Item(1)]);
     // The baseline has moved to the current values.
     assert_eq!(state.scan.previous[&LockKey::Gold], 90.);
     state.next_scan(Compare::Unchanged, None);
@@ -820,6 +840,7 @@ fn scans_narrow_down_by_change() {
     // Without a number, flags are searched too.
     state.switches.insert(1, named(false));
     state.first_scan(None, |key| *key != LockKey::Gold);
+    assert!(state.scan.undo.is_none());
     assert_eq!(
         found(&state),
         [LockKey::Item(1), LockKey::Switch(1), variable(0)]

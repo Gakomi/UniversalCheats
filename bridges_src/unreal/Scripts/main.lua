@@ -122,6 +122,7 @@ local slots, listed, objects, serial = {}, {}, {}, 0
 local locks, tracks = {}, {}
 -- The candidates of a search, with their values at the last scan and whether they
 -- matched. Others belong to an object of which another value did.
+local undo
 local found, job = {last={}, hit={}, objects=0}, nil
 local report = {generation=0, time=0, scope="field", mode="exact", lost=0, cut=false}
 local run = ("%x%s"):format(os.time(), tostring(found):match("0*(%x+)$") or "")
@@ -855,7 +856,7 @@ end
 local function emptyList() return {last={}, hit={}, objects=0} end
 
 local function forget()
-    found, job = emptyList(), nil
+    found, job, undo = emptyList(), nil, nil
     report = {generation=0, time=0, scope="field", mode="exact", lost=0, cut=false}
 end
 
@@ -989,6 +990,7 @@ end
 -- Replaces the candidates with those of a job.
 local function finish()
     local request, last = job.request, report
+    if request.step == "next" then undo = {found, report} end
     found = job.kept
     found.objects = job.matched
     report = {generation=last.generation + 1, time=os.time(), scope=request.scope, mode=request.mode,
@@ -1030,6 +1032,9 @@ end
 
 local STEPPED = {
     first=search, next=filter, new=forget,
+    back=function()
+        if not job and undo then found, report, undo = undo[1], undo[2], nil end
+    end,
     -- A first scan that did not end is nothing to go on with.
     stop=function() if report.generation == 0 then forget() else job = nil end end,
 }
@@ -1416,9 +1421,9 @@ local function snapshot()
         :format(run, report.generation, report.time, report.scope, report.mode)
     state = state .. (',"objects":%d,"lost":%d,"done":%d,"total":%d,"cut":%s')
         :format(found.objects, report.lost, job and job.done or 0, job and job.total or 0, tostring(report.cut))
-    return ('{"type":"unreal","unreal":{"scale":%s,"rows":[%s],"message":%s,"matches":%d,"searching":%s,"scan":{%s}}}')
+    return ('{"type":"unreal","unreal":{"scale":%s,"rows":[%s],"message":%s,"matches":%d,"searching":%s,"can_back":%s,"scan":{%s}}}')
         :format(valid(world) and world.TimeDilation or 1, table.concat(rows, ","), quote(message),
-            #found, tostring(job ~= nil), state)
+            #found, tostring(job ~= nil), tostring(undo ~= nil), state)
 end
 
 -- Never touch objects of a level which is being torn down.

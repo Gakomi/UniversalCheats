@@ -303,6 +303,11 @@ mod tests {
             (row.previous.as_deref(), report.generation),
             (Some("72.5"), 2)
         );
+        assert!(state.unity.can_back);
+        let restored = say(scan(Step::Back, "", None)).0.unity;
+        assert!(!restored.can_back);
+        assert_eq!(restored.scan.unwrap().generation, 1);
+        assert_eq!(restored.rows[0].value, "80.5");
         drop(to);
         assert!(python.wait().unwrap().success());
     }

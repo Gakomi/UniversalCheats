@@ -13,6 +13,8 @@ pub enum Step {
     First,
     /// Reads the candidates again and drops those which do not match.
     Next,
+    /// Restores the candidates and baseline before the last completed Next Scan.
+    Back,
     /// Forgets everything.
     New,
     /// Ends the running scan. The candidates stay as they were before it.

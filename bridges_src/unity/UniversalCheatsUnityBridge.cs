@@ -80,7 +80,7 @@ namespace UniversalCheats
         public Row[] rows;
         public string message;
         public int matches;
-        public bool searching;
+        public bool searching, can_back;
         public Report scan;
     }
 
@@ -135,6 +135,7 @@ namespace UniversalCheats
         private Paged<Candidate> found = new Paged<Candidate>();
         private List<Slot> shown = new List<Slot>();
         private Report report;
+        private Tuple<Paged<Candidate>, List<Slot>, Report> undo;
         // Another one for every connection. Candidates do not outlive it.
         private string run;
         private int done, total;
@@ -403,7 +404,7 @@ namespace UniversalCheats
                 nextSnapshot = now + 0.35f;
                 Interlocked.Exchange(ref latest, new Frame { unity = new Snapshot {
                     scale = Time.timeScale, rows = Rows(), message = message,
-                    matches = found.Count, searching = search != null, scan = report.With(done, total) } });
+                    matches = found.Count, searching = search != null, can_back = undo != null, scan = report.With(done, total) } });
             }
             // Objects must not be kept alive between frames.
             Holder.Forget();
@@ -784,6 +785,7 @@ namespace UniversalCheats
         {
             search = null;
             again = null;
+            undo = null;
             found = new Paged<Candidate>();
             shown = new List<Slot>();
             done = total = 0;
@@ -797,6 +799,18 @@ namespace UniversalCheats
 
         private void Scan(Command cmd)
         {
+            if (cmd.step == "back")
+            {
+                if (search == null && undo != null)
+                {
+                    found = undo.Item1;
+                    shown = undo.Item2;
+                    report = undo.Item3;
+                    undo = null;
+                    done = total = 0;
+                }
+                return;
+            }
             if (cmd.step == "new") { NewScan(); return; }
             // A first scan that did not end is nothing to go on with.
             if (cmd.step == "stop") { if (report.generation == 0) NewScan(); search = null; return; }
@@ -921,6 +935,7 @@ namespace UniversalCheats
 
         private void Finish(Command cmd, Paged<Candidate> kept, int objects, int lost, bool cut)
         {
+            if (cmd.step == "next") undo = Tuple.Create(found, shown, report);
             found = kept;
             shown = new List<Slot>();
             for (int i = 0; i < kept.Count && shown.Count < Shown; i++)

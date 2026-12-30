@@ -481,10 +481,14 @@ the memory search.
   candidates, so a next scan only reads those again and never lists objects anew.
   `Session::scan` sends `{"cmd":"scan","step":…,"scope":…,"mode":…,"value":…,
   "tolerance":…,"kind":…,"object":…,"class":…,"field":…,"limit":…}`. `step` is
-  `first`, `next`, `new` or `stop`. The state answers with `scan` (`Report`: engine,
+   `first`, `next`, `back`, `new` or `stop`. The state answers with `scan` (`Report`: engine,
   `run`, generation, time, scope, mode, progress, lost), `matches`, `searching` and
   the rows of group `match` with `previous` and `gone`. Without `scan` in the state
   the bridge is an older one in a patched game, and the UI says so.
+- **Back** restores one previous candidate set and its comparison values, even
+  after zero matches. Each bridge advertises `can_back` in its snapshot (absent
+  means false). Godot and RAM use the `back` action, RPG Maker keeps the previous
+  map locally. A fresh search or clear drops history. Back never writes to the game.
 - The five bridges (C#, C++, Lua, Python, Rust for Unreal on Android) follow the rules of
   `Goal` and `Names` in `src/scan.rs`. Change them everywhere, and add a line to
   `tests/scan_rules.txt`, which all five run.

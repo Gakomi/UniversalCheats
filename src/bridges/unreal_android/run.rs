@@ -155,6 +155,7 @@ pub(super) struct Engine {
     locks: BTreeMap<Key, Lock>,
     standing: Vec<u8>,
     found: Vec<Candidate>,
+    undo: Option<(Vec<Candidate>, Report)>,
     /// The results which the trainer knows, by ID and in their order.
     shown: HashMap<String, usize>,
     rows: Vec<usize>,
@@ -182,6 +183,7 @@ impl Engine {
             locks: BTreeMap::new(),
             standing: Vec::new(),
             found: Vec::new(),
+            undo: None,
             shown: HashMap::new(),
             rows: Vec::new(),
             report: Report {
@@ -458,6 +460,7 @@ impl Engine {
     /// Forgets the candidates and everything about them.
     fn forget(&mut self) {
         self.job = None;
+        self.undo = None;
         self.keep(Vec::new());
         self.report = Report {
             engine: std::mem::take(&mut self.report.engine),
@@ -481,8 +484,15 @@ impl Engine {
                 self.job = None;
                 return Ok(());
             }
-            Step::Next if self.job.is_some() => {
+            Step::Back | Step::Next if self.job.is_some() => {
                 return Err("The previous scan is still running.".into());
+            }
+            Step::Back => {
+                if let Some((found, report)) = self.undo.take() {
+                    self.report = report;
+                    self.keep(found);
+                }
+                return Ok(());
             }
             Step::Next if self.report.generation == 0 => {
                 return Err("Start with First Scan.".into());
@@ -540,6 +550,9 @@ impl Engine {
                 if job.request.scope == Scope::Object {
                     let owners = &job.owners;
                     job.kept.retain(|c| owners.contains(&c.slot.owner.number));
+                }
+                if job.request.step == Step::Next {
+                    self.undo = Some((std::mem::take(&mut self.found), self.report.clone()));
                 }
                 self.keep(job.kept);
                 let Request { scope, mode, .. } = job.request;
@@ -936,6 +949,7 @@ impl Engine {
             message: self.message.clone(),
             matches: self.found.len(),
             searching: self.searching(),
+            can_back: self.undo.is_some(),
             scan: Some(Report {
                 done: self.job.as_ref().map_or(0, |job| job.done),
                 total: self.job.as_ref().map_or(0, |job| job.total),

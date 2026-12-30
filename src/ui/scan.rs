@@ -26,6 +26,7 @@ pub(super) enum Command {
     /// Without a number, record every value.
     First(Option<String>),
     Next(Compare, String),
+    Back,
     Clear,
 }
 
@@ -35,6 +36,7 @@ impl Command {
         match self {
             Self::First(number) => quick::command("find", "", kind, number.unwrap_or_default()),
             Self::Next(compare, number) => quick::command("filter", "", compare.name(), number),
+            Self::Back => quick::command("back", "", "", String::new()),
             Self::Clear => quick::command("clear", "", "", String::new()),
         }
     }
@@ -51,6 +53,13 @@ pub(super) struct Progress {
     /// Results with a row. All of them if the engine has no limit.
     pub shown: usize,
     pub searching: bool,
+    pub can_back: bool,
+}
+
+pub(super) fn back(ui: &mut Ui, ready: bool) -> bool {
+    ui.add_enabled(ready, egui::Button::new("Back"))
+        .on_hover_text("Undo the last Next Scan without changing the game")
+        .clicked()
 }
 
 impl Bar {
@@ -66,6 +75,7 @@ impl Bar {
             results,
             shown,
             searching,
+            can_back,
         } = progress;
         ui.weak("Enter a number shown in the game, or start with Unknown Initial Value. Change it in the game, then narrow the results until few remain.");
         let mut command = None;
@@ -94,7 +104,10 @@ impl Bar {
                 command = Some(Command::First(None));
             }
             if ui
-                .add_enabled(searching || results > 0, egui::Button::new("Clear"))
+                .add_enabled(
+                    searching || results > 0 || can_back,
+                    egui::Button::new("Clear"),
+                )
                 .clicked()
             {
                 command = Some(Command::Clear);
@@ -120,6 +133,9 @@ impl Bar {
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Next Scan").color(theme::CYAN));
+            if back(ui, can_back && !searching) {
+                command = Some(Command::Back);
+            }
             for (compare, title, hint) in [
                 (Compare::Exact, "Exact Value", "Equal to the number above"),
                 (
@@ -191,6 +207,7 @@ pub(super) fn show(
         results,
         shown: results,
         searching: false,
+        can_back: state.scan.undo.is_some(),
     };
     let valid = |text: &str| Target::parse(text).is_some();
     match bar.show(ui, &progress, valid, |_| ()) {
@@ -199,11 +216,16 @@ pub(super) fn show(
             state.first_scan(target, |key| searched(engine, key));
         }
         Some(Command::Next(compare, number)) => state.next_scan(compare, Target::parse(&number)),
+        Some(Command::Back) => state.back_scan(),
         Some(Command::Clear) => state.scan = Default::default(),
         None => (),
     }
     if state.scan.started && state.scan.previous.is_empty() {
-        ui.weak("Nothing matches. Start again with First Scan or Unknown Initial Value.");
+        ui.weak(if state.scan.undo.is_some() {
+            "Nothing matches. Press Back to try another comparison."
+        } else {
+            "Nothing matches. Start again with First Scan or Unknown Initial Value."
+        });
     }
     let results = state.scan.previous.len();
     if results > 0

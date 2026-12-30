@@ -50,6 +50,7 @@ var sent = 0
 var layouts = {}
 var globals = []
 var fields = []
+var undo_scan = null
 var found = []
 # The value each result had at the last scan.
 var previous = []
@@ -176,6 +177,7 @@ func _release():
 	sent = 0
 	globals = []
 	fields = []
+	undo_scan = null
 	found = []
 	previous = []
 	tracks = {}
@@ -272,6 +274,7 @@ func _command(text):
 		filter = id.strip_edges()
 		stale = true
 	elif action == "find":
+		undo_scan = null
 		found = []
 		previous = []
 		_start_walk("match", _goal("any" if value == "" else "exact", value))
@@ -281,7 +284,13 @@ func _command(text):
 			return
 		_start_walk("match", _goal(str(cmd.get("kind")), value))
 		walk.kept = found
+	elif action == "back":
+		if undo_scan != null and (walk == null or walk.goal == null):
+			found = undo_scan[0]
+			previous = undo_scan[1]
+			undo_scan = null
 	elif action == "clear":
+		undo_scan = null
 		found = []
 		previous = []
 		if walk != null and walk.goal != null:
@@ -590,6 +599,8 @@ func _step_walk():
 	elif walk.kind == "field":
 		fields = walk.out
 	else:
+		if walk.kept != null:
+			undo_scan = [found, previous]
 		found = walk.out
 		previous = walk.values
 	walk = null
@@ -824,8 +835,8 @@ func _step_snapshot():
 		var note = JSON.print(message) #3
 		var rows = ",".join(PackedStringArray(snapshot.rows)) #4
 		var note = JSON.stringify(message) #4
-		_queue('{"type":"godot","godot":{"scale":%s,"matches":%d,"searching":%s,"message":%s,"rows":[%s]}}' % [
-			_text(float(Engine.time_scale)), found.size(),
+		_queue('{"type":"godot","godot":{"scale":%s,"matches":%d,"can_back":%s,"searching":%s,"message":%s,"rows":[%s]}}' % [
+			_text(float(Engine.time_scale)), found.size(), "true" if undo_scan != null else "false",
 			"true" if walk != null and walk.goal != null else "false", note, rows])
 		snapshot = null
 		return

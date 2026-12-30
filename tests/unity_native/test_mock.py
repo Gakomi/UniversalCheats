@@ -81,7 +81,7 @@ def refused(t, text, wanted):
 def connect(t):
     t.accept(20)
     t.wait()
-    assert set(t.state) == {"scale", "speed_available", "rows", "message", "matches", "searching", "scan"}, t.state.keys()
+    assert set(t.state) == {"scale", "speed_available", "rows", "message", "matches", "searching", "can_back", "scan"}, t.state.keys()
     assert t.state["scale"] == 1 and t.state["speed_available"] and t.state["message"] == ""
     pin(t, *(CONTROL + name for name in ("action", "done", "saves", "handles")))
 
@@ -212,6 +212,11 @@ def test_scans(t):
     assert t.scan("next exact 80")[0] == 1
     assert t.state["scan"]["generation"] == 5
     refused(t, "next less x", "Enter a number.")
+    assert t.scan("next increased")[0] == 0
+    assert t.state["can_back"]
+    t.ask("back")
+    t.wait(lambda s: s["scan"]["generation"] == 5 and not s["can_back"])
+    assert matches(t) == {HERO + "health"}
     assert t.scan("next increased")[0] == 0
     # Nothing is left, and nothing comes back.
     assert t.scan("next unknown")[0] == 0

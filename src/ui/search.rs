@@ -240,6 +240,7 @@ impl Panel {
                     _ if step != wanted => wrong,
                     Some(problem) => problem,
                     None if data.searching => "A scan is running.",
+                    None if data.can_back => "Nothing is left. Press Back to retry.",
                     None => "Nothing is left. Press New Scan.",
                 };
                 let button = ui.add_enabled(ready, button).on_disabled_hover_text(why);
@@ -254,6 +255,12 @@ impl Panel {
                 "Press New Scan to search the whole game again.",
             );
             button(ui, Step::Next, "Next Scan", "Start with First Scan.");
+            if super::scan::back(ui, data.can_back && !data.searching) {
+                send = Some(Request {
+                    step: Step::Back,
+                    ..Default::default()
+                });
+            }
             let new = ui.add_enabled(started || data.searching, egui::Button::new("New Scan"));
             if new.on_hover_text("Forget all results").clicked() {
                 send = Some(Request {
@@ -595,6 +602,12 @@ fn scans_follow_each_other() {
 
     // Nothing is left.
     data.matches = 0;
+    assert_eq!(act(&data, "Back", "").1, None);
+    data.can_back = true;
+    data.searching = true;
+    assert_eq!(act(&data, "Back", "").1, None);
+    data.searching = false;
+    assert_eq!(act(&data, "Back", "").1.unwrap()["step"], "back");
     assert_eq!(act(&data, "Next Scan", "").1, None);
     assert_eq!(act(&data, "New Scan", "").1.unwrap()["step"], "new");
     // The names stay for the next search.

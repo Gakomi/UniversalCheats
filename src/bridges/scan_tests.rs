@@ -68,6 +68,18 @@ impl Scans<'_> {
         self.results()
     }
 
+    fn undo_empty_scan(&self) {
+        let before = self.results();
+        let generation = self.generation();
+        assert!(self.run("next increased").is_empty());
+        assert!(self.state.lock().unwrap().unity.can_back);
+        self.send("back");
+        self.wait("back", |d| {
+            !d.can_back && d.scan.as_ref().is_some_and(|s| s.generation == generation)
+        });
+        assert_eq!(self.results(), before);
+    }
+
     pub fn rows(&self) -> Vec<UnityRow> {
         let data = &self.state.lock().unwrap().unity;
         let rows = data.rows.iter().filter(|r| r.group == MATCH);
@@ -224,6 +236,7 @@ fn unreal_scans() {
         "Wolf_2.Health 100 > 90",
         all[5],
     ]);
+    scans.undo_empty_scan();
     assert_eq!(scans.run("next exact 85"), ["Hero_1.Health 85 > 85"]);
     play("w.hero.Health = 70; w.wolves[1].Health = 70");
     assert_eq!(scans.run("next decreased"), ["Hero_1.Health 70 > 70"]);
@@ -395,6 +408,7 @@ fn unity_scans() {
     scans.wait("new values", |d| d.rows.iter().any(|r| r.value == "90"));
     let results = scans.results();
     assert!(results.contains(&"Hero.hp 100 > 85".into()), "{results:?}");
+    scans.undo_empty_scan();
     assert_eq!(
         scans.run("next exact 85"),
         ["Hero.hp 85 > 85", "static.gold 85 > 85"]

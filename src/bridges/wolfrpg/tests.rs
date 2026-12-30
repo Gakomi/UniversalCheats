@@ -330,6 +330,14 @@ async fn scans_edits_and_locks_every_type() {
         client.scan("filter", moved, "").await;
         assert_eq!(row(&client.state, &id), None);
 
+        assert_eq!(client.state["can_back"], true);
+        client.send(None, "back", "", "", "").await;
+        client.until("back", |s| s["can_back"] == false).await;
+        assert_eq!(client.state["can_back"], false);
+        assert_eq!(row(&client.state, &id).unwrap()["previous"], second);
+        client.scan("filter", other, "").await;
+        assert_eq!(row(&client.state, &id).unwrap()["previous"], first);
+
         // Without a number. Other tests decide how much memory there is to copy.
         client.scan("find", kind, "").await;
         assert!(client.state["matches"].as_u64().unwrap() > 1000);

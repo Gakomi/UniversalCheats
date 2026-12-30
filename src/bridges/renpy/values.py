@@ -1206,12 +1206,18 @@ class Values(object):
     # -- First Scan and Next Scan --
 
     def forget(self):
+        self.undo = None
         self.candidates = []
         self.fresh = []
         self.before = []
         self.report = dict(generation=0)
 
     def scan(self, request):
+        if request.get("step") == "back":
+            if "scan" not in self.jobs and self.undo is not None:
+                self.candidates, self.before, self.report = self.undo
+                self.undo = None
+            return
         self.jobs.pop("scan", None)
         step = request.get("step")
         if step == "new":
@@ -1304,6 +1310,8 @@ class Values(object):
         return candidate[5] if len(candidate) > 5 else candidate[3]
 
     def scan_done(self, search):
+        if self.report["generation"]:
+            self.undo = self.candidates, self.before, self.report
         self.candidates = [c[:5] for c in self.fresh]
         self.before = [self.before_last(c) for c in self.fresh[:RESULTS]]
         self.fresh = []
@@ -1338,7 +1346,8 @@ class Values(object):
                 if fixed:
                     row["fixed"] = fixed
             rows.append(row)
-        return dict(rows=rows, matches=len(self.candidates), searching=bool(job), scan=report)
+        return dict(rows=rows, matches=len(self.candidates), searching=bool(job), scan=report,
+                    can_back=self.undo is not None)
 
     @staticmethod
     def shown(sample):

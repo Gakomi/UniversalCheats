@@ -1517,6 +1517,12 @@ fn scans_survive_what_the_game_does() {
     assert_eq!(state.rows[0].previous.as_deref(), Some("4250"));
     let found = scan(&mut engine, "next", "changed", "", Json::Null);
     assert_eq!(found, ["Hero_1.Gold"]);
+    assert!(look(&mut engine).can_back);
+    engine.search(request(Step::Back, Mode::Exact)).unwrap();
+    let restored = look(&mut engine);
+    assert!(!restored.can_back);
+    assert_eq!(restored.scan.unwrap().generation, 2);
+    assert_eq!(restored.rows[0].previous.as_deref(), Some("4250"));
     // Nor is an unfinished first scan something to go on with.
     engine.search(request(Step::First, Mode::Unknown)).unwrap();
     engine.work();

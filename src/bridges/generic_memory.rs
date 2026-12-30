@@ -716,16 +716,16 @@ enum Source {
     /// First scan: everything the game can write to.
     Regions(Vec<Range<u64>>),
     /// Next scan, and how many addresses were checked.
-    List(List, usize),
+    List(Arc<List>, usize),
     /// Next scan while the results are still a copy, in reverse order.
-    Blocks(Vec<Block>),
+    Blocks(Vec<Arc<Block>>),
 }
 
 struct Scan {
     test: Test,
     source: Source,
     found: List,
-    blocks: Vec<Block>,
+    blocks: Vec<Arc<Block>>,
 }
 
 #[derive(Deserialize)]
@@ -820,6 +820,7 @@ struct Engine<P> {
     finder: Option<Finder>,
     buffer: Vec<u8>,
     searches: Vec<Search>,
+    undo: Option<Vec<Search>>,
     live: bool,
     pins: BTreeSet<Slot>,
     locks: HashMap<Slot, [u8; 8]>,
@@ -839,6 +840,7 @@ impl<P: Access> Engine<P> {
             finder: None,
             buffer: vec![0; CHUNK + 8],
             searches: Vec::new(),
+            undo: None,
             live: true,
             pins: BTreeSet::new(),
             locks: HashMap::new(),
@@ -887,6 +889,7 @@ impl<P: Access> Engine<P> {
             return Ok(());
         };
         // Freed before the scan, as a common number can fill 60 MB.
+        self.undo = None;
         self.searches.clear();
         let mut regions = self.process.regions()?;
         let size: u64 = regions.iter().map(|r| r.end - r.start).sum();
@@ -902,7 +905,7 @@ impl<P: Access> Engine<P> {
             .into_iter()
             .map(|(kind, test)| Search {
                 kind,
-                matches: List::default(),
+                matches: Arc::default(),
                 blocks: Vec::new(),
                 scan: Some(Scan {
                     test,
@@ -928,30 +931,36 @@ impl<P: Access> Engine<P> {
             self.message = "This number does not fit the type of the first scan.".into();
             return;
         }
-        self.searches.retain_mut(|s| {
-            let test = if compare == Compare::Exact {
-                let Some(t) = s.kind.target(text, self.rounded) else {
-                    return false;
+        // Share the old buffers with the running scan. Unchanged blocks can
+        // also be shared by both completed scans, even for an unknown value.
+        let old = std::mem::take(&mut self.searches);
+        self.searches = old
+            .iter()
+            .filter_map(|s| {
+                let test = if compare == Compare::Exact {
+                    s.kind.target(text, self.rounded)?
+                } else {
+                    Test::Against(compare)
                 };
-                t
-            } else {
-                Test::Against(compare)
-            };
-            let source = if s.blocks.is_empty() {
-                Source::List(std::mem::take(&mut s.matches), 0)
-            } else {
-                let mut blocks = std::mem::take(&mut s.blocks);
-                blocks.reverse();
-                Source::Blocks(blocks)
-            };
-            s.scan = Some(Scan {
-                test,
-                source,
-                found: List::default(),
-                blocks: Vec::new(),
-            });
-            true
-        });
+                let source = if s.blocks.is_empty() {
+                    Source::List(s.matches.clone(), 0)
+                } else {
+                    Source::Blocks(s.blocks.iter().rev().cloned().collect())
+                };
+                Some(Search {
+                    kind: s.kind,
+                    matches: Arc::default(),
+                    blocks: vec![],
+                    scan: Some(Scan {
+                        test,
+                        source,
+                        found: List::default(),
+                        blocks: Vec::new(),
+                    }),
+                })
+            })
+            .collect();
+        self.undo = (!old.is_empty()).then_some(old);
     }
 
     fn searching(&self) -> bool {
@@ -973,7 +982,15 @@ impl<P: Access> Engine<P> {
         match command.action.as_str() {
             "find" => self.first(&command.kind, command.value.trim())?,
             "filter" if !self.searching() => self.next(&command.kind, command.value.trim()),
-            "clear" => self.searches.clear(),
+            "back" if !self.searching() => {
+                if let Some(old) = self.undo.take() {
+                    self.searches = old;
+                }
+            }
+            "clear" => {
+                self.undo = None;
+                self.searches.clear();
+            }
             "live" => self.live = command.value == "true",
             "pin" => {
                 if let Some(slot) = Slot::parse(&command.id) {
@@ -1056,8 +1073,8 @@ impl<P: Access> Engine<P> {
 
 struct Search {
     kind: Kind,
-    matches: List,
-    blocks: Vec<Block>,
+    matches: Arc<List>,
+    blocks: Vec<Arc<Block>>,
     scan: Option<Scan>,
 }
 
@@ -1109,11 +1126,11 @@ impl Search {
                         }
                     }
                     if any && let Some(last) = parts.last() {
-                        scan.blocks.push(Block {
+                        scan.blocks.push(Arc::new(Block {
                             start: region.start,
                             bytes: buffer[..last.end].to_vec(),
                             kept,
-                        });
+                        }));
                     }
                     region.start += length;
                     if region.start >= region.end {
@@ -1129,7 +1146,7 @@ impl Search {
                     }
                 }
                 Source::Blocks(blocks) => {
-                    let Some(mut block) = blocks.pop() else {
+                    let Some(block) = blocks.pop() else {
                         done = true;
                         break;
                     };
@@ -1158,9 +1175,11 @@ impl Search {
                         }
                     }
                     if kept.iter().any(|bits| *bits != 0) {
-                        block.bytes.copy_from_slice(buffer);
-                        block.kept = kept;
-                        scan.blocks.push(block);
+                        scan.blocks.push(Arc::new(Block {
+                            start: block.start,
+                            bytes: buffer.to_vec(),
+                            kept,
+                        }));
                     }
                 }
                 Source::List(list, checked) => {
@@ -1201,17 +1220,18 @@ impl Search {
         }
         if done {
             let scan = self.scan.take().unwrap();
-            self.matches = scan.found;
+            let mut matches = scan.found;
             self.blocks = scan.blocks;
-            let left: usize = self.blocks.iter().map(Block::count).sum();
+            let left: usize = self.blocks.iter().map(|b| b.count()).sum();
             if left <= MAX_MATCHES {
                 for block in std::mem::take(&mut self.blocks) {
                     for at in block.offsets(stride) {
                         let value = &block.bytes[at..at + size];
-                        self.matches.push(block.start + at as u64, value);
+                        matches.push(block.start + at as u64, value);
                     }
                 }
             }
+            self.matches = Arc::new(matches);
             // Regions were scanned from the lowest address, chunk by chunk.
             debug_assert!(self.matches.addresses.is_sorted());
         }
@@ -1408,14 +1428,14 @@ impl<P: Access> Engine<P> {
         let count: usize = self
             .searches
             .iter()
-            .map(|s| s.matches.addresses.len() + s.blocks.iter().map(Block::count).sum::<usize>())
+            .map(|s| s.matches.addresses.len() + s.blocks.iter().map(|b| b.count()).sum::<usize>())
             .sum();
         serde_json::json!({"type": "unity", "unity": {
             "scale": self.speed, "speed_available": self.speed_available,
             "rows": rows,
             "message": self.message,
             "matches": count,
-            "searching": self.searching(),
+            "searching": self.searching(), "can_back": self.undo.is_some(),
             "paused": !self.live,
             "routes": routes,
         }})
@@ -1491,7 +1511,7 @@ impl<P: Access> Engine<P> {
         let count = self
             .searches
             .iter()
-            .map(|s| s.matches.addresses.len() + s.blocks.iter().map(Block::count).sum::<usize>())
+            .map(|s| s.matches.addresses.len() + s.blocks.iter().map(|b| b.count()).sum::<usize>())
             .sum();
         let found = self
             .searches
@@ -1606,7 +1626,7 @@ pub(super) async fn serve(
                 while let Some(line) = next {
                     let Some(Ok(line)) = line else { return };
                     if let Ok(command) = serde_json::from_str::<Command>(&line) {
-                        if ["find", "filter", "clear"].contains(&command.action.as_str())
+                        if ["find", "filter", "back", "clear"].contains(&command.action.as_str())
                             && let Some(reply) = waiting.take()
                         {
                             let _ = reply.send(Err("The scan was replaced from the window.".into()));

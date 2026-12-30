@@ -63,6 +63,8 @@ Choose **Launch & Connect**. If the game needs a mod loader (Unity and Unreal), 
 4. Repeat steps 2 and 3 until few results are left.
 5. Type a new number beside the result and press Enter or **Set**.
 
+If a **Next Scan** drops the value you wanted, press **Back** to undo that scan, even if no results remain. You can then try a different comparison against the same earlier values. Back keeps one step and leaves the game unchanged. Starting a new search or clearing the results discards that step.
+
 In **Unreal** games, choose what to search next to **First Scan**. Start with **Unreal Properties (Named)**. If your value is not found there, use **Process RAM (Deep Scan)**. See [Two ways to search an Unreal game](#two-ways-to-search-an-unreal-game).
 
 **Keep the value:**

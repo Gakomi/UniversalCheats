@@ -274,6 +274,14 @@ fn godot_round_trip() {
     wait("nested search", &|d| {
         d.matches == 1 && !d.searching && has(d, "table[2998][\"price\"]", "102998")
     });
+    send("filter", "", "exact", "102999");
+    wait("empty scan", &|d| {
+        d.matches == 0 && !d.searching && d.can_back
+    });
+    send("back", "", "", "");
+    wait("restored nested search", &|d| {
+        d.matches == 1 && !d.can_back && has(d, "table[2998][\"price\"]", "102998")
+    });
     send("clear", "", "", "");
     // A lock inside a dictionary, which the game resets on every frame.
     send("view", "global", "", "");

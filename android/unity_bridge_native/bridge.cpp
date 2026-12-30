@@ -84,7 +84,15 @@ struct Report {
     bool cut = false;
 };
 
+struct PreviousScan {
+    Found found;
+    std::shared_ptr<Rows> shown;
+    Report report;
+    ~PreviousScan() { found.drop(); }
+};
+
 struct State {
+    std::unique_ptr<PreviousScan> undo;
     uint32_t session = 0;
     bool prepared = false;
     std::string message, view, filter;
@@ -153,7 +161,12 @@ void discover_prefs() {
 void finish_scan(Found&& found, const Command& command, size_t objects, size_t lost, bool cut) {
     size_t done = 0, total = 0;
     if (state.search) state.search->progress(done, total);
-    state.found.drop();
+    if (command.step == "next") {
+        state.undo = std::make_unique<PreviousScan>();
+        state.undo->found = std::move(state.found);
+        state.undo->shown = std::move(state.shown);
+        state.undo->report = state.report;
+    }
     state.found = std::move(found);
     auto rows = std::make_shared<Rows>();
     const auto& slots = state.found.slots;
@@ -172,6 +185,7 @@ void finish_scan(Found&& found, const Command& command, size_t objects, size_t l
 }
 
 void new_scan() {
+    state.undo.reset();
     state.search = nullptr;
     state.found.drop();
     state.shown = std::make_shared<Rows>();
@@ -582,6 +596,16 @@ Result set_lock(const Command& command) {
 }
 
 Result scan(const Command& command) {
+    if (command.step == "back") {
+        if (!state.search && state.undo) {
+            state.found.drop();
+            state.found = std::move(state.undo->found);
+            state.shown = std::move(state.undo->shown);
+            state.report = state.undo->report;
+            state.undo.reset();
+        }
+        return nullptr;
+    }
     if (command.step == "new") {
         new_scan();
         return nullptr;
@@ -745,6 +769,7 @@ public:
         out += std::string(R"(,"speed_available":)") + (speed ? "true" : "false") + R"(,"message":)";
         quote(out, state.message);
         out += ",\"matches\":" + std::to_string(state.found.slots.size()) + ",\"searching\":" + (state.search ? "true" : "false");
+        out += state.undo ? ",\"can_back\":true" : ",\"can_back\":false";
         const Report& scan = state.report;
         size_t done = scan.done, total = scan.total;
         if (state.search) state.search->progress(done, total);

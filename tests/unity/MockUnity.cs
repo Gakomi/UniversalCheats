@@ -33,6 +33,7 @@ namespace UnityEngine
     public struct Vector3 { public float x, y, z; }
     public static class Application
     {
+        public static bool runInBackground { get; set; }
         public static string persistentDataPath => Environment.CurrentDirectory;
         public static string companyName => "UniversalCheats";
         public static string productName => "Test";

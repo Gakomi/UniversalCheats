@@ -122,6 +122,7 @@ impl Inspector {
             results: data.matches,
             shown: scan::shown(data.matches, rows.len()),
             searching: data.searching,
+            can_back: data.can_back,
         };
         let mut live = !data.paused;
         if ui.checkbox(&mut live, "Live refresh").changed() {
