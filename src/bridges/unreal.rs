@@ -100,7 +100,7 @@ fn binaries(game: &Game) -> io::Result<&Path> {
 }
 
 /// A path relative to the game root, as used in the manifest.
-fn relative(game: &Game, path: &Path) -> io::Result<String> {
+pub(super) fn relative(game: &Game, path: &Path) -> io::Result<String> {
     path.strip_prefix(&game.root)
         .ok()
         .and_then(Path::to_str)
@@ -143,7 +143,7 @@ pub fn plan(game: &Game) -> io::Result<Option<&'static Runtime>> {
 }
 
 pub(super) struct Installation {
-    files: provision::Installation,
+    pub(super) files: provision::Installation,
     pub ipc: PathBuf,
 }
 

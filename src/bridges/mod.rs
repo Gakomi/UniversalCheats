@@ -1,4 +1,6 @@
 mod generic_memory;
+#[cfg(not(target_os = "android"))]
+mod genome;
 mod godot;
 mod injector;
 mod launcher;
@@ -71,9 +73,16 @@ fn bridge_for(engine: EngineKind) -> Option<&'static dyn Bridge> {
         #[cfg(not(target_os = "android"))]
         EngineKind::WolfRpg => Some(&wolfrpg::WolfRpg),
         #[cfg(not(target_os = "android"))]
-        EngineKind::GenericMemory | EngineKind::Unreal3 => Some(&generic_memory::GenericMemory),
+        EngineKind::Genome { bridge: true } => Some(&genome::Genome),
+        #[cfg(not(target_os = "android"))]
+        EngineKind::GenericMemory | EngineKind::Unreal3 | EngineKind::Genome { .. } => {
+            Some(&generic_memory::GenericMemory)
+        }
         #[cfg(target_os = "android")]
-        EngineKind::WolfRpg | EngineKind::GenericMemory | EngineKind::Unreal3 => None,
+        EngineKind::WolfRpg
+        | EngineKind::GenericMemory
+        | EngineKind::Unreal3
+        | EngineKind::Genome { .. } => None,
         // Only found inside APKs, see `native`.
         EngineKind::Cocos | EngineKind::ChronoTrigger => None,
     }

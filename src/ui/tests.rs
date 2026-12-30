@@ -173,6 +173,30 @@ fn boxes(
     (texts.collect(), output.platform_output.num_completed_passes)
 }
 
+/// The Genome Engine shows the character by name, and has no speed to change.
+#[test]
+fn genome_tabs() {
+    let ctx = egui::Context::default();
+    let engine = EngineKind::Genome { bridge: true };
+    let mut trainer = demo(engine, "Star Voyage", Scripts::Genome);
+    trainer.install_style(&ctx);
+    trainer.quick.open = false;
+    trainer.state.lock().unwrap().unity.rows = serde_json::from_value(serde_json::json!([{
+        "id": "gCSkillsPlayer_PS.Strength", "group": "global", "owner": "Player",
+        "className": "gCSkillsPlayer_PS", "instance": 0, "name": "Strength",
+        "kind": "Int", "value": "100",
+    }]))
+    .unwrap();
+    boxes(&ctx, &mut trainer, [1280., 800.]);
+    let (texts, _) = boxes(&ctx, &mut trainer, [1280., 800.]);
+    let has = |title: &str| texts.iter().any(|(text, ..)| text == title);
+    for title in ["Character", "All Player Values", "Search by Value"] {
+        assert!(has(title), "{title}: {texts:?}");
+    }
+    assert!(has("Strength · gCSkillsPlayer_PS"), "{texts:?}");
+    assert!(!has("Speed & TimeScale") && !has("PlayerPrefs"));
+}
+
 /// **Select Game** and **Select Folder** end level with the details of the
 /// selected game, or with the window if there is none. The list of games fills
 /// the height above them.
@@ -675,7 +699,7 @@ pub(super) fn demo(engine: EngineKind, title: &str, scripts: Scripts) -> Trainer
     trainer.quick = Quick::new(&game, title.into());
     trainer.game = Some(game);
     trainer.session = Some(Session::test());
-    if engine == EngineKind::Unreal {
+    if engine.memory_beside() {
         trainer.ram = ram::Ram::test();
     }
     let mut state = trainer.state.lock().unwrap();

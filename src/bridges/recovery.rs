@@ -23,6 +23,7 @@ fn entry(game: &Game) -> Option<&Path> {
         | Scripts::RenPy(_)
         | Scripts::Unity
         | Scripts::Godot
+        | Scripts::Genome
         | Scripts::Memory
         | Scripts::Unreal => None,
     }

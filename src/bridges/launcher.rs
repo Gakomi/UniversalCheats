@@ -114,7 +114,9 @@ pub(super) fn command(game: &Game, _options: &LaunchOptions) -> io::Result<Comma
         }
     }
     // A program found deeper in the game may expect to start in its own folder.
-    let folder = exe.parent().filter(|_| game.engine.memory_only());
+    let folder = exe
+        .parent()
+        .filter(|_| game.engine.memory_only() || game.scripts == crate::detector::Scripts::Genome);
     cmd.current_dir(folder.unwrap_or(&game.root));
     Ok(cmd)
 }

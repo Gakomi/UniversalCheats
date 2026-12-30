@@ -618,7 +618,7 @@ impl Trainer {
                     Scripts::Plugins { .. } | Scripts::Html(_) => true,
                     Scripts::Rgss(path) | Scripts::Packed(path) => path.is_file(),
                     Scripts::RenPy(dir) => dir.is_dir(),
-                    Scripts::Godot | Scripts::Memory => true,
+                    Scripts::Godot | Scripts::Memory | Scripts::Genome => true,
                     Scripts::Unity | Scripts::Unreal => self.unity.problem.is_none(),
                     Scripts::Unavailable => false,
                 }
@@ -985,6 +985,13 @@ impl Trainer {
                         copy_launch_option(ui);
                     }
                 }
+                Scripts::Genome => {
+                    ui.label("Adds a temporary version.dll beside the game and removes it when the game closes. It shows your character's values by name.");
+                    #[cfg(not(target_os = "android"))]
+                    if !heroic {
+                        copy_launch_option(ui);
+                    }
+                }
                 Scripts::Memory => {
                     if game.engine == EngineKind::Unreal3 {
                         ui.colored_label(
@@ -1209,7 +1216,8 @@ fn recent_menu(ui: &mut Ui, game: &mut Recent) -> Option<Choice> {
 /// not to those started by the Steam client.
 #[cfg(not(target_os = "android"))]
 fn needs_wrapper(scripts: &Scripts) -> bool {
-    cfg!(target_os = "linux") && *scripts == Scripts::Memory
+    // The same goes for the setting that makes Wine load our library.
+    cfg!(target_os = "linux") && matches!(scripts, Scripts::Memory | Scripts::Genome)
 }
 
 #[cfg(not(target_os = "android"))]

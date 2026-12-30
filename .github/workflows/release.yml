@@ -100,8 +100,20 @@ jobs:
             rustup target add $target
             cargo build --release --locked --manifest-path bridges_src/ingame/Cargo.toml --target $target --target-dir target/ingame
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cargo build --release --locked --manifest-path bridges_src/genome/Cargo.toml --target $target --target-dir target/genome
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
 
+      # Windows libraries for the Linux version too: the games run through Proton.
+      - name: Build the Genome bridge
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+          rustup target add x86_64-pc-windows-gnu i686-pc-windows-gnu
+          cargo test --locked --manifest-path bridges_src/genome/Cargo.toml --target-dir target/genome
+          for arch in x86_64 i686; do
+            cargo build --release --locked --manifest-path bridges_src/genome/Cargo.toml --target $arch-pc-windows-gnu --target-dir target/genome
+          done
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}

@@ -17,6 +17,7 @@ impl Bridge for RpgMaker {
         let mode = match game.scripts {
             Scripts::Unavailable
             | Scripts::Godot
+            | Scripts::Genome
             | Scripts::Memory
             | Scripts::RenPy(_)
             | Scripts::Unity

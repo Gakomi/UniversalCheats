@@ -1,9 +1,9 @@
-//! Process RAM, the second way to search an Unreal game: a session beside the
-//! bridge which reads the memory of the game, for values that have no name.
+//! Process RAM, the second way to search an Unreal or Genome Engine game: a session
+//! beside the bridge which reads the memory of the game, for values without a name.
 use super::{quick::Quick, scan, theme, widgets, wolfrpg};
 use crate::{
     bridges::{self, Session},
-    detector::Game,
+    detector::{EngineKind, Game},
     state::SharedState,
     translator::Translator,
 };
@@ -22,14 +22,21 @@ pub(super) struct Ram {
 }
 
 /// The choice beside First Scan.
-pub(super) fn mode(ui: &mut Ui, on: &mut bool) {
-    ui.label(RichText::new("Mode:").color(theme::CYAN));
-    for (value, title, hint) in [
+pub(super) fn mode(ui: &mut Ui, on: &mut bool, engine: EngineKind) {
+    let (named, about) = if engine == EngineKind::Unreal {
         (
-            false,
             "Unreal Properties (Named)",
             "Searches the game's objects, widgets, lists and maps. Results have names and can be found again after a restart.",
-        ),
+        )
+    } else {
+        (
+            "Character Values (Named)",
+            "Searches the values of your character. Results have names and can be found again after a restart.",
+        )
+    };
+    ui.label(RichText::new("Mode:").color(theme::CYAN));
+    for (value, title, hint) in [
+        (false, named, about),
         (
             true,
             "Process RAM (Deep Scan)",
@@ -130,7 +137,7 @@ impl Ram {
         }
         let on = &mut self.on;
         let Some(session) = self.session.as_ref().filter(|s| s.live()) else {
-            ui.horizontal_wrapped(|ui| mode(ui, on));
+            ui.horizontal_wrapped(|ui| mode(ui, on, game.engine));
             if !*on {
                 // Try again when it is chosen the next time.
                 self.problem.clear();
@@ -158,14 +165,14 @@ impl Ram {
             &self.state,
             translator,
             message,
-            |ui| mode(ui, on),
+            |ui| mode(ui, on, game.engine),
         );
     }
 }
 
 /// While the bridge is not connected, the memory can be searched already.
-pub(super) fn offer(ui: &mut Ui, on: &mut bool) {
-    ui.horizontal_wrapped(|ui| mode(ui, on));
+pub(super) fn offer(ui: &mut Ui, on: &mut bool, engine: EngineKind) {
+    ui.horizontal_wrapped(|ui| mode(ui, on, engine));
     ui.add(
         egui::Label::new(
             RichText::new("Process RAM can be searched as soon as the game runs, also if the bridge does not connect.")

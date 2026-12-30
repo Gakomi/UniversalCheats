@@ -440,7 +440,9 @@ fn path_of(engine: EngineKind, row: &UnityRow) -> String {
     match engine {
         _ if row.group == "pref" => format!("{PREFS}{}", row.name),
         // Object names have a new number in every session.
-        EngineKind::Unreal => format!("{}.{}", row.class_name, row.name),
+        EngineKind::Unreal | EngineKind::Genome { .. } => {
+            format!("{}.{}", row.class_name, row.name)
+        }
         // Godot 4 marks generated node names with an @.
         EngineKind::Godot { .. } if row.owner.contains('@') => {
             format!("{}.{}", row.class_name, row.name)
@@ -466,11 +468,15 @@ fn forms(engine: EngineKind) -> &'static [(&'static str, &'static str)] {
             ("PlayerPrefs key", "coins"),
         ],
         EngineKind::Unreal => &[("Property", "BP_Hero_C.Health or BP_Game_C.Items[0].Count")],
+        EngineKind::Genome { bridge: true } => {
+            &[("Value", "gCSkillsPlayer_PS.Strength or gCSkills_PS.STR")]
+        }
         EngineKind::Godot { .. } => &[("Value", "Global.gold or Player.stats[\"vit\"]")],
         // Same order as MEMORY_KINDS. All is a search, never a saved type.
         EngineKind::WolfRpg
         | EngineKind::GenericMemory
         | EngineKind::Unreal3
+        | EngineKind::Genome { bridge: false }
         | EngineKind::Cocos => &[
             ("i32", ""),
             ("i64", ""),
@@ -523,6 +529,7 @@ fn typed_key(engine: EngineKind, form: usize, text: &str) -> Result<LockKey, &'s
         EngineKind::WolfRpg
         | EngineKind::GenericMemory
         | EngineKind::Unreal3
+        | EngineKind::Genome { bridge: false }
         | EngineKind::Cocos => LockKey::Unity(MATCH.into(), String::new()),
         EngineKind::Unity(_) if form == 1 => {
             if text.is_empty() {
@@ -849,7 +856,12 @@ impl Quick {
             && !live
             && matches!(
                 self.engine,
-                Some(EngineKind::GenericMemory | EngineKind::Unreal3 | EngineKind::Cocos)
+                Some(
+                    EngineKind::GenericMemory
+                        | EngineKind::Unreal3
+                        | EngineKind::Genome { bridge: false }
+                        | EngineKind::Cocos
+                )
             )
         {
             self.end_session();
@@ -1011,6 +1023,7 @@ impl Quick {
             EngineKind::WolfRpg
             | EngineKind::GenericMemory
             | EngineKind::Unreal3
+            | EngineKind::Genome { bridge: false }
             | EngineKind::Cocos => false,
             EngineKind::Unreal => !row.class_name.is_empty(),
             _ => true,
@@ -1857,9 +1870,9 @@ impl Quick {
     }
 }
 
-/// The memory of an Unreal game belongs to a session of its own.
+/// The memory of a game with a bridge belongs to a session of its own.
 fn is_apart(engine: Option<EngineKind>, entry: &QuickEntry) -> bool {
-    engine == Some(EngineKind::Unreal) && entry.in_memory()
+    engine.is_some_and(EngineKind::memory_beside) && entry.in_memory()
 }
 
 fn follow_entry(held: &mut Held, entry: &QuickEntry) {
@@ -1988,6 +2001,7 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
             EngineKind::WolfRpg
             | EngineKind::GenericMemory
             | EngineKind::Unreal3
+            | EngineKind::Genome { .. }
             | EngineKind::Cocos
             | EngineKind::Unreal,
         ) if action == MATCH => {
@@ -2000,6 +2014,7 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
             EngineKind::WolfRpg
             | EngineKind::GenericMemory
             | EngineKind::Unreal3
+            | EngineKind::Genome { .. }
             | EngineKind::Cocos
             | EngineKind::Unreal,
         ) if is_memory_path(&entry.key) => {
@@ -2013,6 +2028,7 @@ fn fits(engine: EngineKind, entry: &QuickEntry) -> bool {
             EngineKind::WolfRpg
             | EngineKind::GenericMemory
             | EngineKind::Unreal3
+            | EngineKind::Genome { bridge: false }
             | EngineKind::Cocos,
         ) => false,
         (LockKey::Unity(action, path), _) => {

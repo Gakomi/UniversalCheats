@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.26
+# UniversalCheats · v0.4.27
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -132,7 +132,7 @@ the memory search.
   with an Epic game. GOG, Amazon and the Flatpak are only covered by fixtures.
 - `EngineKind::RpgMaker` carries XP, VX, VX Ace, MV or MZ. `bridges/rpgm.rs`
   selects the RGSS or JavaScript protocol. For a packed RGSS game,
-  gss/packed.rs replaces only the scripts inside its archive, without moving
+  `rgss/packed.rs` replaces only the scripts inside its archive, without moving
   any other file. The editor supports party, gold, items, switches
   and variables. `matches` in `ui.rs` filters by ID, name, translation and value.
 - `bridges/session.rs` owns the session lifecycle. Both protocols reserve
@@ -385,6 +385,65 @@ the memory search.
 - `tests/godot/export.sh` exports a test game with an official editor and
   template. Tested with 3.6.3, 4.0.4 and 4.8, Linux and Windows (Wine), and by
   hand with a 4.5.2 C# export.
+
+## Genome Engine
+
+`EngineKind::Genome { bridge }`: the bridge serves every 64-bit game of the
+engine, and 32-bit ones whose program contains `bCRuntimeProperty` (Risen 2).
+Gothic 3 and the 2009 build of Risen have `bridge: false` and use the generic
+memory scanner. There is no Attach or Proton-SpeedHack with the bridge;
+**Process RAM** in Search by Value works beside it, as for Unreal
+(`EngineKind::memory_beside`).
+
+`bridges_src/genome` is its own workspace: a cdylib that takes the place of
+`version.dll` and forwards its functions. The app embeds the 64-bit and the
+32-bit one from `target/genome/<arch>-pc-windows-*/release`, on Linux too, and
+`windows_bits` of the game's program selects one. Build them first:
+
+```sh
+for arch in x86_64 i686; do
+  cargo build --release --manifest-path bridges_src/genome/Cargo.toml \
+    --target $arch-pc-windows-gnu --target-dir target/genome
+done
+```
+
+`src/bridges/genome.rs` installs it with a manifest, and Wine gets a
+`version=n,b` override. An existing `version.dll` is never replaced. Messages use
+the file mailbox of the UE4SS mod, in `UniversalCheatsGenome/ipc` beside the
+program.
+
+- `host.rs`: one thread exchanges files. Everything that touches the game runs
+  on the thread of its window, from a `WH_GETMESSAGE` hook and a posted message.
+- `engine.rs` picks the generation from the code, once there is a window: the
+  program of Risen 3 is encrypted on disk.
+- `runtime.rs`: Risen 2, Risen 3, ELEX and ELEX II describe their classes with
+  `bCRuntimeClass` and `bCRuntimeProperty`. `Layout` finds out what differs
+  between the 64-bit games, and `abi` has the places for 64 and 32 bits. Values
+  go through the virtual getters and setters of the properties.
+- The player comes from the function that returns it if `find.rs` finds one
+  (ELEX II). Otherwise `Hunt` searches the memory for `gCSkillsPlayer_PS`
+  objects on the bridge's own thread. Only owners of class `eCDynamicEntity`
+  count, since templates of the hero exist without a game too.
+- `LearnPoints` and `AttributePoints` have no property, only an entry in the
+  `gESkill` list. They use the virtual functions that the XP property calls.
+  The similar functions of the base class are wrong here: they read 0.
+- `classic.rs`: Risen since 2023. Its libraries export every function by name;
+  properties convert their values from and to text.
+
+The live test `live_values_change_and_return` (ignored) runs a copy of a game
+through `launch_and_connect`: values by name, edit, lock, restore and search.
+It passed on Linux with DX12 ELEX II, ELEX and Risen 3 (Proton Experimental)
+and Risen (GE-Proton). Loading a second save was checked in ELEX II. Not tested:
+DX11 ELEX II (only its file) and Windows.
+
+Risen 2 passed as well (Proton Experimental, a new game, 32 bits). It ends at
+once with code 173 unless the Steam client starts it, with or without the
+bridge, so it needs `--wrap %command%`; `Genome::connect` says so. It also ends
+like that with a copied game folder or prefix. A test must use the real ones,
+and can bind a copy over `drive_c/users` to protect settings and saves.
+
+Risen starts only in its own folder, and stays black under Proton without the
+real `d3dx9_39.dll`, since Wine has no effect compiler.
 
 ## Generic / Memory Trainer and WOLF RPG Editor
 

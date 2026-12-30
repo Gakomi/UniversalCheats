@@ -405,6 +405,7 @@ impl Trainer {
                 EngineKind::WolfRpg
                 | EngineKind::GenericMemory
                 | EngineKind::Unreal3
+                | EngineKind::Genome { bridge: false }
                 | EngineKind::Cocos => self.wolf.tabs(ui, quick),
                 _ => {
                     let world = self.state.lock().unwrap().unity.world.is_some();
@@ -416,7 +417,10 @@ impl Trainer {
         let session = self.session.as_ref();
         if matches!(
             engine,
-            EngineKind::Unity(_) | EngineKind::Unreal | EngineKind::Godot { .. }
+            EngineKind::Unity(_)
+                | EngineKind::Unreal
+                | EngineKind::Godot { .. }
+                | EngineKind::Genome { bridge: true }
         ) {
             self.unity.request(session, engine, self.quick.open);
         }
@@ -432,7 +436,7 @@ impl Trainer {
         let bar = &mut self.search;
         // Only a game that was started from here lets us read its memory.
         let here = game.executable.is_some();
-        let has_ram = engine == EngineKind::Unreal && session.is_some() && here;
+        let has_ram = engine.memory_beside() && session.is_some() && here;
         if has_ram && self.ram.on && self.unity.searching() {
             return self.ram.show(ui, game, bar, quick, translator, message);
         }
@@ -446,6 +450,7 @@ impl Trainer {
             EngineKind::WolfRpg
             | EngineKind::GenericMemory
             | EngineKind::Unreal3
+            | EngineKind::Genome { bridge: false }
             | EngineKind::Cocos => {
                 self.wolf
                     .show(ui, bar, quick, session, state, translator, message, |_| ())

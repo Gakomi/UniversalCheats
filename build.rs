@@ -36,6 +36,21 @@ fn main() {
         }
         std::fs::write(out.join(format!("{name}.dll")), bytes).unwrap();
     }
+    // The bridge for the Genome Engine, built from bridges_src/genome. Linux
+    // needs it as well, since the games run through Proton.
+    for (arch, name) in [("x86_64", "genome64"), ("i686", "genome32")] {
+        let mut genome = Vec::new();
+        for abi in ["msvc", "gnullvm", "gnu"] {
+            let path =
+                format!("target/genome/{arch}-pc-windows-{abi}/release/universalcheats_genome.dll");
+            println!("cargo:rerun-if-changed={path}");
+            if let Ok(found) = std::fs::read(path) {
+                genome = found;
+                break;
+            }
+        }
+        std::fs::write(out.join(format!("{name}.dll")), genome).unwrap();
+    }
     for (name, source) in [
         ("mono", "mono/UniversalCheatsUnityBridge"),
         ("il2cpp", "il2cpp/UniversalCheatsUnityBridge"),

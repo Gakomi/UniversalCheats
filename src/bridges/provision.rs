@@ -22,6 +22,7 @@ use std::{
 const UNITY_MANIFEST: &str = ".universalcheats-unity-manifest.json";
 const UNREAL_MANIFEST: &str = ".universalcheats-unreal-manifest.json";
 const GODOT_MANIFEST: &str = ".universalcheats-godot-manifest.json";
+const GENOME_MANIFEST: &str = ".universalcheats-genome-manifest.json";
 /// Added to the name of a game file while ours takes its place.
 const BACKUP: &str = ".universalcheats-backup";
 #[cfg(unix)]
@@ -348,6 +349,7 @@ fn manifest_path(game: &Game) -> PathBuf {
     game.root.join(match game.engine {
         EngineKind::Unreal => UNREAL_MANIFEST,
         EngineKind::Godot { .. } => GODOT_MANIFEST,
+        EngineKind::Genome { .. } => GENOME_MANIFEST,
         _ => UNITY_MANIFEST,
     })
 }
@@ -355,7 +357,10 @@ fn manifest_path(game: &Game) -> PathBuf {
 pub(super) fn pending(game: &Game) -> bool {
     matches!(
         game.engine,
-        EngineKind::Unity(_) | EngineKind::Unreal | EngineKind::Godot { .. }
+        EngineKind::Unity(_)
+            | EngineKind::Unreal
+            | EngineKind::Godot { .. }
+            | EngineKind::Genome { .. }
     ) && manifest_path(game).is_file()
 }
 

@@ -29,6 +29,10 @@ pub enum EngineKind {
     Unreal,
     /// Unreal Engine 3. There is no adapter for it, so its memory is searched.
     Unreal3,
+    /// 64-bit games have a bridge. The memory of the others is searched.
+    Genome {
+        bridge: bool,
+    },
     /// `major` comes from the game's resource pack.
     Godot {
         major: u32,
@@ -61,6 +65,7 @@ impl EngineKind {
             Self::Unity(UnityBackend::Unknown) => "Unity (unknown backend)",
             Self::Unreal => "Unreal 4/5",
             Self::Unreal3 => "Unreal Engine 3",
+            Self::Genome { .. } => "Genome Engine",
             Self::Godot {
                 major: 3,
                 csharp: false,
@@ -90,6 +95,7 @@ impl EngineKind {
             Self::Unity(_) => "Unity",
             Self::Unreal => "Unreal",
             Self::Unreal3 => "Unreal Engine 3",
+            Self::Genome { .. } => "Genome",
             Self::Godot { .. } => "Godot",
             Self::WolfRpg => "WOLF RPG",
             Self::GenericMemory => "Generic Memory",
@@ -101,7 +107,15 @@ impl EngineKind {
     /// No script access at all: values are found in the process memory, and a
     /// running game can be attached to.
     pub fn memory_only(self) -> bool {
-        matches!(self, Self::GenericMemory | Self::Unreal3)
+        matches!(
+            self,
+            Self::GenericMemory | Self::Unreal3 | Self::Genome { bridge: false }
+        )
+    }
+
+    /// The memory can be searched too, in a session beside the bridge.
+    pub fn memory_beside(self) -> bool {
+        matches!(self, Self::Unreal | Self::Genome { bridge: true })
     }
 
     pub fn rpg_version(self) -> Option<Engine> {
@@ -119,6 +133,7 @@ pub enum Scripts {
     Godot,
     Unreal,
     Unity,
+    Genome,
     RenPy(PathBuf),
     Unavailable,
     Rgss(PathBuf),
@@ -477,6 +492,66 @@ fn suffix(path: &Path, ending: &str) -> bool {
         .is_some_and(|s| s.to_string_lossy().to_ascii_lowercase().ends_with(ending))
 }
 
+/// Whether a Windows program is for 64-bit or 32-bit processors.
+pub(crate) fn windows_bits(exe: &Path) -> Option<u32> {
+    let mut head = Vec::new();
+    let file = fs::File::open(exe).ok()?;
+    file.take(4096).read_to_end(&mut head).ok()?;
+    let word = |at: usize| Some(u32::from_le_bytes(*head.get(at..)?.first_chunk()?) as usize);
+    let pe = word(0x3c)?;
+    if !head.starts_with(b"MZ") || word(pe)? != 0x4550 {
+        return None;
+    }
+    match word(pe + 4)? & 0xffff {
+        0x8664 => Some(64),
+        0x14c => Some(32),
+        _ => None,
+    }
+}
+
+/// Whether the bridge knows this kind of the engine. Of the 32-bit games only
+/// Risen 2 describes its classes like the later ones do; the first Risen before
+/// its update and Gothic 3 do not.
+fn genome_bridge(exe: &Path) -> bool {
+    const CLASS: &[u8] = b".?AVbCRuntimeProperty@@";
+    match windows_bits(exe) {
+        Some(64) => true,
+        Some(32) => fs::read(exe).is_ok_and(|b| b.windows(CLASS.len()).any(|w| w == CLASS)),
+        _ => false,
+    }
+}
+
+// The system directory also contains utility programs such as curl.exe.
+fn genome(root: &Path) -> Option<PathBuf> {
+    // Risen calls it "bin".
+    let system = ["system", "bin"]
+        .map(|name| resolve(root, name))
+        .into_iter()
+        .find(|p| p.is_dir())?;
+    let exe = [
+        "ELEX2.exe",
+        "ELEX.exe",
+        "Risen3.exe",
+        "Risen2.exe",
+        "Risen.exe",
+        "Gothic3.exe",
+    ]
+    .into_iter()
+    .map(|name| resolve(&system, name))
+    .find(|p| p.is_file())?;
+    let packed = resolve(root, "data/packed");
+    let modern = resolve(root, "data/ini/ConfigDefault.xml").is_file()
+        && (resolve(root, "data/ini/mount_packed.xml").is_file()
+            && entries(&packed).any(|p| suffix(&p, ".pak") && p.is_file())
+            // Risen 2
+            || resolve(root, "data/ini/mountlist_packed.ini").is_file());
+    let classic = resolve(&system, "Engine.dll").is_file()
+        && resolve(&system, "Game.dll").is_file()
+        && (resolve(root, "ini/ge3.ini").is_file()
+            || resolve(root, "data/ini/ConfigDefault.xml").is_file());
+    (modern || classic).then_some(exe)
+}
+
 fn identify_other(root: &Path) -> Option<EngineKind> {
     if resolve(root, "renpy").is_dir()
         && entries(&resolve(root, "game"))
@@ -792,6 +867,16 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
     {
         root.pop();
     }
+    // Keep an explicitly selected DX11 build in its own game directory.
+    if root
+        .file_name()
+        .is_some_and(|s| s.eq_ignore_ascii_case("system") || s.eq_ignore_ascii_case("bin"))
+        && let Some(parent) = root.parent()
+        && let Some(exe) = genome(parent)
+        && executable.as_ref().is_none_or(|selected| *selected == exe)
+    {
+        root = parent.to_owned();
+    }
     // Unreal shipping builds usually live in Project/Binaries/Win64.
     if executable
         .as_ref()
@@ -827,7 +912,13 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
         let engine = match identify_other(&root) {
             Some(engine) => engine,
             None => {
-                if let Some((engine, exe)) = godot(&root, executable.as_ref()) {
+                if let Some(exe) =
+                    genome(&root).filter(|exe| executable.as_ref().is_none_or(|p| p == exe))
+                {
+                    let bridge = !cfg!(target_os = "android") && genome_bridge(&exe);
+                    executable = Some(exe);
+                    EngineKind::Genome { bridge }
+                } else if let Some((engine, exe)) = godot(&root, executable.as_ref()) {
                     executable = executable.or(exe);
                     engine
                 } else {
@@ -872,6 +963,8 @@ pub fn detect(selected: &Path) -> Result<Game, String> {
                 executable = shipping(&root);
             }
             Scripts::Unreal
+        } else if matches!(engine, EngineKind::Genome { .. }) {
+            Scripts::Genome
         } else {
             Scripts::Unavailable
         };
@@ -1124,6 +1217,97 @@ mod tests {
                 assert!(!game.has_anticheat);
             }
         }
+    }
+
+    fn program(machine: u16) -> Vec<u8> {
+        let mut bytes = b"MZ".to_vec();
+        bytes.resize(0x3c, 0);
+        bytes.extend(0x40u32.to_le_bytes());
+        bytes.extend(b"PE\0\0");
+        bytes.extend(machine.to_le_bytes());
+        bytes.extend([0; 32]);
+        bytes
+    }
+
+    #[test]
+    fn risen_keeps_its_program_in_bin() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in [
+            "bin/Engine.dll",
+            "bin/Game.dll",
+            "data/ini/ConfigDefault.xml",
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let exe = root.join("bin/Risen.exe");
+        fs::write(&exe, program(0x8664)).unwrap();
+        for path in [&root, &exe] {
+            let game = detect(path).unwrap();
+            assert_eq!(game.engine, EngineKind::Genome { bridge: true });
+            assert_eq!((&game.root, game.executable.as_ref()), (&root, Some(&exe)));
+        }
+
+        // A 32-bit one must also describe its classes in the known way.
+        let mut old = program(0x14c);
+        fs::write(&exe, &old).unwrap();
+        let bridge = |exe| detect(exe).unwrap().engine;
+        assert_eq!(bridge(&exe), EngineKind::Genome { bridge: false });
+        old.extend(b".?AVbCRuntimeProperty@@\0");
+        fs::write(&exe, &old).unwrap();
+        assert_eq!(bridge(&exe), EngineKind::Genome { bridge: true });
+        assert_eq!(windows_bits(&exe), Some(32));
+    }
+
+    #[test]
+    fn genome_chooses_the_game_and_preserves_dx11() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        for root in [base.clone(), base.join("ELEX2DX11"), base.join("ELEX")] {
+            let exe = root.join(if root.ends_with("ELEX") {
+                "System/ELEX.exe"
+            } else {
+                "System/ELEX2.exe"
+            });
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            // The engine is the same, but this program does not describe
+            // its classes in the way the bridge knows.
+            let machine = if root.ends_with("ELEX") {
+                0x14cu16
+            } else {
+                0x8664
+            };
+            fs::write(&exe, program(machine)).unwrap();
+            assert!(!matches!(
+                detect(&exe).unwrap().engine,
+                EngineKind::Genome { .. }
+            ));
+            for name in [
+                "System/curl.exe",
+                "Data/ini/configdefault.xml",
+                "Data/ini/Mount_Packed.xml",
+                "Data/Packed/c_0_na.pak",
+            ] {
+                let path = root.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "").unwrap();
+            }
+            for path in [&root, &exe, exe.parent().unwrap()] {
+                let g = detect(path).unwrap();
+                let bridge = exe.ends_with("ELEX2.exe");
+                assert_eq!(g.engine, EngineKind::Genome { bridge });
+                assert_eq!(g.root, root);
+                assert_eq!(g.executable.as_ref(), Some(&exe));
+                assert_eq!(g.engine.memory_only(), !bridge);
+                assert_eq!(g.scripts == Scripts::Genome, bridge);
+            }
+        }
+        assert_eq!(
+            detect(&base).unwrap().executable,
+            Some(base.join("System/ELEX2.exe"))
+        );
     }
 
     #[test]

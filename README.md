@@ -125,6 +125,7 @@ Desktop updates replace the running copy in its current directory and relaunch i
 | Unreal Engine 4/5 | Experimental Win64 shipping builds; UE4SS is installed temporarily if missing. Android games get a native bridge, on the phone or [from a computer](#unreal-games-on-a-phone-from-a-computer) |
 | Godot (3.x / 4.x) | GDScript and C# games on desktop; no loader needed |
 | WOLF RPG Editor | Value search, edit and lock in the running game on desktop, packed or unpacked; no files are added |
+| Genome Engine | Risen 1 to 3, ELEX and ELEX II (experimental): your character's values by name, with search, edit and lock. Gothic 3: memory search |
 | Generic / Memory Trainer | Unknown or custom offline Windows games and native Linux ELF games on desktop |
 | Cocos2d-x | Android only, experimental: value search, edit, lock and speed in games made with Cocos2d-x or Cocos Creator. Chrono Trigger 2.1.5 shows its values by name. See [Native Android Apps](#native-android-apps) |
 
@@ -279,6 +280,25 @@ Some games draw a number again only when they change it themselves, so the scree
 **Launch & Connect** adds `universal_cheats_bridge.gd` and an `override.cfg` that loads it, both beside the executable. An existing `override.cfg` is kept as `override.cfg.universalcheats-backup` and put back. If the game saves its own settings to `override.cfg` meanwhile, those are kept without our entry. Everything is removed on **Disconnect** or when the game exits. After a crash, launch again or choose **Restore Clean Backup**. **Launch via Steam for Achievements** works too.
 
 If the trainer stays at **Waiting for game**, the game may have turned off `override.cfg` or use a modified engine. Those games are not supported. On Linux, Windows games need the usual `Z:` drive in their Wine prefix.
+
+## Genome Engine (desktop)
+
+Select the installation folder or the game executable under `system` (`bin` in Risen). For ELEX II the main folder selects DX12; select `ELEX2DX11/system/ELEX2.exe` for DX11.
+
+**Risen 1 to 3, ELEX and ELEX II** get a bridge that runs inside the game. **Launch & Connect** adds a temporary `version.dll` beside the game and removes it when the game closes. If another mod already uses that file, the launch stops and leaves it alone. On Linux, start the game here or put `--wrap %command%` in its Steam launch options.
+
+- **Character** lists skills, perks, experience and points to spend, such as learning points or Glory. **All Player Values** adds movement, combat, party and other parts of the character. Load a save first.
+- Values are changed with the engine's own functions, which may limit them. Equipment bonuses are separate, and the game recalculates some values only when you change equipment or load a save.
+- **Search by Value** can switch to **Process RAM** for everything the bridge does not list.
+- The bridge cannot change the game speed or attach to a game that is already running.
+
+The bridge finds the engine's functions by their code, not by fixed addresses. After a game update that changes them it reports an unknown version and changes nothing.
+
+Tested on Linux through Proton: Risen (2023 update), Risen 2, Risen 3, ELEX and ELEX II (DX12).
+
+- **Risen 2 from Steam** closes at once unless Steam starts it, so **Launch & Connect** does not work on Linux. Use **Copy Steam launch option**, paste it into the game's **Properties → Launch Options** and press Play in Steam.
+- **Risen shows only a black screen on Linux** if Microsoft's `d3dx9_39.dll` is missing from its Wine prefix. `protontricks 40300 d3dx9_39` installs it.
+- **Gothic 3** and the first version of Risen from 2009 are detected, but only their memory can be searched.
 
 ## Generic / Memory Trainer (desktop)
 
