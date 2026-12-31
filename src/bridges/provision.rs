@@ -3,9 +3,11 @@
 //! A manifest in the game root lists every file before the first one is
 //! written, so an interrupted session can always be cleaned up later.
 use super::godot::{OVERRIDE, without_autoload};
-use crate::detector::{EngineKind, Game, UnityBackend};
+use crate::{
+    detector::{EngineKind, Game, UnityBackend},
+    files::{self, hash},
+};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs,
@@ -48,89 +50,33 @@ const REPLACED: &[&str] = &[OVERRIDE, super::unity::CONFIG];
 
 static CLEANUP: Mutex<()> = Mutex::new(());
 
-/// An official release archive, pinned by version and SHA-256.
+/// An unchanged release archive of a loader. Desktop builds contain it.
 #[derive(Debug, PartialEq)]
 pub struct Runtime {
     label: &'static str,
     file: &'static str,
-    url: &'static str,
-    sha256: &'static str,
     bytes: u64,
 }
 
-macro_rules! bepinex5 {
-    ($target:literal, $bytes:literal, $sha:literal) => {
-        Runtime {
-            label: "BepInEx (Mono)",
-            file: concat!("BepInEx_", $target, "_5.4.23.6.zip"),
-            url: concat!(
-                "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.6/BepInEx_",
-                $target,
-                "_5.4.23.6.zip"
-            ),
-            sha256: $sha,
-            bytes: $bytes,
-        }
-    };
-}
-macro_rules! bepinex6 {
-    ($target:literal, $bytes:literal, $sha:literal) => {
-        Runtime {
-            label: "BepInEx (IL2CPP)",
-            file: concat!("BepInEx-Unity.IL2CPP-", $target, "-6.0.0-be.794.zip"),
-            url: concat!(
-                "https://builds.bepinex.dev/projects/bepinex_be/794/BepInEx-Unity.IL2CPP-",
-                $target,
-                "-6.0.0-be.794%2B54792c7.zip"
-            ),
-            sha256: $sha,
-            bytes: $bytes,
-        }
+/// The archives by name. Empty where the app was built without them.
+const EMBEDDED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/loaders.rs"));
+
+macro_rules! runtimes {
+    ($($name:ident: $label:literal, $file:literal, $bytes:literal;)*) => {
+        $(static $name: Runtime = Runtime { label: $label, file: $file, bytes: $bytes };)*
     };
 }
 
-static MONO_WIN64: Runtime = bepinex5!(
-    "win_x64",
-    642076,
-    "6c57a714a892efb4e9e1fef63d608a3391f30ec984031c465404e4ee381a0755"
-);
-static MONO_WIN32: Runtime = bepinex5!(
-    "win_x86",
-    641457,
-    "a4024dafaca5d3784097e34b3c2921415030c0b461e52f30053ed8914be9622d"
-);
-static MONO_LINUX64: Runtime = bepinex5!(
-    "linux_x64",
-    646739,
-    "f8ac87a97fb1ef85451c04ace1fddb7dd7eb0b079c179b989d6bc462c98bd365"
-);
-static MONO_LINUX32: Runtime = bepinex5!(
-    "linux_x86",
-    646721,
-    "eb13b4e9d5422542e586f91f63cbd6cde3a223d5a581b3dec2c40efc4153dfe7"
-);
-static IL2CPP_WIN64: Runtime = bepinex6!(
-    "win-x64",
-    40460870,
-    "0db23e255f957d8c8e1eb5fa4c3a02487b14b9440eb2864abf30e9ec76ca1f60"
-);
-static IL2CPP_WIN32: Runtime = bepinex6!(
-    "win-x86",
-    37564750,
-    "926a28ee84976c8c26a45a3dbc706f5ae8abdd019dd0ed6bd3f1beafc1e6bfdc"
-);
-static IL2CPP_LINUX64: Runtime = bepinex6!(
-    "linux-x64",
-    39257723,
-    "c6ad2a5e26135a683cb80d277ff0e0087784add040c86f27779031211dcb7f7a"
-);
-static UE4SS: Runtime = Runtime {
-    label: "UE4SS",
-    file: "ue4ss/UE4SS_v4.0.0.zip",
-    url: "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/v4.0.0/UE4SS_v4.0.0.zip",
-    sha256: "251ad0d1381a241750e036f5918cbf2b5d7ec58ebc608cb2dd09d459d0c81e45",
-    bytes: 8758673,
-};
+runtimes! {
+    MONO_WIN64: "BepInEx (Mono)", "BepInEx_win_x64_5.4.23.6.zip", 642076;
+    MONO_WIN32: "BepInEx (Mono)", "BepInEx_win_x86_5.4.23.6.zip", 641457;
+    MONO_LINUX64: "BepInEx (Mono)", "BepInEx_linux_x64_5.4.23.6.zip", 646739;
+    MONO_LINUX32: "BepInEx (Mono)", "BepInEx_linux_x86_5.4.23.6.zip", 646721;
+    IL2CPP_WIN64: "BepInEx (IL2CPP)", "BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.794.zip", 40460870;
+    IL2CPP_WIN32: "BepInEx (IL2CPP)", "BepInEx-Unity.IL2CPP-win-x86-6.0.0-be.794.zip", 37564750;
+    IL2CPP_LINUX64: "BepInEx (IL2CPP)", "BepInEx-Unity.IL2CPP-linux-x64-6.0.0-be.794.zip", 39257723;
+    UE4SS: "UE4SS", "UE4SS_v4.0.0.zip", 8758673;
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Binary {
@@ -204,8 +150,8 @@ impl Runtime {
     }
 
     pub fn notice(&self) -> String {
-        let source = if self.cached().is_some() {
-            "already downloaded".into()
+        let source = if self.ready() {
+            "no download needed".into()
         } else {
             format!("{:.1} MB download, once", self.bytes as f64 / 1e6)
         };
@@ -220,69 +166,51 @@ impl Runtime {
         self.label.contains("IL2CPP")
     }
 
+    fn embedded(&self) -> Option<&'static [u8]> {
+        let mut archives = EMBEDDED.iter().filter(|(_, bytes)| !bytes.is_empty());
+        archives.find(|(name, _)| *name == self.file).map(|a| a.1)
+    }
+
     fn path(&self) -> io::Result<PathBuf> {
         Ok(runtimes()?.join(self.file))
     }
 
-    pub fn cached(&self) -> Option<PathBuf> {
+    fn cached(&self) -> Option<PathBuf> {
         let path = self.path().ok()?;
         (path.metadata().ok()?.len() == self.bytes).then_some(path)
     }
 
-    fn verify(&self, bytes: &[u8]) -> io::Result<()> {
-        if hash(bytes) != self.sha256 {
-            return Err(io::Error::other(format!(
-                "{} did not match its expected checksum.",
-                self.file
-            )));
-        }
-        Ok(())
+    /// Whether it can be installed without a download.
+    pub fn ready(&self) -> bool {
+        self.embedded().is_some() || self.cached().is_some()
     }
 
     /// The verified archive, downloaded first if needed.
     pub(super) fn archive(&self) -> io::Result<Vec<u8>> {
-        if let Some(path) = self.cached() {
-            let bytes = fs::read(path)?;
-            if self.verify(&bytes).is_ok() {
-                return Ok(bytes);
-            }
+        let own = self.embedded().map(<[u8]>::to_vec);
+        let own = own.or_else(|| fs::read(self.cached()?).ok());
+        if let Some(bytes) = own
+            && files::genuine(self.file, &bytes)
+        {
+            return Ok(bytes);
         }
         self.fetch(&AtomicU64::new(0))
     }
 
     fn fetch(&self, progress: &AtomicU64) -> io::Result<Vec<u8>> {
-        eprintln!("Downloading {}", self.url);
-        let bytes = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                let mut response = reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(20))
-                    .read_timeout(Duration::from_secs(30))
-                    .build()?
-                    .get(self.url)
-                    .send()
-                    .await?
-                    .error_for_status()?;
-                let mut bytes = Vec::with_capacity(self.bytes as usize);
-                while let Some(chunk) = response.chunk().await? {
-                    bytes.extend_from_slice(&chunk);
-                    progress.store(bytes.len() as u64, Ordering::Relaxed);
-                    if bytes.len() as u64 > self.bytes {
-                        break;
-                    }
-                }
-                Ok::<_, reqwest::Error>(bytes)
-            })
-            .map_err(|e| io::Error::other(format!("Could not download {}: {e}", self.label)))?;
-        self.verify(&bytes)?;
         let path = self.path()?;
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        io::Write::write_all(&mut file, &bytes)?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(files::download(self.file, file.as_file_mut(), |done, _| {
+                progress.store(done, Ordering::Relaxed);
+            }))
+            .map_err(|e| io::Error::other(format!("Could not download {}: {e}", self.label)))?;
         file.persist(&path)?;
-        Ok(bytes)
+        fs::read(path)
     }
 }
 
@@ -320,13 +248,6 @@ impl Download {
                 .unwrap_or_else(|_| Err(io::Error::other("Download stopped unexpectedly.")))
         })
     }
-}
-
-fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -949,9 +870,9 @@ mod tests {
         }
     }
 
+    /// Builds without the archives download them.
     #[test]
-    #[ignore = "downloads every official archive into the user's runtime cache"]
-    fn official_archives_match_their_checksums() {
+    fn loaders_are_part_of_the_app() {
         for runtime in [
             &MONO_WIN64,
             &MONO_WIN32,
@@ -962,10 +883,20 @@ mod tests {
             &IL2CPP_LINUX64,
             &UE4SS,
         ] {
-            let bytes = runtime.archive().unwrap();
+            let Some(bytes) = runtime.embedded() else {
+                continue;
+            };
             assert_eq!(bytes.len() as u64, runtime.bytes);
-            assert!(runtime.cached().is_some());
-            assert!(!unpack(&bytes, "", |_| true).unwrap().is_empty());
+            assert!(files::genuine(runtime.file, bytes) && runtime.ready());
+            assert!(!unpack(bytes, "", |_| true).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    #[ignore = "downloads a loader from our release into the user's cache"]
+    fn a_missing_loader_is_downloaded() {
+        let bytes = UE4SS.fetch(&AtomicU64::new(0)).unwrap();
+        assert_eq!(bytes.len() as u64, UE4SS.bytes);
+        assert!(UE4SS.cached().is_some());
     }
 }

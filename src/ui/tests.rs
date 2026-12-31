@@ -197,6 +197,27 @@ fn genome_tabs() {
     assert!(!has("Speed & TimeScale") && !has("PlayerPrefs"));
 }
 
+/// The licenses open from the settings and close again.
+#[test]
+fn licenses_can_be_read() {
+    let ctx = egui::Context::default();
+    let mut trainer = demo(GODOT, "Star Voyage", Scripts::Godot);
+    trainer.install_style(&ctx);
+    trainer.show_settings = true;
+    let mut press = |title: &str| {
+        let texts = deck_frame(&ctx, &mut trainer, None);
+        let place = texts.iter().find(|(text, _)| text == title).unwrap().1;
+        deck_frame(&ctx, &mut trainer, Some(place.center()));
+        deck_frame(&ctx, &mut trainer, None)
+    };
+    let shown = |texts: &[(String, egui::Rect)]| {
+        let mut texts = texts.iter().map(|(text, _)| text);
+        texts.any(|text| text.contains("BepInEx 5.4.23.6: MIT"))
+    };
+    assert!(shown(&press("Licenses")));
+    assert!(!shown(&press("Close")));
+}
+
 /// The Sims 4 shows whose value it is.
 #[test]
 fn sims_tabs() {

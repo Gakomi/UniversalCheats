@@ -74,6 +74,11 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
+      # Without this, an outage of a package server would stop the build.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('bridges_src/unity/**/*.csproj') }}
       - name: Build Unity plugins
         run: dotnet build bridges_src/unity -c Release
       - uses: actions/download-artifact@v4
@@ -114,6 +119,11 @@ jobs:
           for arch in x86_64 i686; do
             cargo build --release --locked --manifest-path bridges_src/genome/Cargo.toml --target $arch-pc-windows-gnu --target-dir target/genome
           done
+
+      # build.rs puts them in the app.
+      - name: Get the loaders from our own release
+        shell: bash
+        run: bash files/fetch.sh
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}

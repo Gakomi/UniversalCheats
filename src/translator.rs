@@ -4,7 +4,6 @@ use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::marian;
 use flate2::read::ZlibDecoder;
-use reqwest::Client;
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -120,56 +119,11 @@ impl Lang {
             Self::Ko => "ko-en",
         }
     }
-
-    fn model_files(self) -> [(&'static str, &'static str); 3] {
-        // The original PyTorch files use pre-ZIP serialization unsupported by
-        // Candle. Pin Hugging Face's SFconvertbot conversions in the same repos.
-        match self {
-            Self::Ja => [
-                (
-                    "config.json",
-                    "https://huggingface.co/Helsinki-NLP/opus-mt-ja-en/resolve/main/config.json",
-                ),
-                (
-                    "tokenizer.json",
-                    "https://huggingface.co/Xenova/opus-mt-ja-en/resolve/main/tokenizer.json",
-                ),
-                (
-                    "model.safetensors",
-                    "https://huggingface.co/Helsinki-NLP/opus-mt-ja-en/resolve/7e57f9dd9714983703666445b3f74c5639e0744a/model.safetensors",
-                ),
-            ],
-            Self::Zh => [
-                (
-                    "config.json",
-                    "https://huggingface.co/Helsinki-NLP/opus-mt-zh-en/resolve/main/config.json",
-                ),
-                (
-                    "tokenizer.json",
-                    "https://huggingface.co/Xenova/opus-mt-zh-en/resolve/main/tokenizer.json",
-                ),
-                (
-                    "model.safetensors",
-                    "https://huggingface.co/Helsinki-NLP/opus-mt-zh-en/resolve/badebd2bdd4cdfde141a969df82a0f2c4e3b1dfe/model.safetensors",
-                ),
-            ],
-            Self::Ko => [
-                (
-                    "config.json",
-                    "https://huggingface.co/Helsinki-NLP/opus-mt-ko-en/resolve/main/config.json",
-                ),
-                (
-                    "tokenizer.json",
-                    "https://huggingface.co/Xenova/opus-mt-ko-en/resolve/main/tokenizer.json",
-                ),
-                (
-                    "model.safetensors",
-                    "https://huggingface.co/Helsinki-NLP/opus-mt-ko-en/resolve/b2486aed0b0835a96c667aaff186dc11210d3e63/model.safetensors",
-                ),
-            ],
-        }
-    }
 }
+
+/// As in our release, with the language in front. The weights are Hugging Face's
+/// conversions: Candle cannot read the original PyTorch files.
+const MODEL_FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
 
 /// Deterministic script detection for CJK game labels.
 pub fn detect_lang(text: &str) -> Option<Lang> {
@@ -482,15 +436,13 @@ impl MarianEngine {
 }
 
 async fn ensure_model(
-    client: &Client,
     models_dir: &Path,
     lang: Lang,
     tx: &mpsc::UnboundedSender<Update>,
 ) -> io::Result<PathBuf> {
     let dir = models_dir.join(lang.code());
     fs::create_dir_all(&dir)?;
-    let files = lang.model_files();
-    for (filename, url) in files {
+    for filename in MODEL_FILES {
         let dest = dir.join(filename);
         if dest.is_file() && dest.metadata().is_ok_and(|m| m.len() > 0) {
             continue;
@@ -499,40 +451,31 @@ async fn ensure_model(
             text: format!("Downloading {} model ({filename})…", lang.code()),
             progress: Some(0.0),
         });
-        let mut resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(io::Error::other)?
-            .error_for_status()
-            .map_err(io::Error::other)?;
-        let total = resp.content_length();
         let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        let mut downloaded: u64 = 0;
         let mut last_report = Instant::now();
-        while let Some(chunk) = resp.chunk().await.map_err(io::Error::other)? {
-            tmp.write_all(&chunk)?;
-            downloaded += chunk.len() as u64;
-            if last_report.elapsed() >= Duration::from_millis(120) {
-                let pct = total.map(|t| (downloaded as f32 / t.max(1) as f32).clamp(0.0, 1.0));
-                let mb = downloaded as f32 / (1024. * 1024.);
-                let label = match total {
-                    Some(t) => format!(
-                        "Downloading {} model… {:.0}% ({mb:.1} / {:.1} MB)",
-                        lang.code(),
-                        pct.unwrap_or(0.) * 100.,
-                        t as f32 / (1024. * 1024.)
-                    ),
-                    None => format!("Downloading {} model… {mb:.1} MB", lang.code()),
-                };
-                let _ = tx.send(Update::Status {
-                    text: label,
-                    progress: pct,
-                });
-                last_report = Instant::now();
+        let name = format!("{}.{filename}", lang.code());
+        crate::files::download(&name, tmp.as_file_mut(), |downloaded, total| {
+            if last_report.elapsed() < Duration::from_millis(120) {
+                return;
             }
-        }
-        tmp.as_file().sync_all()?;
+            let pct = total.map(|t| (downloaded as f32 / t.max(1) as f32).clamp(0.0, 1.0));
+            let mb = downloaded as f32 / (1024. * 1024.);
+            let text = match total {
+                Some(t) => format!(
+                    "Downloading {} model… {:.0}% ({mb:.1} / {:.1} MB)",
+                    lang.code(),
+                    pct.unwrap_or(0.) * 100.,
+                    t as f32 / (1024. * 1024.)
+                ),
+                None => format!("Downloading {} model… {mb:.1} MB", lang.code()),
+            };
+            let _ = tx.send(Update::Status {
+                text,
+                progress: pct,
+            });
+            last_report = Instant::now();
+        })
+        .await?;
         tmp.persist(&dest)?;
     }
     Ok(dir)
@@ -564,11 +507,6 @@ async fn worker(
 ) -> io::Result<()> {
     let mut cache = load(cache_file)?;
     let _ = tx.send(Update::Pairs(cache.clone()));
-    let client = Client::builder()
-        .user_agent(concat!("UniversalCheats/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(io::Error::other)?;
     let mut engines: HashMap<Lang, MarianEngine> = HashMap::new();
     let mut queue: VecDeque<(String, Lang)> = VecDeque::new();
     let mut total_queued: usize = 0;
@@ -589,7 +527,7 @@ async fn worker(
                 continue;
             }
             if let std::collections::hash_map::Entry::Vacant(entry) = engines.entry(lang) {
-                match ensure_model(&client, models_dir, lang, tx).await {
+                match ensure_model(models_dir, lang, tx).await {
                     Ok(dir) => {
                         let _ = tx.send(Update::Status {
                             text: format!("Loading {} model…", lang.code()),
@@ -832,6 +770,25 @@ mod tests {
             assert!(load_tokenizer(&path).is_err());
             assert!(!path.exists());
         }
+    }
+
+    #[test]
+    #[ignore = "downloads 300 MB from our release"]
+    fn a_model_is_downloaded_and_translates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _updates) = mpsc::unbounded_channel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let model = runtime
+            .block_on(ensure_model(dir.path(), Lang::Ko, &tx))
+            .unwrap();
+        let text = MarianEngine::load(&model)
+            .unwrap()
+            .translate("안녕하세요 세계");
+        println!("{text:?}");
+        assert!(!text.unwrap().is_empty());
     }
 
     #[test]

@@ -19,11 +19,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/lib/arm64-v8a" "$tmp/java"
 "$bin/llvm-strip" -o "$tmp/lib/arm64-v8a/libuniversal_cheats.so" \
     target/aarch64-linux-android/release/libuniversal_cheats.so
-core="$out/core-1.13.1.aar"
-if [[ ! -f "$core" ]]; then
-    curl -fsSL --retry 3 https://dl.google.com/dl/android/maven2/androidx/core/core/1.13.1/core-1.13.1.aar -o "$tmp/core.aar"
-    mv "$tmp/core.aar" "$core"
-fi
+core=android/libs/core-1.13.1.aar
 echo "2c27de199535675005553066597a4b20fa1eea7c228ab4ef6b32b5fe39ca1f59  $core" | sha256sum -c -
 unzip -p "$core" classes.jar > "$tmp/core.jar"
 javac --release 11 -classpath "$jar:$tmp/core.jar" -d "$tmp/java" android/*.java

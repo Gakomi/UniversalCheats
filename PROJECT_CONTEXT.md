@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.29
+# UniversalCheats · v0.4.30
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -19,6 +19,35 @@ Steam scans omit games that fail detection. Manual selection shows the error.
 `src/bridges/mod.rs` checks the stored flag and rescans before dispatching
 through `Bridge`. Keep this check ahead of any installation, recovery or
 process launch. Both the UI and desktop `--wrap` path use this entry point.
+
+## Files of other projects
+
+The app and its builds must not depend on the servers of others. We keep copies
+and update them ourselves:
+
+- **Run `python3 files/check.py` when work on the project starts.** It lists what
+  has a newer version and changes nothing. What cannot be reached stays as it is.
+  Do not take a new version without a test in a game of that engine.
+- The release `files-1` has the loaders and translation models, `files/SHA256SUMS`
+  their checksums, and `src/files.rs` the address. It is a pre-release, or the
+  updater would take it for a new version. Old apps still use it: never change
+  or delete its files. New versions go into `files-2`, with all other files, and
+  `RELEASE`, the checksums and the table of `provision.rs` change together.
+- `files/licenses.py` writes `files/LICENSES.txt`, which the app shows and the file
+  release contains. Run it after any change of a loader, model or Rust library,
+  and correct its table first. The parts under the LGPL (BepInEx 6, Doorstop,
+  Il2CppInterop) need the source of that very version in the same release.
+  Never publish the packages of the Unity engine: its terms do not allow it.
+- `files/fetch.sh` puts the loaders into `target/files` and `build.rs` into the
+  desktop app. Run it before a local release build. An app without them, such as
+  the one for Android, downloads them from `files-1`.
+- The models have about 300 MB per language, so they are always downloaded.
+- The updater refuses a program of more than 256 MB.
+- In the repository: Cpp2IL (`bridges_src/unity/cpp2il`) and `androidx.core`
+  (`android/libs`). GitHub caches the NuGet packages of the Unity plugins, but
+  drops the cache after a week without a build.
+- Still from others: `unity-libs`, which BepInEx itself downloads for the Unity
+  version of a game, and GameNative, Winlator and Proton on Android, on request.
 
 ## Interface
 
@@ -836,7 +865,7 @@ real `d3dx9_39.dll`, since Wine has no effect compiler.
 - `fonts.rs` loads system fonts and bundled GNU Unifont. `translator.rs`
   retains the embedded glossary, Marian tokenizer v1.0 to v2.0 conversion,
   normalizer repairs, local model inference and translation cache. Each
-  language model needs an initial download.
+  language model needs an initial download from our release.
 - Android ARM64 (Android 11+) uses shared storage for writable game files.
 - The Android picker has two tabs. `src/ui/native.rs` is **Native Android
   Apps** (default) and `android_ui.rs` is **Windows Games (Wine / Proton)**.

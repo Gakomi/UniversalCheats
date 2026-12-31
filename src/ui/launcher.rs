@@ -832,7 +832,7 @@ impl Trainer {
         }
         #[cfg(not(target_os = "android"))]
         match bridges::runtime_plan(game) {
-            Ok(Some(runtime)) if runtime.cached().is_none() => {
+            Ok(Some(runtime)) if !runtime.ready() => {
                 self.message.clear();
                 self.download = Some(bridges::Download::start(runtime));
                 return;

@@ -19,6 +19,7 @@ mod android_ui;
 mod bridges;
 mod config;
 mod detector;
+mod files;
 mod fonts;
 #[cfg(not(target_os = "android"))]
 mod gamepad;

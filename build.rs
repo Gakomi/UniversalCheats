@@ -51,6 +51,26 @@ fn main() {
         }
         std::fs::write(out.join(format!("{name}.dll")), genome).unwrap();
     }
+    // Unchanged archives from files/fetch.sh. A Windows app starts no Linux games.
+    let system = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    println!("cargo:rerun-if-changed=files/SHA256SUMS");
+    println!("cargo:rerun-if-changed=target/files");
+    let sums = std::fs::read_to_string("files/SHA256SUMS").unwrap();
+    let mut loaders = String::from("&[");
+    for name in sums.lines().filter_map(|line| line.split_once("  ")) {
+        let name = name.1;
+        let used = match system.as_str() {
+            "linux" => true,
+            "windows" => !name.contains("linux"),
+            _ => false,
+        };
+        let path = std::path::Path::new("target/files").join(name);
+        if used && name.ends_with(".zip") && path.is_file() {
+            let path = path.canonicalize().unwrap();
+            loaders += &format!("({name:?}, include_bytes!({path:?})),");
+        }
+    }
+    std::fs::write(out.join("loaders.rs"), loaders + "]").unwrap();
     for (name, source) in [
         ("mono", "mono/UniversalCheatsUnityBridge"),
         ("il2cpp", "il2cpp/UniversalCheatsUnityBridge"),

@@ -14,6 +14,7 @@ use std::path::PathBuf;
 mod browse;
 mod bulk;
 mod launcher;
+mod licenses;
 #[cfg(target_os = "android")]
 mod native;
 #[cfg(not(target_os = "android"))]
@@ -726,6 +727,7 @@ impl Trainer {
                 #[cfg(target_os = "android")]
                 bubble::settings_ui(ui, &self.options.settings);
                 self.updater.settings(ui);
+                licenses::show(ui);
                 #[cfg(not(target_os = "android"))]
                 ui.add_enabled_ui(!self.updater.installing, |ui| self.installer.settings(ui));
                 #[cfg(not(target_os = "android"))]

@@ -1,0 +1,4 @@
+# These also run or are read by bash on Windows.
+*.sh text eol=lf
+files/SHA256SUMS text eol=lf
+files/LICENSES.txt text eol=lf

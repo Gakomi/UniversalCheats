@@ -194,9 +194,9 @@ Start with a small increase. High speeds can skip visual details, make input har
 
 Unity and Unreal games need a mod loader: BepInEx or UE4SS. If the game already has one, UniversalCheats uses it and only adds and removes its own plugin or mod. If not, the game panel shows **Will auto-provision temporary BepInEx** or **UE4SS**, and **Launch & Connect** does the rest:
 
-1. Downloads the official release once and checks its SHA-256. Files are kept in `~/.config/UniversalCheats/runtimes/` (`%APPDATA%\UniversalCheats\runtimes\` on Windows).
+1. Takes the loader from the app itself and checks its SHA-256. Desktop versions contain unchanged copies of the official releases, so nothing is downloaded. On Android, it is downloaded once from [our own release](https://github.com/Gakomi/UniversalCheats/releases/tag/files-1).
 
-   | Game | Loader | Download |
+   | Game | Loader | Size |
    | --- | --- | --- |
    | Unity Mono, x64 or x86 | BepInEx 5.4.23.6 | 0.6 MB |
    | Unity IL2CPP, x64 or x86 (native Linux: x64 only) | BepInEx 6.0.0-be.794 | about 40 MB |
@@ -210,7 +210,7 @@ If the trainer or computer stops first, close the game and launch it again, or c
 
 To start the game from its own Steam entry, choose **Copy Steam launch option** and paste it into the game's **Properties → Launch Options**. It reads `"/absolute/path/to/universal_cheats" --wrap %command%`. The loader and DLL override are then set up as above. For Heroic, use its [wrapper](#step-2-select-a-game). **Launch via Steam for Achievements** is not available for Unity and Unreal because the Steam client cannot pass on the private session token.
 
-The first IL2CPP launch can take several minutes and needs internet access while BepInEx generates its wrappers. They are kept in `~/.config/UniversalCheats/runtimes/interop-cache/` (often over 100 MB per game) and reused until the game is updated. You can delete that folder at any time. UE4SS needs the Microsoft Visual C++ runtime, which most Unreal games already install.
+The first IL2CPP launch can take several minutes and needs internet access while BepInEx generates its wrappers: BepInEx itself gets a small file for the game's Unity version. They are kept in `~/.config/UniversalCheats/runtimes/interop-cache/` (often over 100 MB per game) and reused until the game is updated. You can delete that folder at any time. UE4SS needs the Microsoft Visual C++ runtime, which most Unreal games already install.
 
 ### Steam games started directly
 
@@ -684,7 +684,7 @@ On disconnect or game exit the trainer removes `game/00_universal_cheats_bridge.
   - Automatic system/bundled CJK font rendering (GNU Unifont fallback).
   - Self-contained two-layer offline English translation engine with zero external APIs or rate limits:
     1. **Built-in compressed RPG glossary** (Japanese, Simplified/Traditional Chinese, and Korean) embedded directly inside the binary for instant offline translation of common items, weapons, armor, stats, elements, statuses, and switches.
-    2. **Pure-Rust MarianMT (`candle`) neural translation** (`opus-mt-ja-en`, `opus-mt-zh-en`, `opus-mt-ko-en`) that auto-detects the game script, downloads the model once on first use into `~/.config/UniversalCheats/models/` (`%APPDATA%\UniversalCheats\models\` on Windows), and runs 100% locally in-process.
+    2. **Pure-Rust MarianMT (`candle`) neural translation** (`opus-mt-ja-en`, `opus-mt-zh-en`, `opus-mt-ko-en`) that auto-detects the game script, downloads the model once on first use from [our own release](https://github.com/Gakomi/UniversalCheats/releases/tag/files-1) into `~/.config/UniversalCheats/models/` (`%APPDATA%\UniversalCheats\models\` on Windows), and runs 100% locally in-process.
   - **First use:** When you enable **Translate to English** for the first time, allow a few seconds to a few minutes for UniversalCheats to download the MarianMT model and translate the game's database entries locally. You need an internet connection for the initial download of each language model. After that, translation works offline.
   - UniversalCheats saves translated labels in `translation_cache.json` for faster loading next time and displays them as `English Translation (Original)`.
 
@@ -975,6 +975,10 @@ For trackpad navigation, choose a Steam Input layout with gamepad controls, set 
 | X | Open / close on-screen keyboard |
 | L2 / R2 | Arrow Down / Arrow Up |
 | L1 / R1 | Scroll list |
+
+## Licenses of other projects
+
+UniversalCheats contains loaders, libraries and a font by others, and downloads their translation models. [`files/LICENSES.txt`](files/LICENSES.txt) lists all of them with their licenses. The app shows it under **Licenses** in its settings. The source of the parts under the LGPL is beside our copies in [`files-1`](https://github.com/Gakomi/UniversalCheats/releases/tag/files-1).
 
 ## Building and Testing
 
