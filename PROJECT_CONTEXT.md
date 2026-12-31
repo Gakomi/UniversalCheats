@@ -304,8 +304,15 @@ the memory search.
   existing loader only our plugin and, for IL2CPP, our patcher come and go.
 - For standard IL2CPP metadata v109–112 only, temporary be.794 installs
   use the SHA-256-checked Cpp2IL pair staged by the Unity project (build
-  1788). The stock reader stops at v108. Keep both versions and hashes in
-  sync when upgrading. Existing loaders and cached archives stay unchanged.
+  1788). The stock reader stops at v108. Existing loaders and cached archives
+  stay unchanged.
+- The pair is in `bridges_src/unity/cpp2il`, since `nuget.samboy.dev` is not
+  always up. No build asks for a newer one. To update it by hand, download the
+  packages `Samboy063.LibCpp2IL` and `Samboy063.Cpp2IL.Core` in the same
+  version from there, take `lib/net6.0/LibCpp2IL.dll` and
+  `lib/netstandard2.0/Cpp2IL.Core.dll`, and change the two hashes in the
+  `.csproj` and the build and commit in `Cpp2IL-LICENSE.txt`. Then test an
+  IL2CPP game with metadata v109 or later.
   After 15 seconds without a connection the status bar reports startup
   errors from the current `BepInEx/LogOutput.log`.
 - `BepInEx/config/BepInEx.cfg` turns off the console, a second window which
