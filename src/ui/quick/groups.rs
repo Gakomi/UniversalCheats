@@ -40,8 +40,16 @@ pub(super) struct Look {
     pub lifted: bool,
 }
 
-/// What was chosen in a header or in the menu of a row. Nothing here changes a
-/// value of the game, except that `Delete` removes entries.
+/// What can be done with the locks of a group.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Locks {
+    /// Something inside can still be locked.
+    lock: bool,
+    /// Something inside can be released.
+    unlock: bool,
+}
+
+/// What was chosen in a header or in the menu of a row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Order {
     Fold(u32),
@@ -54,6 +62,8 @@ pub(super) enum Order {
     Out(Node),
     /// Past the next one in the same group. `true` is up.
     Step(Node, bool),
+    /// Locks everything inside, or releases it with `false`.
+    Hold(u32, bool),
     /// Without what is inside.
     Dissolve(u32),
     /// With everything inside.
@@ -92,7 +102,7 @@ fn values(count: usize) -> String {
 }
 
 /// Everything that can be done with a row, apart from its value.
-fn menu(ui: &mut Ui, list: &QuickList, node: Node) -> Option<Order> {
+fn menu(ui: &mut Ui, list: &QuickList, node: Node, locks: Locks) -> Option<Order> {
     let mut chosen = None;
     let mut item = |ui: &mut Ui, title: &str, order: Order, on: bool| {
         if ui.add_enabled(on, egui::Button::new(title)).clicked() {
@@ -103,6 +113,14 @@ fn menu(ui: &mut Ui, list: &QuickList, node: Node) -> Option<Order> {
         }
     };
     if let Node::Group(id) = node {
+        item(ui, "🔒 Lock All Inside", Order::Hold(id, true), locks.lock);
+        item(
+            ui,
+            "🔓 Unlock All Inside",
+            Order::Hold(id, false),
+            locks.unlock,
+        );
+        ui.separator();
         item(ui, "Rename", Order::Rename(id), true);
         item(ui, "New Group Inside", Order::Add(id), list.has_room(id));
         ui.separator();
@@ -153,8 +171,8 @@ fn menu(ui: &mut Ui, list: &QuickList, node: Node) -> Option<Order> {
 impl Quick {
     /// Opens the menu of a row with the right mouse button or by holding a finger
     /// on it. The keyboard finds the same menu in the drawer or the header.
-    pub(super) fn context(&self, row: &egui::Response, node: Node) -> Option<Order> {
-        let menu = |ui: &mut Ui| menu(ui, &self.list, node);
+    pub(super) fn context(&self, row: &egui::Response, node: Node, locks: Locks) -> Option<Order> {
+        let menu = |ui: &mut Ui| menu(ui, &self.list, node, locks);
         let shown = Popup::context_menu(row).close_behavior(STAY).show(menu);
         shown?.inner
     }
@@ -168,6 +186,7 @@ impl Quick {
         title: &str,
         width: f32,
         node: Node,
+        locks: Locks,
     ) -> Option<Order> {
         let size = vec2(width, ui.spacing().interact_size.y);
         let (place, _) = ui.allocate_exact_size(size, Sense::empty());
@@ -178,7 +197,7 @@ impl Quick {
         own.set_clip_rect(ui.clip_rect());
         let (button, shown) = MenuButton::from_button(chip(title).truncate())
             .config(MenuConfig::new().close_behavior(STAY))
-            .ui(&mut own, |ui| menu(ui, &self.list, node));
+            .ui(&mut own, |ui| menu(ui, &self.list, node, locks));
         let chosen = shown?.inner?;
         // Whoever uses the keyboard goes on from here.
         if !matches!(chosen, Order::Step(..)) && ui.memory(|m| m.focused().is_some()) {
@@ -187,13 +206,17 @@ impl Quick {
         Some(chosen)
     }
 
-    /// The row of a group. `locked` tells whether an entry is held.
+    /// The row of a group. `locked` tells whether an entry is held, and `free`
+    /// whether it could be. Without a connection nothing can be released.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn header(
         &mut self,
         ui: &mut Ui,
         id: u32,
         look: Look,
+        connected: bool,
         locked: impl Fn(&QuickEntry) -> bool,
+        free: impl Fn(&QuickEntry) -> bool,
     ) -> Option<Order> {
         let node = Node::Group(id);
         let inside = self.list.inside(id);
@@ -202,9 +225,13 @@ impl Quick {
             Node::Group(_) => None,
         });
         let count = entries.clone().count();
-        let locked = entries.filter(|entry| locked(entry)).count();
+        let locked = entries.clone().filter(|entry| locked(entry)).count();
+        let locks = Locks {
+            lock: entries.clone().any(free),
+            unlock: connected && locked > 0,
+        };
         let row = background(ui, node, HEADER - 2.);
-        let mut chosen = self.context(&row, node);
+        let mut chosen = self.context(&row, node, locks);
         let size = vec2(ui.available_width(), HEADER - 2.);
         let card = Rect::from_min_size(ui.cursor().min, size).expand2(vec2(3., 1.));
         let radius = f32::from(theme::RADIUS - 2);
@@ -253,7 +280,7 @@ impl Quick {
             }
             if !look.lifted {
                 let own = Id::new(("quick group menu", id));
-                chosen = self.menu_button(ui, own, "…", 32., node).or(chosen);
+                chosen = self.menu_button(ui, own, "…", 32., node, locks).or(chosen);
             }
             let text = match count {
                 0 if look.stacked => "Empty".into(),
@@ -261,17 +288,32 @@ impl Quick {
                 n => values(n),
             };
             ui.add(egui::Label::new(RichText::new(text).weak()).selectable(false));
-            if locked > 0 {
-                let text = RichText::new(format!("🔒 {locked}")).color(theme::AMBER);
-                ui.add(egui::Label::new(text).selectable(false))
-                    .on_hover_text("Values inside that are locked, also while they are hidden");
+            if count > 0 {
+                let title = match locked {
+                    0 => "🔒".into(),
+                    n => format!("🔒 {n}"),
+                };
+                let hint = match (locks.lock, locks.unlock) {
+                    (true, _) => "Lock all values inside as they are now, also hidden ones",
+                    (_, true) => "Unlock all values inside, also hidden ones",
+                    _ => "No value inside can be locked or unlocked now",
+                };
+                let on = locks.lock || locks.unlock;
+                let button = ui.add_enabled_ui(on, |ui| {
+                    widgets::toggle(ui, locked > 0, &title, theme::AMBER)
+                        .on_hover_text(hint)
+                        .on_disabled_hover_text(hint)
+                });
+                if button.inner.clicked() {
+                    chosen = Some(Order::Hold(id, locks.lock));
+                }
             }
             chosen
         })
         .inner
     }
 
-    /// Does what was chosen, except for `Delete`.
+    /// Does what was chosen, except for `Delete` and `Hold`.
     pub(super) fn obey(&mut self, order: Order) {
         let place = match order {
             Order::Into(node, id) => Some((node, Some(id), None)),
@@ -309,7 +351,7 @@ impl Quick {
                 self.unsaved.mark();
                 None
             }
-            Order::Delete(_) => None,
+            Order::Delete(_) | Order::Hold(..) => None,
         };
         if let Some((node, parent, before)) = place {
             self.place(node, parent, before);

@@ -461,6 +461,7 @@ Groups are headers that you can name, such as "Player Stats" or "Inventory", wit
 | Put a value into a group | Drag it by **⋮⋮** onto the header or between two of its values, or choose **Move to Group** in its menu |
 | Take it out again | Drag it to another place, or choose **Move Out of Group**. Below the last value of a group, move the pointer to the left to leave the group and to the right to stay in it |
 | Hide or show what is inside | Choose the arrow in the header |
+| Lock or unlock everything in a group | Choose **🔒** in its header, or **🔒 Lock All Inside** and **🔓 Unlock All Inside** in its menu |
 | Rename a group | Click its name, or choose **Rename** in its menu |
 | Move a group with everything inside | Drag its header, or use its menu |
 | Put the groups in alphabetical order | Choose **Sort Groups A–Z** beside **New Group**. It appears as soon as there are two groups |
@@ -468,7 +469,8 @@ Groups are headers that you can name, such as "Player Stats" or "Inventory", wit
 
 The menu of a group is behind **…** in its header, or a right click. Everything works with the keyboard and a controller, too: go to the arrow, to **…** or to the **Group** button in the drawer.
 
-- **Hiding values only hides them.** Locks keep holding, hotkeys keep working, and **Keep Pinned Values Visible** still shows them. The header shows how many values are inside and how many of them are locked (**🔒 2**). There is no button that locks or releases a whole group.
+- **Hiding values only hides them.** Locks keep holding, hotkeys keep working, and **Keep Pinned Values Visible** still shows them. The header shows how many values are inside and how many of them are locked (**🔒 2**).
+- **The 🔒 of a group** also reaches hidden values and groups inside of the group. It locks each value as it is now and leaves existing locks alone. Once everything is locked, it unlocks the whole group.
 - A group can be in another group, up to four levels deep. A header with a red frame cannot take what you are dragging.
 - Two groups can have the same name.
 - **Sort Groups A–Z** sorts once, also the groups inside of others, and replaces the order you made by hand. Values keep their places, capital letters do not matter, and "Day 2" comes before "Day 10". You can still drag everything afterwards. New and renamed groups stay where they are until you choose it again.

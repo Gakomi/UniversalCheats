@@ -273,7 +273,7 @@ impl Quick {
                     let name = group.map_or("None", |group| shown_name(&group.name));
                     // Only one drawer is open at a time.
                     let own = egui::Id::new("quick drawer menu");
-                    let order = self.menu_button(ui, own, name, 190., node);
+                    let order = self.menu_button(ui, own, name, 190., node, Default::default());
                     chosen = chosen.take().or(order.map(Chosen::Order));
                 });
             });

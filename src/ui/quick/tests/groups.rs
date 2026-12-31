@@ -218,6 +218,90 @@ fn hidden_values_stay_locked_and_keep_their_hotkeys() {
     assert_eq!(list.entries[two].lock, Some(lock(2, 45)));
 }
 
+/// The button in the header and the menu, also for hidden values and groups
+/// inside of the group.
+#[test]
+fn a_group_is_locked_and_released_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let (ctx, mut trainer) = sorted(temp.path());
+    let quick = &mut trainer.quick;
+    let (hero, bag) = (quick.list.groups[0].id, quick.list.groups[1].id);
+    quick.place(Header(bag), Some(hero), None);
+    quick.place(Entry(0), Some(bag), None);
+    assert_eq!(outline(&quick.list), "7 Hero >1 >2 >3 >Bag >>6");
+    let held = |trainer: &Trainer| {
+        let state = trainer.state.lock().unwrap();
+        let mut ids: Vec<_> = (0..10)
+            .filter(|id| state.held.locks.contains_key(&LockKey::Variable(*id)))
+            .collect();
+        ids.sort();
+        ids
+    };
+    // The lock button in the row of a group.
+    let press = |trainer: &mut Trainer, name: &str| {
+        let texts = deck_frame(&ctx, trainer, None);
+        let row = at(&texts, name).center().y;
+        let mut locks = texts.iter().filter(|(text, _)| text.starts_with("🔒"));
+        let lock = locks.find(|(_, place)| (place.center().y - row).abs() < 12.);
+        deck_frame(&ctx, trainer, Some(lock.unwrap().1.center()))
+    };
+    press(&mut trainer, "Bag");
+    assert_eq!(held(&trainer), [6]);
+    // One is locked already, so the button takes the others too.
+    trainer.quick.obey(Order::Fold(hero));
+    press(&mut trainer, "Hero");
+    assert_eq!(held(&trainer), [1, 2, 3, 6]);
+    let texts = deck_frame(&ctx, &mut trainer, None);
+    assert!(has(&texts, "Locked 3 of 4.") && has(&texts, "🔒 4"));
+    assert!(
+        trainer
+            .quick
+            .list
+            .entries
+            .iter()
+            .filter(|e| e.lock.is_some())
+            .count()
+            == 4
+    );
+    press(&mut trainer, "Hero");
+    assert_eq!(held(&trainer), [0; 0]);
+
+    // The menu by the right mouse button.
+    let choose = |trainer: &mut Trainer, item: &str| {
+        let texts = deck_frame(&ctx, trainer, None);
+        let pos = at(&texts, "4 values").center();
+        for pressed in [true, false] {
+            let press = Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(&ctx, trainer, vec![Event::PointerMoved(pos), press]);
+        }
+        let texts = click(&ctx, trainer, item);
+        assert!(!has(&texts, "Move to Group"), "the menu is closed");
+    };
+    choose(&mut trainer, "🔒 Lock All Inside");
+    assert_eq!(held(&trainer), [1, 2, 3, 6]);
+    choose(&mut trainer, "🔓 Unlock All Inside");
+    assert_eq!(held(&trainer), [0; 0]);
+}
+
+/// Level and EXP exclude each other. The button must not swap them forever.
+#[test]
+fn a_group_with_level_and_exp_can_be_released() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, trainer) = pinned(temp.path(), &[]);
+    let mut state = trainer.state.lock().unwrap();
+    let [level, exp] =
+        [ActorField::Level, ActorField::Exp].map(|field| QuickEntry::new(LockKey::Actor(1, field)));
+    let now = unlocked(&state, &level).unwrap();
+    toggle_lock(&mut state.held.locks, now);
+    assert_eq!(unlocked(&state, &level), None);
+    assert_eq!(unlocked(&state, &exp), None);
+}
+
 #[test]
 fn groups_are_made_named_and_deleted() {
     let temp = tempfile::tempdir().unwrap();

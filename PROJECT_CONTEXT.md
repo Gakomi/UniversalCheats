@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.28
+# UniversalCheats · v0.4.29
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -667,7 +667,8 @@ real `d3dx9_39.dll`, since Wine has no effect compiler.
   for `drawer` (`Quick::moved`).
 - `collapsed` only hides rows. Nothing that locks, follows, sends or saves may ask
   for it. Only `visible` does, for drawing and for the bulk actions, which
-  promise to change just what is shown.
+  promise to change just what is shown. The lock of a group (`Order::Hold`)
+  reaches everything inside.
 - `ui/quick/groups.rs` holds the header, the menu (`Order`) and the place where a
   dragged row goes (`Goal`). `menu_button` has an ID of its own, or the menu
   would close when its row moves. `Ui::skip_ahead_auto_ids` stands in for rows

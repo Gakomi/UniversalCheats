@@ -147,6 +147,12 @@ impl Bulk {
             Action::Unlock => "Unlocked",
             Action::Set(_) | Action::Multiply(_) => "Changed",
         };
+        self.report(verb, done, total);
+    }
+
+    /// Tells how many values were changed, here or by a group.
+    pub(super) fn report(&mut self, verb: &str, done: usize, total: usize) {
+        self.waiting = None;
         self.note = format!("{verb} {done} of {total}.");
     }
 

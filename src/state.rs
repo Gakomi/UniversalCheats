@@ -73,13 +73,19 @@ pub fn toggle_lock(locks: &mut Locks, edit: LockedValue) {
     if locks.remove(&key).is_some() {
         return;
     }
-    // Level and EXP derive from each other. Holding both could fight forever.
-    match key {
-        LockKey::Actor(id, ActorField::Level) => locks.remove(&LockKey::Actor(id, ActorField::Exp)),
-        LockKey::Actor(id, ActorField::Exp) => locks.remove(&LockKey::Actor(id, ActorField::Level)),
-        _ => None,
-    };
+    if let Some(rival) = rival(&key) {
+        locks.remove(&rival);
+    }
     locks.insert(key, edit);
+}
+
+/// Level and EXP derive from each other. Holding both could fight forever.
+pub fn rival(key: &LockKey) -> Option<LockKey> {
+    match key {
+        LockKey::Actor(id, ActorField::Level) => Some(LockKey::Actor(*id, ActorField::Exp)),
+        LockKey::Actor(id, ActorField::Exp) => Some(LockKey::Actor(*id, ActorField::Level)),
+        _ => None,
+    }
 }
 
 /// JavaScript has no integer/float distinction, so 5 and 5.0 are equal here.

@@ -17,7 +17,8 @@ use crate::{
     script::{ListReply, ListRequest, Listed, Place},
     state::{
         ActorField, Followed, GameState, Held, LockKey, MATCH, MEMORY, PATH, QuickAction,
-        QuickEntry, RouteState, SharedState, UnityRow, UnityState, is_memory_path, toggle_lock,
+        QuickEntry, RouteState, SharedState, UnityRow, UnityState, is_memory_path, rival,
+        toggle_lock,
     },
     translator::Translator,
     variables::is_path,
@@ -83,6 +84,17 @@ pub(super) fn lockable(now: &Edit) -> bool {
         Edit::Unity { kind, value, .. } => valid(kind, value),
         _ => true,
     }
+}
+
+/// What a lock of this entry would hold. None if it has one, cannot have one, or
+/// if it would take the place of another lock.
+fn unlocked(state: &GameState, entry: &QuickEntry) -> Option<Edit> {
+    let held = |key: &LockKey| state.held.locks.contains_key(key);
+    if held(&entry.key) || rival(&entry.key).is_some_and(|key| held(&key)) {
+        return None;
+    }
+    let now = state.current(&entry.key)?;
+    (lockable(&now) && !state.read_only(&entry.key)).then_some(now)
 }
 
 pub(super) fn flag(now: &Edit) -> Option<bool> {
@@ -1351,7 +1363,17 @@ impl Quick {
                         held.locks.contains_key(&entry.key)
                             || live.is_none() && entry.lock.is_some()
                     };
-                    quick.header(ui, id, look, locked).map(Chosen::Order)
+                    let free = |entry: &QuickEntry| {
+                        let (live, state) = if apart(entry) {
+                            (ram.live(), &*memory)
+                        } else {
+                            (live, &*state)
+                        };
+                        live.is_some() && unlocked(state, entry).is_some()
+                    };
+                    let connected = live.or(ram.live()).is_some();
+                    let order = quick.header(ui, id, look, connected, locked, free);
+                    order.map(Chosen::Order)
                 }
             };
             if let Some(action) = action {
@@ -1373,6 +1395,30 @@ impl Quick {
                 let gone = |id: u32| inside.contains(&Node::Group(id));
                 self.list.groups.retain(|g| g.id != id && !gone(g.id));
                 return self.unsaved.mark();
+            }
+            Some((_, Chosen::Order(Order::Hold(id, on)))) => {
+                let (mut done, mut total) = (0, 0);
+                for node in self.list.inside(id) {
+                    let Node::Entry(index) = node else { continue };
+                    let entry = &self.list.entries[index];
+                    let (live, state) = if apart(entry) {
+                        (ram.live(), &mut *memory)
+                    } else {
+                        (live, &mut *state)
+                    };
+                    total += 1;
+                    let changed = if !on {
+                        state.held.locks.remove(&entry.key).is_some()
+                    } else if let Some(now) = live.and_then(|_| unlocked(state, entry)) {
+                        toggle_lock(&mut state.held.locks, now);
+                        true
+                    } else {
+                        false
+                    };
+                    done += usize::from(changed);
+                }
+                let verb = if on { "Locked" } else { "Unlocked" };
+                return self.bulk.report(verb, done, total);
             }
             Some((_, Chosen::Order(order))) => return self.obey(order),
             _ => return,
@@ -1739,7 +1785,7 @@ impl Quick {
                 ui.ctx().request_repaint();
             }
         }
-        let order = self.context(&background, Node::Entry(index));
+        let order = self.context(&background, Node::Entry(index), Default::default());
         chosen = chosen.or(order.map(Chosen::Order));
         if unbind {
             let entry = &mut self.list.entries[index];
