@@ -19,8 +19,8 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/lib/arm64-v8a" "$tmp/java"
 "$bin/llvm-strip" -o "$tmp/lib/arm64-v8a/libuniversal_cheats.so" \
     target/aarch64-linux-android/release/libuniversal_cheats.so
-core=android/libs/core-1.13.1.aar
-echo "2c27de199535675005553066597a4b20fa1eea7c228ab4ef6b32b5fe39ca1f59  $core" | sha256sum -c -
+core=android/libs/core-1.20.0.aar
+echo "b1444c654bc768db71461ec5a9e7665911cf17e3c6818ca4a225057a497f27a7  $core" | sha256sum -c -
 unzip -p "$core" classes.jar > "$tmp/core.jar"
 javac --release 11 -classpath "$jar:$tmp/core.jar" -d "$tmp/java" android/*.java
 java -cp "$tools/lib/d8.jar" com.android.tools.r8.R8 --min-api 30 --lib "$jar" \

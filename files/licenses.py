@@ -73,7 +73,7 @@ PROJECTS = [
     ('Other parts of the app', [
         ('GNU Unifont 16.0.04', 'OFL-1.1', 'https://unifoundry.com/unifont/',
          [ROOT / 'assets/OFL-1.1.txt']),
-        ('androidx.core 1.13.1, Android only', 'Apache-2.0',
+        ('androidx.core 1.20.0, Android only', 'Apache-2.0',
          'https://developer.android.com/jetpack/androidx', [APACHE]),
     ]),
 ]

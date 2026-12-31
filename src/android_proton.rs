@@ -42,28 +42,28 @@ pub struct Package {
     tag: &'static str,
     digest: &'static str,
 }
-const CURRENT: &str = "proton-11.0-3-20261222";
+const CURRENT: &str = "proton-11.0-3-20261229";
 const PREVIOUS: &str = "proton-11.0-2-20261120";
 pub const PACKAGES: &[Package] = &[
     Package {
         name: "proton-11.0-3-arm64ec.wcp",
         tag: CURRENT,
-        digest: "56b5831eb0d6f9c7bc2c1cb1a3a5f0f96fde691f3c75ff9f44f3c712a5ea5571",
+        digest: "2c4ac9a76fea23798b531db64ba3bfab97496afbc8e83af296a56847b5c2b9bc",
     },
     Package {
         name: "proton-11.0-3-x86_64.wcp",
         tag: CURRENT,
-        digest: "5eb34d33f20ac324a33aeb77eeb32175dcd47883af2fc247e1dd28e5407d5c92",
+        digest: "e9ed00982759bf91a2d1a5f2c44bd19f3362bfd7fb9022d33935591cfedb178a",
     },
     Package {
         name: "proton-wine-11.0-3-arm64ec.wcp.xz",
         tag: CURRENT,
-        digest: "5786796626a91d4dae5ef13d915ae2dfc1cfd3dab4a3585db7d72e4ca2b1b92d",
+        digest: "c66610a38bbf9445756fa5352f99b4ba60c785bac923ec0bfc227e997d672b77",
     },
     Package {
         name: "proton-wine-11.0-3-x86_64.wcp.xz",
         tag: CURRENT,
-        digest: "ac566ddf4c4eb5755416f8be00ad4ce7de9e19b6bf971be6083e465b705c5836",
+        digest: "aef2dde1d2af22801bcff09d0df66505543d89d2a13e564e11a203d1b09ab542",
     },
     Package {
         name: "proton-11.0-2-arm64ec.wcp",
@@ -86,6 +86,22 @@ pub const PACKAGES: &[Package] = &[
         digest: "649b2b0f837f5a6be35e1a98d478cbaa063f3ef2afb488925f03c31c40bf69f9",
     },
 ];
+
+/// Earlier builds with the name of a current one. They stay usable, but a
+/// download replaces them.
+const EARLIER: &[&str] = &[
+    // proton-11.0-3-20261222
+    "56b5831eb0d6f9c7bc2c1cb1a3a5f0f96fde691f3c75ff9f44f3c712a5ea5571",
+    "5eb34d33f20ac324a33aeb77eeb32175dcd47883af2fc247e1dd28e5407d5c92",
+    "5786796626a91d4dae5ef13d915ae2dfc1cfd3dab4a3585db7d72e4ca2b1b92d",
+    "ac566ddf4c4eb5755416f8be00ad4ce7de9e19b6bf971be6083e465b705c5836",
+];
+
+impl Package {
+    fn accepts(&self, digest: &str, latest: bool) -> bool {
+        digest == self.digest || (!latest && EARLIER.contains(&digest))
+    }
+}
 
 pub fn installed(dir: &Path) -> bool {
     let binary = |name| {
@@ -209,7 +225,7 @@ pub fn check(path: &Path) -> io::Result<()> {
         return Err(io::Error::other("Missing Wine runner."));
     }
     if let Some(pkg) = PACKAGES.iter().find(|p| path.ends_with(p.name)) {
-        if hash(path)? != pkg.digest {
+        if !pkg.accepts(&hash(path)?, false) {
             return Err(io::Error::other("Runner SHA-256 mismatch."));
         }
         return Ok(());
@@ -235,7 +251,14 @@ pub fn import(
     fs::create_dir_all(dir)?;
     let dest = dir.join(name);
     let pkg = PACKAGES.iter().find(|p| p.name == name);
-    let cached = dest.exists() && check(&dest).is_ok();
+    let cached = dest.exists()
+        && match pkg {
+            Some(pkg) => pkg.accepts(
+                &hash(&dest)?,
+                download || hash(source).is_ok_and(|h| h == pkg.digest),
+            ),
+            None => check(&dest).is_ok(),
+        };
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     if cached {
         if pkg.is_none() && hash(source)? != hash(&dest)? {
@@ -277,11 +300,12 @@ pub fn import(
     progress.store(76, Ordering::Relaxed);
     let archive = if cached { &dest } else { tmp.path() };
     if let Some(pkg) = pkg {
-        if !cached && hash(archive)? != pkg.digest {
+        if !cached && !pkg.accepts(&hash(archive)?, download) {
             return Err(io::Error::other("Runner SHA-256 mismatch."));
         }
         let unpacked = dir.join(format!("{name}.unpacked"));
-        if !installed(&unpacked) {
+        // Another build of the same name may be unpacked there.
+        if !cached || !installed(&unpacked) {
             progress.store(82, Ordering::Relaxed);
             let stage = tempfile::tempdir_in(dir)?;
             validate(
@@ -308,14 +332,18 @@ pub fn export(source: &Path, downloads: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(downloads)?;
     let dest = downloads.join(source.file_name().unwrap());
     if dest.is_file() {
-        return if hash(source)? == hash(&dest)? {
-            Ok(dest)
-        } else {
-            Err(io::Error::other(format!(
+        let present = hash(&dest)?;
+        if hash(source)? == present {
+            return Ok(dest);
+        }
+        // Only our own copy of an earlier build may be replaced.
+        if !EARLIER.contains(&present.as_str()) {
+            return Err(io::Error::other(format!(
                 "A different file exists at {}. Rename it before exporting.",
                 dest.display()
-            )))
-        };
+            )));
+        }
+        fs::remove_file(&dest)?;
     }
     let mut file = File::create_new(&dest)?;
     if let Err(e) = File::open(source).and_then(|mut src| io::copy(&mut src, &mut file)) {
@@ -368,6 +396,16 @@ mod tests {
         assert!(export(&source, &downloads).is_err());
         assert_eq!(fs::read(dest).unwrap(), b"first");
     }
+
+    #[test]
+    fn earlier_builds_stay_usable_until_a_download() {
+        let pkg = &PACKAGES[0];
+        assert!(pkg.accepts(pkg.digest, true));
+        assert!(pkg.accepts(EARLIER[0], false));
+        assert!(!pkg.accepts(EARLIER[0], true));
+        assert!(!pkg.accepts("other", false));
+    }
+
     #[test]
     fn scan_and_reject_invalid_imports() {
         let root = tempfile::tempdir().unwrap();

@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.30
+# UniversalCheats · v0.4.31
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -25,9 +25,12 @@ process launch. Both the UI and desktop `--wrap` path use this entry point.
 The app and its builds must not depend on the servers of others. We keep copies
 and update them ourselves:
 
-- **Run `python3 files/check.py` when work on the project starts.** It lists what
-  has a newer version and changes nothing. What cannot be reached stays as it is.
-  Do not take a new version without a test in a game of that engine.
+- **Run `python3 files/check.py` before every instruction, update what is newer,
+  then do the work** (see `AGENTS.md`). The script itself changes nothing. What
+  cannot be reached stays as it is. Test every new version: build and run the
+  tests, and say so if no game of that engine was tried.
+- A new Proton often keeps the file names of the last one. Put the old digests
+  into `EARLIER` in `src/android_proton.rs`, so that installed copies still work.
 - The release `files-1` has the loaders and translation models, `files/SHA256SUMS`
   their checksums, and `src/files.rs` the address. It is a pre-release, or the
   updater would take it for a new version. Old apps still use it: never change

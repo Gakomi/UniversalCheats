@@ -662,6 +662,11 @@ pub mod tests {
                 .contains("no longer connected")
         );
         assert!(!device.connected());
+        // Takes its line first, or it may be gone before the line is sent.
+        let device = stand_in(
+            dir.path(),
+            "read -r line; echo \"error: device 'test' not found\" >&2; exit 1",
+        );
         let mut running = device.keep("agent 5", "token").unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(running.ended().unwrap().contains("no longer connected"));

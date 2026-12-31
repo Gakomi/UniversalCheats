@@ -585,7 +585,14 @@ fn deck_game_panels_fit() {
         click(&mut trainer, "Add");
         trainer.disconnect();
         let texts = click(&mut trainer, "★ Quick (");
-        assert!(texts.iter().any(|(text, _)| text == "★"));
+        // Even below the details of a game with a long path, a value is in full
+        // view without scrolling.
+        let star = texts.iter().find(|(text, _)| text == "★");
+        let (_, star) = star.unwrap_or_else(|| panic!("{engine:?} {texts:?}"));
+        assert!(
+            star.bottom() < 800. / DECK_ZOOM - 20.,
+            "{engine:?} {star:?}"
+        );
     }
 }
 

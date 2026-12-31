@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tells which files of other projects have a newer version. Changes nothing.
 
-Run it when work on the project starts. Whatever cannot be reached stays as it
+Run it before every instruction on the project, as AGENTS.md says. Whatever cannot be reached stays as it
 is, since the app and its builds use our own copies.
 """
 import json

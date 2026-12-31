@@ -19,6 +19,21 @@ use eframe::egui::{
 use std::path::{Path, PathBuf};
 
 pub(super) fn metadata(ui: &mut Ui, label: &str, value: impl ToString) {
+    ui.add(egui::Label::new(metadata_text(label, value)).wrap());
+}
+
+/// A path that may be long. A small screen needs the room for the values below,
+/// so there it gets one line, and the rest of it shows under the pointer.
+fn path_label(text: impl Into<egui::WidgetText>, short: bool) -> egui::Label {
+    let label = egui::Label::new(text);
+    if short && cfg!(not(target_os = "android")) {
+        label.truncate()
+    } else {
+        label.wrap()
+    }
+}
+
+fn metadata_text(label: &str, value: impl ToString) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     for (text, bold, color) in [
         (format!("{label}: "), true, theme::BRIGHT),
@@ -34,7 +49,7 @@ pub(super) fn metadata(ui: &mut Ui, label: &str, value: impl ToString) {
             },
         );
     }
-    ui.add(egui::Label::new(job).wrap());
+    job
 }
 
 /// A name for people. Most executables are called Game, so prefer the folder.
@@ -904,7 +919,7 @@ impl Trainer {
                 .size(15.5)
                 .strong()
                 .color(theme::BRIGHT);
-            ui.add(egui::Label::new(folder).wrap());
+            ui.add(path_label(folder, self.compact));
             if game.has_anticheat {
                 banner(ui, detector::BLOCKED);
                 return;
@@ -932,7 +947,10 @@ impl Trainer {
                 return;
             }
             if let Some(exe) = &game.executable {
-                metadata(ui, "Executable", exe.display());
+                ui.add(path_label(
+                    metadata_text("Executable", exe.display()),
+                    self.compact,
+                ));
                 #[cfg(not(target_os = "android"))]
                 match self.running.check(ui.ctx(), exe) {
                     true => ui.colored_label(theme::EMERALD, "Game is running"),
@@ -1013,11 +1031,17 @@ impl Trainer {
                     }
                 }
                 Scripts::RenPy(dir) => {
-                    metadata(ui, "Ren'Py scripts", dir.display());
+                    ui.add(path_label(
+                        metadata_text("Ren'Py scripts", dir.display()),
+                        self.compact,
+                    ));
                     ui.label("The temporary script and compiled copy are removed on disconnect.");
                 }
                 Scripts::Html(index) => {
-                    metadata(ui, "Custom plugin loader", index.display());
+                    ui.add(path_label(
+                        metadata_text("Custom plugin loader", index.display()),
+                        self.compact,
+                    ));
                     ui.label("The temporary bridge backs up this file on launch.");
                 }
                 Scripts::Rgss(p) => {
@@ -1034,14 +1058,23 @@ impl Trainer {
                 }
                 Scripts::Packed(p) => {
                     ui.label("RGSS · The scripts inside the game's archive are replaced until you disconnect. A .rpgmcheats.bak copy of the archive is kept beside it meanwhile.");
-                    metadata(ui, "Archive", p.display());
+                    ui.add(path_label(
+                        metadata_text("Archive", p.display()),
+                        self.compact,
+                    ));
                 }
                 Scripts::Plugins {
                     registry,
                     directory,
                 } => {
-                    metadata(ui, "Registry", registry.display());
-                    metadata(ui, "Plugins", directory.display());
+                    ui.add(path_label(
+                        metadata_text("Registry", registry.display()),
+                        self.compact,
+                    ));
+                    ui.add(path_label(
+                        metadata_text("Plugins", directory.display()),
+                        self.compact,
+                    ));
                 }
             }
         } else if self.game.is_none() && self.message.is_empty() {
