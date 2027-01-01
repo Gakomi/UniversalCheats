@@ -40,12 +40,34 @@ namespace UniversalCheats
 #else
     public sealed class Plugin : BaseUnityPlugin
     {
+        public void Awake() => Driver.Create();
+    }
+
+    // Some games destroy the object of BepInEx, with every plugin on it, before
+    // the first Update. This one is hidden from them, and replaced if it goes.
+    public sealed class Driver : MonoBehaviour
+    {
+        private static bool quitting;
+        public static void Create()
+        {
+            if (!Bridge.Enabled || quitting) return;
+            var holder = new GameObject("UniversalCheats") { hideFlags = HideFlags.HideAndDontSave };
+            DontDestroyOnLoad(holder);
+            holder.AddComponent<Driver>();
+        }
+
+        private static Bridge bridge;
+        public void Awake() => Guard(() => { if (bridge == null) bridge = new Bridge(); });
+        public void OnApplicationQuit() => Guard(() => { quitting = true; bridge?.Stop(); });
+        public void OnDestroy() => Guard(Create);
 #endif
+#if NET6_0
         private Bridge bridge;
         public void Awake() => Guard(() => { if (Bridge.Enabled) bridge = new Bridge(); });
-        public void Update() => Guard(() => bridge?.Tick());
         public void OnApplicationQuit() => Guard(() => bridge?.Stop());
         public void OnDestroy() => Guard(() => bridge?.Stop());
+#endif
+        public void Update() => Guard(() => bridge?.Tick());
 
         private static string failure;
 #if NET6_0

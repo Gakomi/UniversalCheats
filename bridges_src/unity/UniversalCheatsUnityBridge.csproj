@@ -19,8 +19,8 @@
   </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net6.0'">
     <!-- Kept here, as their package server is not always there. Stage separately: these belong to the temporary preloader, not the plugin. -->
-    <Reader Include="cpp2il/LibCpp2IL.dll" Expected="DEAD71E867BCCBD5534A64E86855609D9C9E5B363A105F84C1CAE2D03B96CC0B" />
-    <Reader Include="cpp2il/Cpp2IL.Core.dll" Expected="AD18D932E899ECAD5B72860855C2464931644738007A3E8E6FE34D47EEDDDCE0" />
+    <Reader Include="cpp2il/LibCpp2IL.dll" Expected="A4DAB7FB9E18215EB5D1F1F9035540A266E6385E4E3667C9A7BAD0989120E867" />
+    <Reader Include="cpp2il/Cpp2IL.Core.dll" Expected="69BD4E6C20ADDCD5BB5469107EDCD0845322D2264C4190C2A92FF0E8D4934F08" />
     <PackageReference Include="BepInEx.Unity.IL2CPP" Version="6.0.0-be.733" />
     <PackageReference Include="Il2CppInterop.ReferenceLibs" Version="1.0.0" IncludeAssets="compile" />
   </ItemGroup>

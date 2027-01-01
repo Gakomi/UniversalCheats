@@ -1,5 +1,5 @@
-Cpp2IL.Core and LibCpp2IL, build 2022.1.0-development.1788
-https://github.com/SamboyCoding/Cpp2IL/tree/aa09dc95ed7f4857b4e59b25835480bb63081cf6
+Cpp2IL.Core and LibCpp2IL, build 2022.1.0-development.1790
+https://github.com/SamboyCoding/Cpp2IL/tree/5dceb929917288f7a956618968da4a9a95e9978f
 
 MIT License
 

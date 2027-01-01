@@ -36,7 +36,7 @@ PROJECTS = [
         ('.NET Runtime 6.0.7 and Microsoft.Extensions.Logging', 'MIT', 'dotnet/runtime',
          ['v6.0.7/LICENSE.TXT', 'v6.0.7/THIRD-PARTY-NOTICES.TXT']),
         ('Cpp2IL, LibCpp2IL, WasmDisassembler and StableNameDotNet, also in the app itself',
-         'MIT', 'SamboyCoding/Cpp2IL', ['aa09dc95ed7f4857b4e59b25835480bb63081cf6/LICENSE']),
+         'MIT', 'SamboyCoding/Cpp2IL', ['5dceb929917288f7a956618968da4a9a95e9978f/LICENSE']),
         ('Dobby 1.0.5', 'Apache-2.0', 'BepInEx/Dobby', ['v1.0.5/LICENSE']),
         ('AsmResolver', 'MIT', 'Washi1337/AsmResolver', ['master/LICENSE.md']),
         ('Iced', 'MIT', 'icedland/iced', ['master/LICENSE.txt']),

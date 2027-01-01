@@ -28,6 +28,20 @@ namespace UnityEngine
         public MonoBehaviour gameObject => this;
         public string name = "勇者";
         public int GetInstanceID() => id;
+        public static void DontDestroyOnLoad(Object obj) { }
+    }
+    public enum HideFlags { None, HideAndDontSave = 61 }
+    public class GameObject : Object
+    {
+        public HideFlags hideFlags;
+        public GameObject(string name) { }
+        public T AddComponent<T>() where T : MonoBehaviour, new()
+        {
+            var made = new T();
+            Program.Driver = (UniversalCheats.Driver)(object)made;
+            Program.Driver.Awake();
+            return made;
+        }
     }
     public class ScriptableObject : Object { }
     public struct Vector3 { public float x, y, z; }
@@ -235,6 +249,7 @@ class Program
     public static readonly PlayerStats Stats = new PlayerStats();
     public static readonly List<UnityEngine.MonoBehaviour> Objects = new List<UnityEngine.MonoBehaviour> { Stats };
     public static bool Started;
+    public static UniversalCheats.Driver Driver;
     public static readonly System.Diagnostics.Stopwatch Timer = System.Diagnostics.Stopwatch.StartNew();
     static int Main()
     {
@@ -242,13 +257,17 @@ class Program
         if (game) { Game.Rules(); Game.Start(); }
         var plugin = new UniversalCheats.Plugin();
         plugin.Awake();
+        // Some games destroy what they do not know. The plugin has to return.
+        var first = Driver;
+        first.OnDestroy();
+        if (Driver == first) throw new Exception("The plugin did not return");
         bool edited = false;
         int held = 0;
         double slowest = 0;
         while (Timer.Elapsed.TotalSeconds < 60)
         {
             var before = Timer.Elapsed;
-            plugin.Update();
+            Driver.Update();
             // The first frames compile everything.
             if (before.TotalSeconds > 3) slowest = Math.Max(slowest, (Timer.Elapsed - before).TotalMilliseconds);
             if (game)

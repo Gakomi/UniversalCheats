@@ -1,4 +1,4 @@
-# UniversalCheats · v0.4.31
+# UniversalCheats · v0.4.32
 
 UniversalCheats 0.1.0 starts from the tracked files of RpgmCheats `402606c`.
 The new repository has independent history, a `universal_cheats` crate and
@@ -336,7 +336,7 @@ the memory search.
   existing loader only our plugin and, for IL2CPP, our patcher come and go.
 - For standard IL2CPP metadata v109–112 only, temporary be.794 installs
   use the SHA-256-checked Cpp2IL pair staged by the Unity project (build
-  1788). The stock reader stops at v108. Existing loaders and cached archives
+  1790). The stock reader stops at v108. Existing loaders and cached archives
   stay unchanged.
 - The pair is in `bridges_src/unity/cpp2il`, since `nuget.samboy.dev` is not
   always up. No build asks for a newer one. To update it by hand, download the
@@ -350,6 +350,12 @@ the memory search.
 - `BepInEx/config/BepInEx.cfg` turns off the console, a second window which
   got the focus when the overlay closed. It is in `REPLACED` (an existing file
   comes back) and `REWRITTEN` (BepInEx writes it too) in `provision.rs`.
+- The Mono plugin runs on a hidden object of its own (`Driver`), which returns if
+  it is destroyed. Fall into the Abyss (Unity 2022 Mono) destroys the object of
+  BepInEx at startup, so the plugin loaded but never connected.
+- A game can be tested without a screen: a copy of it in a Wine prefix with
+  `HKCU\Software\Wine\Drivers` `Graphics=null`, `real_game_smoke` with the
+  options `%command% -batchmode -nographics`, and `unshare -rn` for the port.
 - Games in exclusive full screen minimize themselves when they lose the focus.
   `-popupwindow` alone does not prevent that, as games apply their own saved
   mode, so the plugin checks `Screen.fullScreenMode` every second. On quit it
